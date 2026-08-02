@@ -1,0 +1,785 @@
+# Steel Shadow — Architecture
+
+**Status:** proposal for review. Nothing here is built. The two files this document
+exists to settle are `shared/ecs/components.ts` and `shared/protocol/messages.ts`,
+because the brief is right that everything else couples through them.
+
+---
+
+## 1. Module boundaries
+
+Four packages. The dependency graph is a tree, enforced in CI.
+
+```
+                    ┌──────────────┐
+                    │    shared    │   no I/O, no three.js, no bun, no DOM
+                    └──────┬───────┘   pure TS + ambient wasm types
+             ┌─────────────┼─────────────┐
+             ▼             ▼             ▼
+      ┌────────────┐ ┌───────────┐ ┌────────────┐
+      │ server-raid│ │  client   │ │server-meta │
+      └─────┬──────┘ └───────────┘ └─────┬──────┘
+            │        signed HTTP         │
+            └────────────────────────────┘
+                   (result submission only)
+```
+
+**Rules, enforced by a dependency-cruiser (or `bun x depcruise`) check in CI:**
+
+1. `shared` imports nothing from the other three. If `shared` needs to import
+   `three` or `bun:sqlite`, the abstraction is wrong.
+2. `client` never imports from `server-raid` or `server-meta`. Not even types —
+   shared types live in `shared`.
+3. `server-raid` never imports a database driver. This is the brief's rule and it
+   should be a lint failure, not a convention.
+4. `server-raid` and `server-meta` never import from `client`.
+5. **Nothing outside `client/src/render` and `client/src/ui` may import `three`,
+   `@react-three/fiber`, or `react`.** This is the mechanical enforcement of the
+   "React is a view layer" rule. The game loop physically cannot call `setState`
+   if it cannot import React.
+
+`shared` is where the sim lives. Movement integration, weapon fire timing, spray
+pattern evaluation, damage calculation, and ray-vs-hitbox intersection are all in
+`shared` and are all pure functions over ECS component arrays. The client calls
+them for prediction; the server calls them for authority. **There is exactly one
+implementation of each.** Any gameplay rule that exists in two places will diverge,
+and the divergence will show up as prediction jitter that takes a week to find.
+
+---
+
+## 2. Folder structure
+
+```
+steel-shadow/
+├── package.json              # bun workspaces
+├── bunfig.toml
+├── docs/
+│   ├── architecture.md
+│   └── art-direction.md
+├── tools/
+│   ├── protocol-size.ts      # asserts snapshot size vs bandwidth budget
+│   ├── palette-audit.ts      # asserts colour-pop coverage (see art-direction §5)
+│   ├── config-lock.ts        # assigns/validates stable numeric config ids
+│   └── bake/                 # lightmap + texture downsample pipeline
+└── packages/
+    ├── shared/
+    │   └── src/
+    │       ├── protocol/
+    │       │   ├── messages.ts     ★ COUPLING POINT — ids + layouts
+    │       │   ├── quantize.ts     ★ pack/unpack, one definition each
+    │       │   ├── writer.ts       # BinaryWriter over DataView
+    │       │   └── reader.ts       # BinaryReader over DataView
+    │       ├── ecs/
+    │       │   ├── components.ts   ★ COUPLING POINT — all component stores
+    │       │   ├── world.ts        # world creation, entity budget
+    │       │   └── queries.ts      # named bitECS queries, defined once
+    │       ├── sim/
+    │       │   ├── constants.ts    # TICK_HZ, TICK_MS, LAG_COMP_MAX_MS, ...
+    │       │   ├── movement.ts     # the deterministic character step
+    │       │   ├── weapons.ts      # fire timing, spray eval, damage curve
+    │       │   ├── hitscan.ts      # ray vs capsule/sphere. no engine deps.
+    │       │   ├── recoil.ts       # spring-damper, shared with the feel lab
+    │       │   └── rng.ts          # xorshift128, explicit seed, no Math.random
+    │       ├── config/
+    │       │   ├── weapons/*.json
+    │       │   ├── enemies/*.json
+    │       │   ├── skills/*.json
+    │       │   ├── materials.ts
+    │       │   ├── schema.ts       # zod schemas, validated at build time
+    │       │   ├── registry.ts     # glob → id-indexed tables
+    │       │   └── ids.lock.json   # ★ stable numeric ids — see §8
+    │       └── types/
+    ├── server-raid/
+    │   └── src/
+    │       ├── index.ts            # bun serve, one process = N rooms or 1
+    │       ├── room.ts             # match lifecycle, 12-min timer
+    │       ├── tick.ts             # the 30Hz loop
+    │       ├── net/               # ws framing, per-client send budget, AoI
+    │       ├── lagcomp.ts          # hitbox ring buffer + rewind
+    │       ├── ai/                 # behaviour node implementations
+    │       ├── loot.ts             # seeded, re-derivable by meta
+    │       └── result.ts           # signs + POSTs the RaidResult
+    ├── server-meta/
+    │   └── src/
+    │       ├── index.ts            # bun serve, HTTP/JSON
+    │       ├── db/                 # postgres, migrations
+    │       ├── stash.ts
+    │       ├── loadout.ts
+    │       ├── ticket.ts           # signs match tickets, escrows loadouts
+    │       └── applyResult.ts      # idempotent, validating
+    └── client/
+        └── src/
+            ├── net/
+            │   ├── transport.ts        # the interface
+            │   ├── wsTransport.ts
+            │   ├── webrtcTransport.ts  # later, must require no game changes
+            │   ├── prediction.ts       # input buffer, replay, reconcile
+            │   └── interpolation.ts    # 100ms buffer, snapshot lerp
+            ├── game/
+            │   ├── loop.ts             # fixed-step accumulator, not useFrame
+            │   ├── localPlayer.ts
+            │   └── systems/
+            ├── render/                 # ONLY place allowed to import three/R3F
+            │   ├── Scene.tsx           # builds the graph once
+            │   ├── useGameFrame.ts     # the single useFrame, priority-ordered
+            │   ├── post/               # the pass stack
+            │   ├── materials/
+            │   └── particles/
+            ├── ui/                     # ONLY other place allowed to import react
+            │   ├── hud/
+            │   ├── inventory/
+            │   └── feelLab/            # /feel route, leva
+            └── audio/
+```
+
+---
+
+## 3. The tick, and where authority lives
+
+```
+SERVER, every 33.333 ms:
+  1. drain input queue          (apply newest unprocessed cmd per client)
+  2. movement step              shared/sim/movement.ts
+  3. rapier step                (world geometry collision only)
+  4. write back transforms      rapier → ECS Position
+  5. snapshot hitboxes          → lag-comp ring buffer (this tick)
+  6. resolve fire events        rewind, hitscan, damage      ← uses step-5 history
+  7. AI step                    (drones on a 3-tick stagger)
+  8. raid rules                 timer, zone open, extraction progress
+  9. build + send snapshots     per-client AoI, delta vs their acked baseline
+
+CLIENT, every rAF:
+  A. sample input → command, stamp with predicted tick, send (+2 redundant)
+  B. predict: apply command locally via the SAME shared/sim/movement.ts
+  C. on snapshot: reconcile — rewind to acked tick, replay unacked commands
+  D. interpolate remotes at (now − 100ms)
+  E. useFrame: read ECS arrays → mutate Object3D refs
+```
+
+**Rapier is authoritative only during step 3, and only for collision against static
+world geometry.** ECS `Position` is the source of truth everywhere else. Two systems
+holding transforms is the standard way this architecture rots; the rule is that
+`Position` is written by exactly two places (movement step, rapier write-back) and
+read by everything.
+
+### Players should use a kinematic character controller, not dynamic bodies
+
+Prediction only works if client and server produce identical results from identical
+inputs. Rapier's `KinematicCharacterController` (capsule shapecast + slide) is
+deterministic given the same wasm binary, same fixed timestep, and no threading —
+all of which we control. A dynamic rigid body with a friction solver is not
+reproducible enough, because solver iteration counts interact with the rest of the
+world's contents. **Use `KinematicCharacterController` for players and drones.
+Use dynamic bodies only for shell casings and gibs, which are client-side cosmetic
+and never networked.**
+
+### Sub-tick shot timestamps
+
+A 30 Hz tick quantises fire time to 33 ms, which at a 250–400 ms TTK is 8–13% of a
+kill. Fire commands carry a `subtick` byte (0–255 mapping to 0–33.33 ms within the
+tick). The server uses `tickTime + subtick` as the rewind target. This costs one
+byte and removes a whole class of "I shot first" complaints. Same applies in
+reverse — the client stamps the input command, the server honours it, clamped so a
+client can't claim to have fired in the future or more than one tick in the past.
+
+---
+
+## 4. Lag compensation — do not rewind Rapier
+
+The brief says "rewind hitboxes to shooter's render time, clamped to 250ms". The
+important word is **hitboxes**. Rewinding the Rapier world means re-inserting
+colliders and re-broadphasing, which at 8 players × 30 Hz is a per-shot cost we
+cannot pay and cannot make deterministic.
+
+Instead: a plain ring buffer of hitbox volumes, and analytic intersection.
+
+```
+HistoryBuffer  (Float32Array, flat, no allocation)
+  16 ticks × 64 entities × 3 volumes × 8 floats = 98 304 B   (~96 KB)
+
+per volume: [ ax, ay, az, bx, by, bz, radius, flags ]
+  head  → sphere    (a == b)
+  torso → capsule
+  legs  → capsule
+```
+
+16 ticks is 533 ms of history against a 250 ms clamp — comfortable headroom for
+jitter. 96 KB is nothing.
+
+Resolution of one shot:
+
+```
+rewindMs = clamp(clientRttHalf + INTERP_BUFFER_MS, 0, LAG_COMP_MAX_MS)   // 250
+targetTime = serverTime(tick) + subtickMs - rewindMs
+(t0, t1, alpha) = bracket(targetTime)
+for each candidate entity in the shooter's AoI:
+    volume = lerp(history[t0][e], history[t1][e], alpha)
+    hit    = rayVsCapsule(origin, dir, volume)      // shared/sim/hitscan.ts
+pick nearest hit, subject to a wall check against the CURRENT static world
+```
+
+Two details that matter:
+
+- The **wall occlusion check uses present-time static geometry**, not rewound —
+  static geometry doesn't move, and doing the raycast against Rapier once (not per
+  candidate) is cheap.
+- `rayVsCapsule` lives in `shared` and has no engine dependency, so the feel lab
+  and the unit tests can call it directly. Lag comp is the single highest-value
+  thing to unit-test in this project; it is also the thing most likely to be
+  subtly wrong for six months.
+
+**Accept the consequence and say it out loud in the design:** with 250 ms of
+compensation, players *will* be shot after reaching cover. That is the correct
+trade for a browser game with variable latency, but it interacts badly with an
+extraction shooter's permanent-loss stakes. Consider clamping to 200 ms and
+publishing the number.
+
+---
+
+## 5. Network protocol
+
+Little-endian throughout (`DataView` with `littleEndian = true`; matches every
+target CPU). Message id is always byte 0. **Client→server ids are `0x01–0x7F`,
+server→client are `0x80–0xFF`** — so a misrouted packet is detectable in one
+comparison.
+
+### 5.1 Quantisation (`shared/protocol/quantize.ts`)
+
+| Quantity | Wire | Range | Precision |
+|---|---|---|---|
+| Position X/Z | `u16` | −256 … +256 m | 7.81 mm |
+| Position Y | `u16` | −64 … +192 m | 3.91 mm |
+| Velocity | `i16` × 3 | ±128 m/s | 3.91 mm/s |
+| Yaw | `u16` | 0 … 2π | 0.0055° |
+| Pitch | `i16` | ±π/2 | 0.0027° |
+| Unit direction | `i16` × 2 | octahedral | ≈0.005° |
+| Normalised scalar | `u8` | 0 … 1 | 1/255 |
+| Sub-tick offset | `u8` | 0 … 33.33 ms | 0.13 ms |
+
+World bounds are a compile-time constant shared by both sides. If a map ever needs
+to exceed them, that is a protocol version bump, not a runtime parameter.
+
+### 5.2 `C_INPUT` — `0x02` (hot path, 30 Hz, unreliable-tolerant)
+
+Carries the newest command plus up to 7 previous ones. Redundancy is how we survive
+packet loss without retransmission, and it is what makes the WebRTC swap in §6 a
+non-event.
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | `u8` | `0x02` |
+| 1 | `u32` | `clientTick` — tick of the *newest* command |
+| 5 | `u16` | `lastServerTick` — newest snapshot applied (delta baseline ack) |
+| 7 | `u8` | `count` (1–8) |
+| 8 | — | `count` × command record, **oldest first** |
+
+Command record — 8 bytes:
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | `u16` | `buttons` bitfield |
+| 2 | `i8` | `moveX` (−127…127 → −1…1) |
+| 3 | `i8` | `moveY` |
+| 4 | `u16` | `yaw` |
+| 6 | `i16` | `pitch` |
+
+`buttons`: `0` fire · `1` ads · `2` reload · `3` jump · `4` crouch · `5` sprint ·
+`6` interact · `7` use · `8` leanL · `9` leanR · `10` melee · `11–15` reserved.
+
+There is no `dt` field: at a fixed 30 Hz tick, one command *is* one tick, and dt is
+implicit. A client that sends commands faster than 30 Hz has them dropped; slower,
+and the server repeats the last command (with `fire` masked off, so packet loss
+cannot cost you ammo).
+
+**Size:** 8 + 3×8 = **32 B** at 30 Hz ≈ **0.96 KB/s up**.
+
+### 5.3 `S_SNAPSHOT` — `0x82` (hot path, 30 Hz)
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | `u8` | `0x82` |
+| 1 | `u32` | `serverTick` |
+| 5 | `u32` | `ackedClientTick` — last input consumed from *this* client |
+| 9 | `u16` | `baselineTick` — 0 means keyframe |
+| 11 | `u8` | `flags` — bit0 keyframe, bit1 more-follows |
+
+**Local player block — always full, never delta** (23 B). Reconciliation needs an
+unambiguous authoritative state every tick; delta-compressing it saves 15 bytes and
+costs a class of bug.
+
+| Type | Field |
+|---|---|
+| `u16`×3 | `posX/Y/Z` |
+| `i16`×3 | `velX/Y/Z` |
+| `u16` | `yaw` (server-applied recoil is authoritative) |
+| `i16` | `pitch` |
+| `u8` | `health` |
+| `u8` | `stateFlags` — grounded, crouched, ads, reloading, extracting, downed |
+| `u8` | `weaponSlot` |
+| `u16` | `ammoMag` |
+| `u16` | `ammoReserve` |
+
+**Entity section:**
+
+| Type | Field |
+|---|---|
+| `u8` | `removedCount` |
+| `u16`×N | removed entity ids |
+| `u8` | `entityCount` |
+| … | per-entity record |
+
+Per-entity record (2 B header + present fields):
+
+| Type | Field | Present when |
+|---|---|---|
+| `u16` | `entityId` | always |
+| `u8` | `changeMask` | always |
+| `u16`×3 | position | bit 0 |
+| `u16`+`i16` | yaw, pitch | bit 1 |
+| `i16`×3 | velocity | bit 2 |
+| `u8` | `stateFlags` | bit 3 |
+| `u8` | `health` | bit 4 |
+| … | spawn descriptor | bit 5 |
+
+Spawn descriptor: `u8 archetype`, `u16 configId`, `u8 team`, `u8 nameLen`,
+`utf8[nameLen]`. Sent once when the entity enters the client's interest set; if a
+snapshot carrying it is lost, the next keyframe re-sends it.
+
+**Budget check** — 7 remote players + 20 drones, all moving:
+
+```
+header 12 + local 23 + removed 1 + count 1
+  7 players × (2+1+6+4+1) =  98 B
+ 20 drones  × (2+1+6+4+1) = 280 B
+                            -------
+                            415 B/tick
+415 × 30 Hz               = 12.5 KB/s
++ TCP/IP + WS framing @30pps ≈ 1.3 KB/s
+                            -------
+                          ≈ 13.8 KB/s   against a 30 KB/s budget
+```
+
+That fits, with roughly 2× headroom — but only because of two things that must be
+built, not deferred:
+
+1. **Area-of-interest culling.** Without it, 40 drones instead of 20 puts us at
+   ~21 KB/s before events, and a bigger map makes it worse. AoI is also the *only*
+   anti-wallhack we get (§10).
+2. **Drone rate limiting.** Drones outside 30 m update at 10 Hz on a stagger, not
+   30 Hz. Costs nothing visually at 100 ms interpolation.
+
+`tools/protocol-size.ts` should assert this budget in CI against a synthetic
+worst-case room, so a component added to the replication mask fails the build
+rather than the playtest.
+
+### 5.4 `S_EVENT_BATCH` — `0x83` (reliable, sequenced)
+
+Events cannot be delta-compressed or dropped — a missed `KILL` is a missed kill.
+Sequenced with an ack, resent on the next tick until acked. Over WebSocket this is
+redundant (TCP already guarantees it) but it is what lets §6's WebRTC swap happen
+without touching game code.
+
+| Off | Type | Field |
+|---|---|---|
+| 0 | `u8` | `0x83` |
+| 1 | `u32` | `serverTick` |
+| 5 | `u16` | `eventSeq` |
+| 7 | `u8` | `count` |
+| 8 | — | `count` × { `u8 type`, `u8 len`, `u8[len]` } |
+
+| Id | Event | Payload |
+|---|---|---|
+| `0x01` | `SHOT_FIRED` | `u16 shooter`, `u16 weaponId`, `u16 shotIndex`, `u16×3 origin`, `i16×2 dirOct`, `u8 subtick` |
+| `0x02` | `IMPACT` | `u16×3 pos`, `i16×2 normalOct`, `u8 material`, `u8 flags` |
+| `0x03` | `HIT_CONFIRM` | `u16 victim`, `u8 damage`, `u8 flags` (headshot/armour) |
+| `0x04` | `DAMAGE_TAKEN` | `u16 attacker`, `u8 damage`, `u16 dirYaw` |
+| `0x05` | `KILL` | `u16 killer`, `u16 victim`, `u16 weaponId`, `u8 flags` |
+| `0x06` | `RELOAD` | `u16 entity`, `u8 phase` |
+| `0x07` | `EXTRACT` | `u8 zoneId`, `u16 entity`, `u8 phase`, `u8 progress` |
+| `0x08` | `ZONE_OPEN` | `u8 zoneId`, `u16×3 pos`, `u16 radiusCm` |
+| `0x09` | `LOOT` | `u16 entity`, `u16 containerEid`, `u16 itemInstance` |
+| `0x0A` | `RAID_END` | `u8 reason`, `u8 survived` |
+
+Note `HIT_CONFIRM` goes **only to the shooter** and `DAMAGE_TAKEN` **only to the
+victim**. Broadcasting either is a free ESP feed.
+
+### 5.5 Remaining messages
+
+| Id | Name | Notes |
+|---|---|---|
+| `0x01` | `C_HELLO` | `u8 protoVer`, `u16 tokenLen`, token bytes (the signed match ticket) |
+| `0x03` | `C_ACTION` | interact / loot / equip / drop — reliable, sequenced, ack'd |
+| `0x04` | `C_PING` | `u32 clientTimeMs` |
+| `0x05` | `C_ACK_EVENT` | `u16 eventSeq` |
+| `0x80` | `S_WELCOME` | `u8 protoVer`, `u16 yourEntityId`, `u32 serverTick`, `u16 mapId`, `u32 raidEndTick` |
+| `0x81` | `S_REJECT` | `u8 reason` (bad ticket, version mismatch, room full) |
+| `0x84` | `S_PONG` | echo + `u32 serverTimeMs` |
+| `0x85` | `S_INVENTORY` | full inventory state, reliable, **only on change** — not per tick |
+| `0x86` | `S_RAID_STATE` | timer, zone states — 1 Hz, it changes slowly |
+
+**`protoVer` is checked in `C_HELLO` and mismatches are rejected with a message the
+UI can show.** A browser game will have stale tabs connected across a deploy; this
+is not hypothetical.
+
+---
+
+## 6. The `Transport` interface
+
+The one thing that makes the WebRTC swap real rather than aspirational:
+
+```ts
+export interface Transport {
+  send(bytes: ArrayBufferView, channel: Channel): void;
+  onMessage(cb: (bytes: DataView, channel: Channel) => void): void;
+  onStateChange(cb: (s: TransportState) => void): void;
+  close(): void;
+  readonly rttMs: number;
+  readonly state: TransportState;
+}
+
+export const enum Channel {
+  Unreliable = 0,   // C_INPUT, S_SNAPSHOT      — droppable, latest-wins
+  Reliable   = 1,   // hello, events, inventory — ordered, guaranteed
+}
+```
+
+`wsTransport` implements both channels over one socket (reliability is free, order
+is free). `webrtcTransport` maps `Unreliable` to a datagram channel with
+`maxRetransmits: 0, ordered: false` and `Reliable` to a second ordered channel.
+**Because game code already treats `Unreliable` as droppable — via input redundancy
+(§5.2) and delta baselines (§5.3) — nothing above the transport changes.** Build
+the WS transport in M0 with these semantics *pretended*, and drop 2% of outgoing
+snapshots in dev builds so the pretence is tested. If you don't inject loss from
+day one, the WebRTC swap will surface a year of latent assumptions at once.
+
+---
+
+## 7. ECS component list
+
+`bitECS`, SoA, one `World` per raid on the server and one on the client. Entity
+budget 4096 (id fits `u16` with room for generation bits).
+
+### Shared — replicated
+
+| Component | Fields | Notes |
+|---|---|---|
+| `Position` | `x,y,z: f32` | source of truth for transforms |
+| `Rotation` | `yaw,pitch: f32` | players/drones; no roll |
+| `Orientation` | `x,y,z,w: f32` | free-rotating entities only |
+| `Velocity` | `x,y,z: f32` | |
+| `NetworkId` | `id: ui16` | wire id, stable for entity lifetime |
+| `Replicated` | `mask: ui8, priority: ui8, lastSentTick: ui32` | drives §5.3 |
+| `Owner` | `clientId: ui16` | 0 = server-owned |
+| `Health` | `current: ui16, max: ui16, lastDamageTick: ui32` | |
+| `Team` | `id: ui8` | |
+| `MoveState` | `flags: ui8, coyoteTicks: ui8, lastGroundTick: ui32` | grounded/crouch/ads/sprint |
+| `WeaponSlot` | `configId: ui16, ammoMag: ui16, ammoReserve: ui16, nextFireTick: ui32, shotIndex: ui16, reloadEndTick: ui32` | `shotIndex` drives the deterministic spray |
+| `Hitbox` | `configId: ui16` | *dimensions live in config, not per-entity* |
+| `Extracting` | `zoneId: ui8, startTick: ui32, progressTicks: ui16` | |
+| `Corpse` | `ownerClientId: ui16, despawnTick: ui32` | |
+
+Tags (zero-size): `PlayerTag`, `DroneTag`, `LootTag`, `ContainerTag`, `ExtractZoneTag`.
+
+### Server-only
+
+| Component | Fields |
+|---|---|
+| `AIState` | `behaviour: ui8, targetEid: ui16, alertLevel: ui8, lastSeenTick: ui32, nodeIndex: ui8` |
+| `Perception` | `fovCos: f32, rangeSq: f32, lastLosTick: ui32` |
+| `PatrolRoute` | `routeId: ui16, nodeIndex: ui8, waitUntilTick: ui32` |
+| `RapierHandle` | `body: ui32, collider: ui32` |
+| `LootTable` | `tableId: ui16, seed: ui32, opened: ui8` |
+
+### Client-only
+
+| Component | Fields |
+|---|---|
+| `RenderRef` | `index: ui32` — into a plain JS array of `Object3D` |
+| `InterpBuffer` | ring of 4 `{tick, pos, rot}` — feeds the 100 ms buffer |
+| `PrevTransform` | `x,y,z,yaw,pitch: f32` — for render-time smoothing |
+| `Predicted` | tag — the local player only |
+| `AudioEmitter` | `busId: ui8, lastPlayTick: ui32` |
+
+### Inventory is deliberately not in the ECS
+
+Inventory is variable-length, sparse, and cold. bitECS is for fixed-size hot data
+touched every tick. Inventory lives in a side table on the server —
+`Map<eid, ItemInstance[]>` — replicated with `S_INVENTORY` only when it changes,
+and never touched by the tick loop. Forcing it into SoA components would mean a
+fixed max slot count and a lot of wasted TypedArray, for zero benefit.
+
+---
+
+## 8. Adding a weapon, an enemy, or a skill
+
+The brief's M5 test — "if adding a weapon touches more than its own config file and
+assets, the design failed". Here is the mechanism that makes that true, plus the
+test that enforces it.
+
+### Stable numeric ids
+
+Config ids go on the wire (`weaponId` in `SHOT_FIRED`, `configId` in the spawn
+descriptor), so they cannot be derived from filenames or array order — a rename or
+an alphabetical reshuffle would silently repoint every id.
+
+`shared/src/config/ids.lock.json` is a committed, append-only map:
+
+```json
+{ "weapon": { "vk9": 1, "hs3_carbine": 2 },
+  "enemy":  { "sentry_drone": 1 },
+  "skill":  { "steady_hands": 1 } }
+```
+
+`tools/config-lock.ts` runs in CI: new config files get the next free id appended;
+**removing or changing an existing id fails the build.** Retired content gets a
+`"retired": true` flag, never a reused id.
+
+### A weapon is data
+
+`shared/src/config/weapons/vk9.json`:
+
+```jsonc
+{
+  "name": "VK-9",
+  "fireMode": "auto",            // enum → strategy table, see below
+  "rpm": 680,
+  "damage": { "base": 34, "headMult": 2.1, "falloff": [[0,1],[25,1],[55,0.62]] },
+  "magazine": 30,
+  "reloadMs": { "tactical": 1850, "empty": 2400 },
+  "adsMs": 180,
+  "spray": [[0,0],[0.1,0.9],[0.3,1.7], /* … 30 entries, degrees, deterministic */],
+  "cone": { "hipBase": 2.4, "adsBase": 0.15, "bloomPerShot": 0.22, "decayPerSec": 3.1 },
+  "recoil": {
+    "camera":    { "kick": 1.4, "stiffness": 120, "damping": 14, "returnFrac": 0.70 },
+    "viewmodel": { "kick": 3.2, "stiffness": 210, "damping": 18, "returnFrac": 0.95 }
+  },
+  "hitbox": "humanoid_std",
+  "audio": { "fire": "vk9_fire", "tail": "vk9_tail", "reload": "vk9_reload" },
+  "assets": { "viewmodel": "weapons/vk9/vm.glb", "world": "weapons/vk9/world.glb" }
+}
+```
+
+Drop the file in, run the build, and it exists — client, server, feel lab and
+loadout screen. The `returnFrac: 0.70` is the brief's "returns to ~70% of origin"
+made into a per-weapon number, which is where it belongs.
+
+The **only** case that touches code is a genuinely new *behaviour* — a charge-up
+weapon, say. That adds one `fireMode` enum value and one entry in the strategy
+table in `shared/sim/weapons.ts`. One enum, one file, one function. Same pattern for
+enemies (`behaviour` names index a node table in `server-raid/src/ai/`) and skills
+(`SkillEffect` is a tagged union with one resolver per tag, applied to a stat block
+before the sim reads it — skills never branch inside sim code).
+
+### The enforcing test
+
+```
+test("adding a weapon touches only config and assets", ...)
+```
+
+A test that reads `git diff --name-only` against the merge base and asserts that a
+changeset adding `config/weapons/*.json` modifies nothing under `sim/`, `render/`,
+`net/`, or `ai/` — unless it also adds a `fireMode`, in which case exactly one sim
+file may change. Write this in M0. It is worthless in M5, because by then the
+violations already exist.
+
+---
+
+## 9. Raid server ↔ meta service
+
+The brief's rule — raid server never writes the DB — is right and the interesting
+part is what makes it *safe*, because "the raid server reports a result and the meta
+service applies it" is an item-duplication exploit unless the meta service verifies
+rather than trusts.
+
+```
+1. matchmaker → meta:  create match, players P1..P8, loadouts L1..L8
+2. meta:               ESCROW — move each loadout's items stash → in_raid,
+                       row-locked, in one transaction
+3. meta:               issue signed ticket per player (Ed25519):
+                       { matchId, playerId, loadoutSnapshot, lootSeed, exp }
+4. meta → raid server: match config + lootSeed + public key set
+5. player → raid:      C_HELLO carrying the ticket
+6. raid:               verify signature locally. NEVER queries the DB.
+7. …12 minutes…
+8. raid → meta:        signed RaidResult { matchId, per-player { survived,
+                       extractedItemIds[], killedBy } }
+9. meta:               validate, apply, idempotent on matchId
+```
+
+**Why this is safe:**
+
+- **Escrow.** The items are already out of the stash at step 2. A player cannot
+  enter two raids with the same gun, and a raid-server crash cannot duplicate it.
+- **`lootSeed` is issued by meta.** The raid server derives in-raid loot from it
+  deterministically. At step 9 the meta service **re-derives the same loot set** and
+  rejects any extracted item that is neither escrowed-in nor derivable from the
+  seed. This is what stops a compromised raid server from minting items, and it
+  costs one function that both services import from `shared`.
+- **Idempotent on `matchId`.** Step 9 will be retried; it must be safe.
+- **Timeout policy.** If no result arrives within `raidDuration + grace`, meta
+  resolves the match itself under a stated policy. **I need your decision on what
+  that policy is** — see the review notes. Silence here means the first server crash
+  eats eight players' kit and there is no code path to give it back.
+
+The raid server holds no durable state, so it can be killed and rescheduled freely,
+which is the point.
+
+---
+
+## 10. Risks I think are underestimated
+
+Ordered by how expensive they are to fix late.
+
+1. **SSR + GTAO at 640×360 with no TAA is a genuine conflict, not a tuning problem.**
+   Both techniques are normally *temporally* accumulated; that's how they get from
+   noisy to clean. The brief bans TAA (correctly — it destroys pixel art) and then
+   asks for both. At 640×360 with spatial denoising only, SSR on a wet floor will
+   crawl and boil under camera rotation, and it will be worst exactly where it is
+   most visible.
+   **Recommendation:** cut SSR. Use **planar reflections** for the wet floors —
+   they are flat, there are few of them, a mirrored camera pass at quarter res is
+   cheap, and it is temporally stable by construction. It will also look *better*
+   than SSR, which cannot reflect anything off-screen — a serious limitation in
+   tight interiors. For AO, bake into lightmaps for static geometry and run a small
+   spatial-only GTAO with a fixed (screen-space, not frame-varying) sample rotation
+   for dynamic objects. A fixed pattern with no temporal jitter means the noise is
+   *static*, which reads as texture rather than shimmer, and at 360p with dither on
+   top it disappears.
+
+2. **Shader compilation stalls.** In WebGL, the first draw with a new program can
+   block for 100–400 ms. The first muzzle flash of every session will hitch, and it
+   will hitch during a gunfight. Fix: `KHR_parallel_shader_compile`, and a warmup
+   pass during map load that renders one triangle with every material/permutation
+   off-screen. Cheap to build in M2, miserable to retrofit.
+
+3. **Cheating, and the fact that colour-pop cores make it worse.** A browser client
+   with permanent item loss is the maximum incentive there is, and the client holds
+   every entity position it is sent. AoI culling is not a bandwidth optimisation, it
+   is the *only* real anti-wallhack available — build it in M3 with the raid, not
+   as an M6 optimisation. And note the tension: **"data cores pulse electric green,
+   faintly visible through geometry" is a wallhack for the most valuable object in
+   the game, shipped as a feature.** It is a lovely idea. It also means every player
+   knows where the loot is, which removes the search from a game whose loop is
+   "the loot pulls you deeper". I'd limit the through-wall visibility to a short
+   range (~15 m) and to cores you have already seen, which keeps the look and the
+   tension.
+
+4. **M1 depends on M2 to be evaluable.** The brief puts "the complete muzzle event"
+   in M1 and "bloom reads only from the colour target's emissive channel" in M2. A
+   muzzle flash without the colour-pop composite and bloom is not the muzzle flash
+   you'd be judging. Since M1 is explicitly the milestone you won't sign off until
+   the gun feels right, this matters.
+   **Recommendation:** pull a minimal version of the composite — low-res target,
+   colour layer, additive composite, bloom — forward into M1. Skip GTAO, SSR,
+   dither, grain, CA. It's maybe two days and it makes M1's acceptance test real.
+
+5. **Audio latency is not controllable and gun feel depends on it.** WebAudio adds
+   20–40 ms of output latency you cannot remove, and `AudioContext` needs a user
+   gesture to start. Fix what you can: pre-decode every sample to `AudioBuffer` at
+   load (never `decodeAudioData` at fire time), schedule with `ctx.currentTime` and
+   never `setTimeout`, use `latencyHint: 'interactive'`, and fire audio from the
+   *predicted* local shot rather than waiting for server confirmation. Also: one
+   `ConvolverNode` per space on a send bus, not per source — per-source convolution
+   at the particle counts in the brief will cost more CPU than the entire sim.
+
+6. **Lightmap baking is a content pipeline nobody has budgeted.** "Baked lightmaps
+   for static geometry" means Blender bake → atlas → second UV set → glTF, plus a
+   re-bake every time the greybox changes. That's a tool, a convention, and an
+   artist workflow. It belongs in M2 and it should be scoped explicitly, or it will
+   quietly become "we'll just use dynamic lights" and the frame budget will go.
+
+7. **250 ms lag compensation against permanent item loss.** Mechanically correct,
+   emotionally brutal. Dying behind cover and losing an hour of accumulated gear is
+   a different experience from dying behind cover in a respawn shooter. Consider
+   200 ms, and consider showing the killer's ping on the death screen.
+
+8. **30 Hz gives real peeker's advantage.** 33 ms tick + 100 ms interpolation means
+   a peeker sees a defender roughly 130 ms stale. At a 250 ms TTK that is decisive.
+   The sub-tick timestamps in §3 help; the interpolation buffer is the bigger term.
+   Consider making it adaptive (60–100 ms based on measured jitter) rather than a
+   fixed 100 ms.
+
+9. **Bandwidth has ~2× headroom, not 10×** (§5.3). Fine for v1, but it means the
+   drone count and the map's sightlines are network-budget decisions, not just
+   design decisions. Wire `tools/protocol-size.ts` into CI in M0.
+
+10. **`bitECS` + Rapier is two sources of truth for transforms.** §3 states the
+    rule; it needs to be a lint or a debug assertion, because it will be violated by
+    someone writing an AI system at 2am.
+
+## 11. Decisions in the brief I'd change
+
+Everything not listed here, I agree with — including the ones that look expensive
+(server-authoritative inventory, binary protocol from day one, shared sim package).
+
+| # | Brief says | I'd change it to | Why |
+|---|---|---|---|
+| 1 | SSR on wet floors and metal | **Planar reflections** for wet floors; drop SSR | §10.1 — SSR without TAA at 360p boils, and can't reflect off-screen geometry in tight interiors |
+| 2 | GTAO at high quality | GTAO with a **fixed** sample rotation + bake static AO | §10.1 — static noise reads as texture, rotating noise reads as a bug |
+| 3 | Full post stack in M2 | **Minimal composite + bloom in M1** | §10.4 — otherwise M1's acceptance criterion can't be evaluated |
+| 4 | Lag comp clamped to 250 ms | 200 ms | §10.7 — interacts badly with permanent loss |
+| 5 | 100 ms interpolation buffer | Adaptive 60–100 ms | §10.8 — peeker's advantage |
+| 6 | Rapier physics (unqualified) | `KinematicCharacterController` for players/drones; dynamic bodies only for cosmetic debris | §3 — dynamic-body solvers aren't reproducible enough for prediction |
+| 7 | Cores visible through geometry | Range-limited (~15 m) and only once seen | §10.3 — it's a wallhack on the objective |
+| 8 | "Cool desaturated base" | **Split-tone**: cool shadows, warm highlights | `ui.jpg`'s ink measures H=60.0° — the reference's highlights are warm, and a uniformly cool grade contradicts it |
+
+One non-change worth stating: **WebGL2, not WebGPU, for M0–M5.** WebGPU would be
+better for the tier-3 GPGPU particles, but R3F's WebGPU path is still moving, and
+`postprocessing`'s WebGL2 pass stack is mature and is most of §7's rendering work.
+Tier-1 stateless particles (the workhorse) are pure vertex-shader maths and need
+nothing WebGPU offers; tier-3 ping-pong works fine with WebGL2 float targets. Keep
+the post stack behind a thin interface and revisit after M5.
+
+---
+
+## 12. What I need from you
+
+Blocking — M0 cannot start without these:
+
+1. **Target browser matrix.** Chrome-only for v1, or Safari too? Safari's WebGL2
+   float-target support, WebAudio behaviour, and `SharedArrayBuffer` availability
+   all differ, and it changes the post stack.
+2. **`ids.lock.json` policy** (§8): confirm append-only with retirement flags.
+3. **Raid-server crash policy** (§9): if a raid server dies mid-match, do players
+   get their escrowed loadout back, or lose it? This is a design decision with a
+   direct code path and there is no safe default.
+
+Blocking for M1:
+
+4. **Audio samples.** Layered transient + body + tail, ×3–4 round-robin variants,
+   for one weapon. I cannot produce these and gun feel is half audio. Also 3–4
+   impulse responses (vault interior, corridor, open courtyard, stairwell).
+5. **The weapon.** A viewmodel `.glb` and a world model for the M1 gun, plus the
+   hand rig. Greybox geometry I can generate; a viewmodel that feels good is art.
+
+Blocking for M2:
+
+6. **Font licence.** A condensed technical face at two weights. If the `ui.jpg`
+   Japanese typography is wanted in-game (not just in key art), I need a JP glyph
+   set and confirmation it's licensable for web embedding — that's a very different
+   cost from a Latin-only face. See art-direction §9.
+7. **Reference for the data cores.** No supplied image contains the electric green;
+   `core.green` in art-direction §4 is my invention and it's the one accent with no
+   grounding.
+8. **A "this is right" screenshot.** The single most useful thing you can give me
+   for M2 is one image — mine, someone else's, a paintover — that you'd accept as
+   the target frame. Everything in art-direction §2–5 is measured, but measurement
+   can't tell me which of two defensible grades you want.
+
+Non-blocking but needed before M4:
+
+9. Hosting shape: how are raid servers scheduled (one process per match? a pool?),
+   and where does the matchmaker live? It's not in the two-service split and it
+   needs to be somewhere.
+10. Whether accounts are email/password, OAuth, or anonymous-with-upgrade.
+
+---
+
+## 13. One process note
+
+`instructions.md` says to paste the kickoff "with `CLAUDE.md` in place", but there
+is no `CLAUDE.md` in the repo. The non-negotiables table, the React rule, the
+palette budget, and the module-boundary rules in §1 are exactly the things that
+should be in it so they survive into every future session. I have not written one,
+because you asked me to stop after these documents — say the word and it's ten
+minutes.
