@@ -302,6 +302,13 @@ cannot cost you ammo).
 | 5 | `u32` | `ackedClientTick` — last input consumed from *this* client |
 | 9 | `u16` | `baselineTick` — 0 means keyframe |
 | 11 | `u8` | `flags` — bit0 keyframe, bit1 more-follows |
+| 12 | `i8` | `inputBacklog` — commands still queued for this client, −1 if none |
+
+`inputBacklog` is the feedback signal for the client's tick-rate steering. Client
+and server both run at 30Hz but from unrelated clocks (rAF against a timer
+deadline), so without a control loop the server's input queue wanders between
+empty and backed up — and an empty queue means the server has no command for a
+tick the client has already predicted. See §14.
 
 **Local player block — always full, never delta** (23 B). Reconciliation needs an
 unambiguous authoritative state every tick; delta-compressing it saves 15 bytes and
@@ -340,6 +347,12 @@ Per-entity record (2 B header + present fields):
 | `u8` | `stateFlags` | bit 3 |
 | `u8` | `health` | bit 4 |
 | … | spawn descriptor | bit 5 |
+| `u32` | orientation — smallest-three quaternion | bit 6 |
+
+Bit 6 exists for entities that tumble: physics props, and later dropped kit and
+debris. Players never set it — they replicate `yaw`/`pitch` instead, which is
+smaller and is what the sim actually stores. A packed quaternion is 4 bytes for
+under 0.2° of error, against 16 for four floats.
 
 Spawn descriptor: `u8 archetype`, `u16 configId`, `u8 team`, `u8 nameLen`,
 `utf8[nameLen]`. Sent once when the entity enters the client's interest set; if a
@@ -821,3 +834,64 @@ The M0 acceptance evidence: `packages/client/test/prediction.test.ts` runs a rea
 authoritative sim and a real client `Prediction` over one command stream and
 asserts **zero corrections** at 400ms latency with one-in-three snapshots
 dropped. If any of the above is ever violated, that number stops being zero.
+
+---
+
+## 14. Movement stutter, and what the M0 tests could not see
+
+M0 shipped visibly stuttery in play while every test passed. Worth recording,
+because the gap was in what was being measured, not in how hard.
+
+`prediction.test.ts` drives an *idealised* server that consumes exactly one
+command per tick. Real client and server clocks — rAF against a timer deadline —
+drift and jitter against each other constantly, so the server's input queue is
+regularly empty. That case never occurred in the test, and three faults lived in
+it. Measured on a localhost-quality link: **148 backwards jumps in 20 seconds**,
+each up to a full tick of travel (~0.21m at walking speed).
+
+1. **The client discarded its command history whenever it adopted server state.**
+   The next ack then named a tick it no longer held, so it adopted again, and
+   again — 593 adoptions in 600 ticks. Commands newer than the ack are still in
+   flight and must survive; only what the server has actually consumed may be
+   retired.
+2. **The client acted on repeated acks.** A server with no command for a tick
+   repeats its last ack, and the local block that comes with it is staler than
+   what the client has already folded in. Reconciling against it means adopting
+   a stale position and dropping live input. Acks that do not advance now return
+   immediately.
+3. **The server invented a command when its queue was dry.** That puts it one
+   simulation step ahead of the client for a tick the client already predicted —
+   a guaranteed disagreement. **One client command is one simulation step,
+   always.** When the queue is dry the server now *holds* the player rather than
+   fabricating input, and only simulates them without input after a 200ms grace
+   window, at which point their connection is in trouble anyway.
+
+On top of that, `inputBacklog` (§5.3) closes a control loop: the client trims its
+tick production by a few percent to hold the server's queue at ~1.5 commands.
+That is worth ~2× fewer held ticks under clock drift. It is the smallest of the
+four fixes and it is stated that way in the tests.
+
+The regression suite is `test/netcode-loop.test.ts`, which drives the **real**
+`Room` and the **real** `Prediction` through a link with configurable latency,
+jitter, loss and clock drift. It lives in the root `test/` directory because
+client may not import server and server may not import client — the boundary
+rule that CI enforces is exactly what kept this seam untested. It asserts what a
+player would actually notice: that the rendered position never moves backwards.
+
+### Rapier is in, on the server only
+
+Props (crates, and later dropped kit and debris) are simulated by Rapier on the
+authority and replicated like any other entity — position plus a packed
+quaternion, snapshot-interpolated. **Nobody predicts a crate**, so props need
+none of the cross-engine determinism that player movement needs, and player
+movement stays on the swept-AABB solver where that determinism is provable.
+
+Players appear in the Rapier world as kinematic bodies driven from ECS
+`Position`, so they shove props without props ever shoving them back. The
+asymmetry is deliberate: a prop that could displace a player would be a prop
+that could desync prediction.
+
+Bandwidth: a prop at rest is asleep, so its quantised transform is byte-identical
+tick to tick, the delta mask comes out empty, and it appears in no snapshot at
+all. Only props actually in motion are paid for. `tools/protocol-size.ts` models
+the pathological case (24 awake simultaneously: 22.6 KB/s, still inside budget).

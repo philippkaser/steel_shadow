@@ -17,7 +17,13 @@
 import type { BinaryReader } from "./reader.ts";
 import type { BinaryWriter } from "./writer.ts";
 
-export const PROTO_VERSION = 1;
+/**
+ * Bumped to 2: the snapshot header gained `inputBacklog`, which the client's
+ * tick-rate steering needs (see client/src/game/loop.ts). A stale tab talking
+ * v1 would misparse every snapshot from the byte after the header onwards, so
+ * this is exactly the case `C_HELLO`'s version check exists for.
+ */
+export const PROTO_VERSION = 2;
 
 export const MsgId = {
   // client → server
@@ -52,6 +58,8 @@ export const CHANGE = {
   StateFlags: 1 << 3,
   Health: 1 << 4,
   Spawn: 1 << 5,
+  /** Full 3D rotation, for entities that tumble. Players use Rotation instead. */
+  Orientation: 1 << 6,
 } as const;
 
 /** Snapshot header flags. */
@@ -206,7 +214,7 @@ export interface LocalBlock {
 }
 
 export const LOCAL_BLOCK_BYTES = 23;
-export const SNAPSHOT_HEADER_BYTES = 12;
+export const SNAPSHOT_HEADER_BYTES = 13;
 
 export function createLocalBlock(): LocalBlock {
   return {
@@ -237,6 +245,8 @@ export interface EntitySnapshot {
   qvx: number;
   qvy: number;
   qvz: number;
+  /** Smallest-three packed unit quaternion. Only set on tumbling entities. */
+  qOri: number;
   stateFlags: number;
   health: number;
   // Spawn descriptor — sent once, when the entity enters the interest set.
@@ -257,6 +267,7 @@ export function createEntitySnapshot(eid = 0): EntitySnapshot {
     qvx: 0,
     qvy: 0,
     qvz: 0,
+    qOri: 0,
     stateFlags: 0,
     health: 0,
     archetype: 0,
@@ -276,6 +287,7 @@ export function copyEntitySnapshot(src: EntitySnapshot, dst: EntitySnapshot): En
   dst.qvx = src.qvx;
   dst.qvy = src.qvy;
   dst.qvz = src.qvz;
+  dst.qOri = src.qOri;
   dst.stateFlags = src.stateFlags;
   dst.health = src.health;
   dst.archetype = src.archetype;
@@ -301,7 +313,8 @@ export function computeChangeMask(
       CHANGE.Rotation |
       CHANGE.Velocity |
       CHANGE.StateFlags |
-      CHANGE.Health
+      CHANGE.Health |
+      (next.qOri !== 0 ? CHANGE.Orientation : 0)
     );
   }
   let mask = 0;
@@ -311,6 +324,7 @@ export function computeChangeMask(
     mask |= CHANGE.Velocity;
   if (prev.stateFlags !== next.stateFlags) mask |= CHANGE.StateFlags;
   if (prev.health !== next.health) mask |= CHANGE.Health;
+  if (prev.qOri !== next.qOri) mask |= CHANGE.Orientation;
   return mask;
 }
 
@@ -319,6 +333,19 @@ export interface SnapshotHeader {
   ackedClientTick: number;
   baselineTick: number;
   flags: number;
+  /**
+   * How many of this client's commands are still queued on the server after
+   * this tick consumed one, or −1 if the queue was empty and the server had
+   * nothing to simulate.
+   *
+   * This is the feedback signal for the client's tick-rate steering. Client and
+   * server both nominally run at 30Hz but from unrelated clocks — rAF versus a
+   * timer deadline — so their phase drifts continuously. Without a control
+   * loop the server's queue oscillates between empty and backed up, and an
+   * empty queue means the server has no command for a tick the client has
+   * already predicted. One byte per snapshot buys a stable pipeline.
+   */
+  inputBacklog: number;
 }
 
 export function writeSnapshotHeader(w: BinaryWriter, h: SnapshotHeader): void {
@@ -326,7 +353,8 @@ export function writeSnapshotHeader(w: BinaryWriter, h: SnapshotHeader): void {
     .u32(h.serverTick)
     .u32(h.ackedClientTick)
     .u16(h.baselineTick & 0xffff)
-    .u8(h.flags);
+    .u8(h.flags)
+    .i8(h.inputBacklog);
 }
 
 export function writeLocalBlock(w: BinaryWriter, b: LocalBlock): void {
@@ -353,6 +381,7 @@ export function writeEntityRecord(w: BinaryWriter, e: EntitySnapshot, mask: numb
   if (mask & CHANGE.StateFlags) w.u8(e.stateFlags);
   if (mask & CHANGE.Health) w.u8(e.health);
   if (mask & CHANGE.Spawn) w.u8(e.archetype).u16(e.configId).u8(e.team).str8(e.name);
+  if (mask & CHANGE.Orientation) w.u32(e.qOri);
 }
 
 /** Bytes an entity record occupies for a given mask — used by the size budget tool. */
@@ -364,6 +393,7 @@ export function entityRecordBytes(mask: number, nameBytes = 0): number {
   if (mask & CHANGE.StateFlags) n += 1;
   if (mask & CHANGE.Health) n += 1;
   if (mask & CHANGE.Spawn) n += 5 + nameBytes;
+  if (mask & CHANGE.Orientation) n += 4;
   return n;
 }
 
@@ -382,7 +412,7 @@ export interface DecodedSnapshot {
 
 export function createDecodedSnapshot(): DecodedSnapshot {
   return {
-    header: { serverTick: 0, ackedClientTick: 0, baselineTick: 0, flags: 0 },
+    header: { serverTick: 0, ackedClientTick: 0, baselineTick: 0, flags: 0, inputBacklog: 0 },
     local: createLocalBlock(),
     removed: [],
     records: [],
@@ -400,6 +430,7 @@ export function readSnapshot(r: BinaryReader, out: DecodedSnapshot): DecodedSnap
   h.ackedClientTick = r.u32();
   h.baselineTick = r.u16();
   h.flags = r.u8();
+  h.inputBacklog = r.i8();
 
   const b = out.local;
   b.qx = r.u16();
@@ -448,6 +479,7 @@ export function readSnapshot(r: BinaryReader, out: DecodedSnapshot): DecodedSnap
       s.team = r.u8();
       s.name = r.str8();
     }
+    if (mask & CHANGE.Orientation) s.qOri = r.u32();
     out.records.push({ eid, mask, state: s });
   }
   return out;
@@ -503,6 +535,7 @@ export function applySnapshot(
       target.team = s.team;
       target.name = s.name;
     }
+    if (rec.mask & CHANGE.Orientation) target.qOri = s.qOri;
   }
   return out;
 }

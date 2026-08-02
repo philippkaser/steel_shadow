@@ -4,11 +4,17 @@ Browser-based PvPvE extraction shooter. Monochrome cyberpunk, hi-fi pixel art,
 brutal gunplay, permanent gear loss. 8 players, one dense vertical map, 12-minute
 raid timer.
 
-**Current state: M0 landed.** Monorepo, 30Hz raid server, binary protocol, ECS
-and sim in `shared/`, R3F client with prediction and reconciliation. Two capsules
-in a grey-box room. No art, no weapons, no raid rules — M0 exists to prove the
-netcode and it does: the parity test holds at **zero prediction corrections**
-under 400ms latency and one-in-three packet loss.
+**Current state: M0 landed, plus a physics sandbox.** Monorepo, 30Hz raid server,
+binary protocol, ECS and sim in `shared/`, R3F client with prediction and
+reconciliation, and Rapier-simulated crates you can walk into and shove. No art,
+no weapons, no raid rules — M0 exists to prove the netcode and it does: the loop
+holds at **zero prediction corrections and zero backwards snaps** under latency,
+jitter, clock drift and 25% packet loss.
+
+Movement stuttered badly on first play despite every M0 test passing. Three
+netcode faults, all invisible to a test that assumed a perfectly-paced server.
+The rules that came out of it are in "Netcode" below; the post-mortem and the
+regression suite are in `docs/architecture.md` §14.
 
 Next up is **M1 — the vertical slice**, which is gated on the two assets in
 "Blocking M1" below. Read `README.md` for how to run it.
@@ -109,6 +115,16 @@ These are the ones that get violated by accident. Several should be CI checks
 
 - Binary only in the hot path. All packing/unpacking goes through
   `shared/protocol/quantize.ts` — one definition per quantity.
+- **One client command is one simulation step, always.** If the server invents a
+  step because its input queue was dry, it is one tick of travel ahead of the
+  client for a tick the client already predicted, and the player gets yanked
+  backwards. When the queue is dry, hold — don't fabricate.
+- **Never act on a repeated ack.** A snapshot whose `ackedClientTick` you have
+  already folded in carries a staler local block than the one you have. Acting
+  on it adopts a stale position and drops live input.
+- **Never discard unacked commands.** Retire only what the server has actually
+  consumed; commands newer than the ack are still in flight. Dropping them makes
+  the next ack unresolvable, which cascades into permanent snapping.
 - Config ids go on the wire. They come from `shared/src/config/ids.lock.json`,
   which is append-only. Never derive an id from a filename or array index.
 - `HIT_CONFIRM` goes only to the shooter; `DAMAGE_TAKEN` only to the victim.
@@ -167,6 +183,10 @@ bun run check        # types, module boundaries, config ids, bandwidth budget
 bun run ids:sync     # append ids for new config files
 ```
 
+Raid server env: `PORT`, `STEEL_SEED`, `STEEL_PROPS` (sandbox crate count,
+default 24), `STEEL_SNAPSHOT_LOSS` (default 0.02 outside production).
+Client query params: `?raid=ws://…`, `?loss=`, `?debug=1` (exposes `window.__steel`).
+
 `bun run check` is CI. It enforces the hard rules above mechanically:
 `check:boundaries` fails a build where `shared` imports an engine or where
 anything outside `client/src/render` and `client/src/ui` imports React;
@@ -207,12 +227,13 @@ through-wall core glow, and the split-tone grade. Read them as open questions.
 Three calls made while building M0. None contradicts a non-negotiable, but say
 so if you disagree.
 
-- **Rapier is not in M0.** The M0 map is entirely axis-aligned, so a swept-AABB
-  solver is exact, needs no wasm init on either runtime, and is trivially
-  identical between prediction and authority — which is the property M0 exists
-  to demonstrate. Rapier arrives in M1 with real geometry, as a second
-  implementation of `CollisionWorld` in `shared/sim/collision.ts`. Nothing above
-  that interface changes.
+- **Player movement does not use Rapier; the physics sandbox does.** Movement
+  runs on a swept-AABB solver in `shared/sim/collision.ts` because prediction
+  needs client and server to agree bit for bit, and the M0 map is entirely
+  axis-aligned so that solver is exact. Rapier now runs **server-side only**,
+  for physics props — nobody predicts a crate, so props need none of that
+  determinism. Rapier becomes a second implementation of `CollisionWorld` for
+  player movement in M1, when the map stops being axis-aligned.
 - **Players collide as an AABB and render as a capsule** (Quake/Source
   convention). Capsule-vs-AABB has rounded Minkowski edges that catch on
   corners, and the difference is invisible at these speeds.

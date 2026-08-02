@@ -3,8 +3,10 @@
  */
 
 import {
+  ARCHETYPE,
   CHANGE,
   Health,
+  Orientation,
   MoveState,
   Position,
   Rotation,
@@ -19,6 +21,7 @@ import {
   quantizePitch,
   quantizePosXZ,
   quantizePosY,
+  quantizeQuat,
   quantizeVel,
   quantizeYaw,
   writeEntityRecord,
@@ -103,12 +106,44 @@ export function buildAndSendSnapshots(room: Room): void {
     s.qvx = 0;
     s.qvy = 0;
     s.qvz = 0;
+    s.qOri = 0; // players replicate yaw/pitch, not a full quaternion
     s.stateFlags = MoveState.flags[eid]!;
     s.health = Math.min(255, Health.current[eid]!);
     s.archetype = room.archetypeOf(eid);
     s.configId = 0;
     s.team = client.team;
     s.name = client.name;
+    currentStates.set(eid, s);
+  }
+
+  // Physics props. Position and orientation only — they have no health, no
+  // state flags and no name. A sleeping prop quantises to exactly what it
+  // quantised to last tick, so `computeChangeMask` returns 0 and it costs
+  // nothing at all until something hits it.
+  for (let i = 0; i < room.propEids.length; i++) {
+    const eid = room.propEids[i]!;
+    const s = takeState();
+    s.eid = eid;
+    s.qx = quantizePosXZ(Position.x[eid]!);
+    s.qy = quantizePosY(Position.y[eid]!);
+    s.qz = quantizePosXZ(Position.z[eid]!);
+    s.qYaw = 0;
+    s.qPitch = 0;
+    s.qvx = 0;
+    s.qvy = 0;
+    s.qvz = 0;
+    s.qOri = quantizeQuat(
+      Orientation.x[eid]!,
+      Orientation.y[eid]!,
+      Orientation.z[eid]!,
+      Orientation.w[eid]!,
+    );
+    s.stateFlags = 0;
+    s.health = 0;
+    s.archetype = ARCHETYPE.Prop;
+    s.configId = 0;
+    s.team = 0;
+    s.name = "";
     currentStates.set(eid, s);
   }
 
@@ -125,6 +160,7 @@ export function buildAndSendSnapshots(room: Room): void {
       ackedClientTick: client.lastProcessedClientTick,
       baselineTick: keyframe ? 0 : client.lastAckedServerTick,
       flags: keyframe ? SNAP_FLAG.Keyframe : 0,
+      inputBacklog: client.inputBacklog,
     });
 
     // Local player block — always full, never delta.

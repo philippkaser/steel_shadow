@@ -24,6 +24,42 @@ const TWO_PI = 6.283185307179586;
 /** radians per pixel of mouse movement at sensitivity 1. */
 const BASE_SENSITIVITY = 0.0022;
 
+/**
+ * Keys we deliberately leave to the browser even while the pointer is captured.
+ * Escape must work or the player cannot release the pointer, and the reload and
+ * devtools keys are not ours to take.
+ */
+const PASSTHROUGH = new Set(["Escape", "F5", "F11", "F12"]);
+
+/**
+ * Should the game swallow this keydown?
+ *
+ * While the pointer is captured the page IS the game, so we swallow browser
+ * shortcuts wholesale rather than allow-listing the keys we happen to use.
+ *
+ * Ctrl+D is the motivating case and it is not exotic: Ctrl is crouch and D is
+ * strafe right, so crouch-strafing — a completely ordinary thing to do in a
+ * shooter — opens the bookmark dialog. Same family: Ctrl+S (save page), Ctrl+P
+ * (print), Ctrl+F (find), Ctrl+A, Ctrl+R, and the quick-find that Firefox
+ * triggers on apostrophe.
+ *
+ * When the pointer is NOT captured the player is looking at a web page and
+ * should get their browser back — we take only the keys that would scroll the
+ * canvas out from under them.
+ *
+ * Worth knowing: Ctrl+W, Ctrl+T, Ctrl+N and Alt+F4 are handled by the browser
+ * chrome above the page and are not cancelable from script. Nothing here can
+ * stop those; only fullscreen or a packaged build can.
+ *
+ * Exported as a pure function so it can be tested without a DOM — headless
+ * browsers will not grant pointer lock, so the captured branch is otherwise
+ * unreachable in an automated test.
+ */
+export function shouldSwallowKey(code: string, pointerLocked: boolean): boolean {
+  if (pointerLocked) return !PASSTHROUGH.has(code);
+  return code === "Space" || code === "Tab";
+}
+
 export class InputSampler {
   /** Live look angles, updated at frame rate. The camera reads these. */
   yaw = 0;
@@ -44,6 +80,7 @@ export class InputSampler {
     window.addEventListener("mousemove", this.onMouseMove);
     window.addEventListener("mousedown", this.onMouseDown);
     window.addEventListener("mouseup", this.onMouseUp);
+    window.addEventListener("contextmenu", this.onContextMenu);
     document.addEventListener("pointerlockchange", this.onPointerLockChange);
     window.addEventListener("blur", this.onBlur);
   }
@@ -56,6 +93,7 @@ export class InputSampler {
     window.removeEventListener("mousemove", this.onMouseMove);
     window.removeEventListener("mousedown", this.onMouseDown);
     window.removeEventListener("mouseup", this.onMouseUp);
+    window.removeEventListener("contextmenu", this.onContextMenu);
     document.removeEventListener("pointerlockchange", this.onPointerLockChange);
     window.removeEventListener("blur", this.onBlur);
   }
@@ -70,7 +108,7 @@ export class InputSampler {
 
   private onKeyDown = (e: KeyboardEvent): void => {
     this.down.add(e.code);
-    if (e.code === "Space") e.preventDefault();
+    if (shouldSwallowKey(e.code, this.pointerLocked)) e.preventDefault();
   };
 
   private onKeyUp = (e: KeyboardEvent): void => {
@@ -87,6 +125,11 @@ export class InputSampler {
 
   private onMouseUp = (e: MouseEvent): void => {
     this.down.delete(`Mouse${e.button}`);
+  };
+
+  /** Right mouse is ADS. It must not also open the context menu. */
+  private onContextMenu = (e: MouseEvent): void => {
+    e.preventDefault();
   };
 
   private onBlur = (): void => {

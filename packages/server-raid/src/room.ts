@@ -12,19 +12,27 @@ import {
   GREYBOX_M0_WORLD,
   Health,
   MAX_PLAYERS,
+  MOVE,
   MoveState,
   NetworkId,
+  Orientation,
   Owner,
   PlayerTag,
   Position,
+  PropTag,
   Replicated,
   Rotation,
   TICK_HZ,
   Team,
   Velocity,
   WeaponSlot,
+  BUTTON,
+  Rng,
+  STATE,
   createCharacterState,
   createGameWorld,
+  dcos,
+  dsin,
   dequantizeMoveAxis,
   dequantizePitch,
   dequantizeYaw,
@@ -34,12 +42,19 @@ import {
   type Command,
   type GameWorld,
 } from "@steel/shared";
-import { addComponent, addEntity, removeEntity } from "bitecs";
-import { ClientConn } from "./net/client.ts";
+import { addComponent, addEntity, hasComponent, removeEntity } from "bitecs";
+import { ClientConn, StepKind } from "./net/client.ts";
+import type { PhysicsWorld } from "./physics.ts";
 import { buildAndSendSnapshots } from "./net/snapshot.ts";
 
 /** Brief: 12-minute raid timer. Not enforced until M3; the clock runs from M0. */
 export const RAID_DURATION_TICKS = 12 * 60 * TICK_HZ;
+
+/** Half-extent of a sandbox crate. */
+const PROP_HALF = 0.28;
+/** How hard the interact key shoves a prop, and how far it reaches. */
+const SHOVE_IMPULSE = 26;
+const SHOVE_RANGE = 3.2;
 
 const scratchChar = createCharacterState();
 const scratchCmd: Command = { tick: 0, buttons: 0, moveX: 0, moveY: 0, yaw: 0, pitch: 0 };
@@ -57,13 +72,63 @@ export class Room {
 
   private nextSpawnIndex = 0;
 
-  constructor(readonly seed: number) {
+  /** Physics props, by entity id. Empty when the room runs without physics. */
+  readonly propEids: number[] = [];
+
+  constructor(
+    readonly seed: number,
+    readonly physics: PhysicsWorld | null = null,
+  ) {
     this.world = createGameWorld(seed);
     this.raidEndTick = RAID_DURATION_TICKS;
     // Reserve entity 0. `Owner.clientId === 0` means server-owned and
     // `conn.eid === 0` means unassigned, so id 0 has to be a sentinel and not
     // also a real player — bitECS would otherwise hand it to the first joiner.
     addEntity(this.world);
+
+    if (this.physics !== null) {
+      this.physics.addStaticGeometry(this.map.boxes);
+    }
+  }
+
+  /**
+   * Drop a grid of crates into the room so the physics can actually be poked at.
+   * Seeded, because nothing in a raid may depend on `Math.random`.
+   */
+  spawnProps(count: number): void {
+    if (this.physics === null || count <= 0) return;
+    const rng = new Rng(this.seed ^ 0x9e3779b9);
+    for (let i = 0; i < count; i++) {
+      const eid = addEntity(this.world);
+      addComponent(this.world, Position, eid);
+      addComponent(this.world, Orientation, eid);
+      addComponent(this.world, Velocity, eid);
+      addComponent(this.world, NetworkId, eid);
+      addComponent(this.world, Replicated, eid);
+      addComponent(this.world, PropTag, eid);
+
+      // Stacked in loose columns near the middle, so they start settling on
+      // each other rather than in a flat carpet.
+      const column = i % 8;
+      const layer = Math.floor(i / 8);
+      const x = -6 + (column % 4) * 3 + rng.range(-0.25, 0.25);
+      const z = -3 + Math.floor(column / 4) * 6 + rng.range(-0.25, 0.25);
+      const y = PROP_HALF + 0.05 + layer * (PROP_HALF * 2 + 0.06);
+
+      Position.x[eid] = x;
+      Position.y[eid] = y;
+      Position.z[eid] = z;
+      Orientation.x[eid] = 0;
+      Orientation.y[eid] = 0;
+      Orientation.z[eid] = 0;
+      Orientation.w[eid] = 1;
+      NetworkId.id[eid] = eid;
+      Replicated.mask[eid] = 0xff;
+      Replicated.priority[eid] = 0;
+
+      this.physics.addProp(eid, x, y, z, PROP_HALF);
+      this.propEids.push(eid);
+    }
   }
 
   get playerCount(): number {
@@ -121,17 +186,23 @@ export class Room {
     conn.team = Team.id[eid]!;
     conn.authed = true;
     this.clients.set(conn.id, conn);
+
+    this.physics?.addPlayer(eid, spawn.x, spawn.y, spawn.z);
   }
 
   removeClient(clientId: number): void {
     const conn = this.clients.get(clientId);
     if (conn === undefined) return;
-    if (conn.eid !== 0) removeEntity(this.world, conn.eid);
+    if (conn.eid !== 0) {
+      this.physics?.removePlayer(conn.eid);
+      removeEntity(this.world, conn.eid);
+    }
     this.clients.delete(clientId);
   }
 
-  archetypeOf(_eid: number): number {
-    // M0 replicates players only. M3 adds drones, loot and zones here.
+  archetypeOf(eid: number): number {
+    if (hasComponent(this.world, PropTag, eid)) return ARCHETYPE.Prop;
+    // M3 adds drones, loot and zones here.
     return ARCHETYPE.Player;
   }
 
@@ -146,13 +217,17 @@ export class Room {
 
     for (const client of this.clients.values()) {
       if (!client.authed) continue;
-      const cmd = client.nextCommand();
+      client.advance();
 
+      // Hold: no command for this tick, and the client is still healthy. Do not
+      // advance them at all — one command is one step, or prediction breaks.
+      // See the comment on ClientConn.advance().
+      if (client.stepKind === StepKind.Hold) continue;
+
+      const cmd = client.stepCommand;
       if (cmd === null) {
-        // No command has ever arrived — the player just joined, or their
-        // connection is dead. They are still in the world, so they still get
-        // simulated: gravity, collision and settling do not wait for input.
-        // Their look direction is held where it is rather than snapped to 0.
+        // Simulating without client input: gravity, collision and settling do
+        // not wait for a packet. Look direction is held rather than snapped.
         scratchCmd.tick = client.lastProcessedClientTick;
         scratchCmd.buttons = 0;
         scratchCmd.moveX = 0;
@@ -171,11 +246,110 @@ export class Room {
       readCharacter(client.eid, scratchChar);
       stepCharacter(scratchChar, scratchCmd, this.collision);
       writeCharacter(this.world, client.eid, scratchChar);
+
+      if (this.physics !== null) {
+        this.physics.setPlayerPosition(
+          client.eid,
+          scratchChar.x,
+          scratchChar.y,
+          scratchChar.z,
+          (scratchChar.flags & STATE.Crouched) !== 0,
+        );
+        // Edge-triggered, so holding the key does not fire an impulse a tick.
+        const pressed = (scratchCmd.buttons & (1 << BUTTON.Interact)) !== 0;
+        const wasPressed = (client.lastButtons & (1 << BUTTON.Interact)) !== 0;
+        if (pressed && !wasPressed) this.shove(scratchChar);
+        client.lastButtons = scratchCmd.buttons;
+      }
+    }
+
+    if (this.physics !== null) {
+      this.physics.step();
+      this.writeBackProps();
     }
 
     buildAndSendSnapshots(this);
 
     this.lastTickMs = performance.now() - t0;
     if (this.lastTickMs > this.peakTickMs) this.peakTickMs = this.lastTickMs;
+  }
+
+  /**
+   * Rapier is authoritative only for the duration of its step; afterwards the
+   * transforms come straight back into ECS `Position` and `Orientation`, which
+   * remain the source of truth. Two systems holding transforms is how this
+   * architecture rots (docs/architecture.md §3).
+   */
+  private writeBackProps(): void {
+    const physics = this.physics;
+    if (physics === null) return;
+    for (let i = 0; i < this.propEids.length; i++) {
+      const eid = this.propEids[i]!;
+      const prop = physics.props.get(eid);
+      if (prop === undefined) continue;
+      // A sleeping body has not moved. Skipping it keeps its quantised state
+      // byte-identical, so the delta mask comes out empty and it costs nothing.
+      if (prop.body.isSleeping()) continue;
+      const t = prop.body.translation();
+      const r = prop.body.rotation();
+      Position.x[eid] = t.x;
+      Position.y[eid] = t.y;
+      Position.z[eid] = t.z;
+      Orientation.x[eid] = r.x;
+      Orientation.y[eid] = r.y;
+      Orientation.z[eid] = r.z;
+      Orientation.w[eid] = r.w;
+    }
+  }
+
+  /** Shove the nearest prop the player is looking at. The sandbox's poke stick. */
+  private shove(from: { x: number; y: number; z: number; yaw: number; pitch: number }): void {
+    const physics = this.physics;
+    if (physics === null) return;
+
+    const cp = dcos(from.pitch);
+    const dirX = -dsin(from.yaw) * cp;
+    const dirY = dsin(from.pitch);
+    const dirZ = -dcos(from.yaw) * cp;
+
+    const eyeY = from.y + MOVE.hullHeight * MOVE.eyeHeightFrac;
+    let bestEid = -1;
+    let bestScore = 0.55; // require it to be roughly in front, not merely near
+
+    for (let i = 0; i < this.propEids.length; i++) {
+      const eid = this.propEids[i]!;
+      const dx = Position.x[eid]! - from.x;
+      const dy = Position.y[eid]! - eyeY;
+      const dz = Position.z[eid]! - from.z;
+      const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      if (dist > SHOVE_RANGE || dist < 1e-4) continue;
+      const dot = (dx * dirX + dy * dirY + dz * dirZ) / dist;
+      if (dot > bestScore) {
+        bestScore = dot;
+        bestEid = eid;
+      }
+    }
+
+    if (bestEid === -1) return;
+
+    // Land the impulse on the near face at roughly where the player is looking,
+    // not at the centre of mass. A centre hit only ever slides the crate; an
+    // off-centre one tips it over, which is what makes the sandbox worth poking.
+    const cx = Position.x[bestEid]!;
+    const cy = Position.y[bestEid]!;
+    const cz = Position.z[bestEid]!;
+    const hitX = cx - dirX * PROP_HALF;
+    const hitY = Math.max(cy - PROP_HALF, Math.min(cy + PROP_HALF, eyeY - 0.35));
+    const hitZ = cz - dirZ * PROP_HALF;
+
+    physics.applyImpulseAtPoint(
+      bestEid,
+      dirX * SHOVE_IMPULSE,
+      (dirY + 0.35) * SHOVE_IMPULSE,
+      dirZ * SHOVE_IMPULSE,
+      hitX,
+      hitY,
+      hitZ,
+    );
   }
 }

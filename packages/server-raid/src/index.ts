@@ -22,13 +22,20 @@ import {
   type InputPacket,
 } from "@steel/shared";
 import { ClientConn } from "./net/client.ts";
+import { PhysicsWorld } from "./physics.ts";
 import { Room } from "./room.ts";
 import { startTickLoop } from "./tick.ts";
 
 const PORT = Number(process.env.PORT ?? 8080);
 const SEED = Number(process.env.STEEL_SEED ?? 1);
+/** Sandbox crates. Set to 0 for a bare room. */
+const PROP_COUNT = Number(process.env.STEEL_PROPS ?? 24);
 
-const room = new Room(SEED);
+// Rapier is wasm: it has to be initialised before the room can build its
+// static geometry. This is the only await on the server's startup path.
+const physics = await PhysicsWorld.create();
+const room = new Room(SEED, physics);
+room.spawnProps(PROP_COUNT);
 let nextClientId = 1;
 
 interface SocketData {
@@ -48,6 +55,7 @@ const server = Bun.serve<SocketData>({
         ok: true,
         tick: room.world.tick,
         players: room.playerCount,
+        props: room.propEids.length,
         lastTickMs: Number(room.lastTickMs.toFixed(3)),
         peakTickMs: Number(room.peakTickMs.toFixed(3)),
       });
@@ -144,5 +152,6 @@ const server = Bun.serve<SocketData>({
 startTickLoop(() => room.tick());
 
 console.log(
-  `[raid] listening on :${server.port} — ws://localhost:${server.port}/ws — ${TICK_HZ}Hz, map "${room.map.name}", seed ${SEED}`,
+  `[raid] listening on :${server.port} — ws://localhost:${server.port}/ws — ${TICK_HZ}Hz, ` +
+    `map "${room.map.name}", seed ${SEED}, ${room.propEids.length} physics props`,
 );

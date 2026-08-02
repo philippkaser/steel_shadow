@@ -115,4 +115,6 @@ export const ARCHETYPE = {
   Loot: 3,
   Container: 4,
   ExtractZone: 5,
+  /** Dynamic physics debris: crates, dropped kit, anything that tumbles. */
+  Prop: 6,
 } as const;

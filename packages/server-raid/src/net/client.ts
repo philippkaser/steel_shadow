@@ -32,6 +32,26 @@ export interface QueuedCommand extends WireCommand {
  */
 const MAX_INPUT_BACKLOG = 5;
 
+/**
+ * How many consecutive ticks we will freeze a player whose commands have not
+ * arrived, before giving up on preserving their prediction and simulating them
+ * anyway. 6 ticks is 200ms — long enough to ride out ordinary jitter and a
+ * couple of lost packets, short enough that a genuinely dead connection does
+ * not leave a body hovering in mid-air.
+ */
+const STARVE_GRACE_TICKS = 6;
+
+/** What the sim should do for a client on a given tick. */
+export const StepKind = {
+  /** A real command from the client. The only case that advances alignment. */
+  Apply: 0,
+  /** No command available; freeze rather than invent one. */
+  Hold: 1,
+  /** Simulate without client input — joining, or silent past the grace window. */
+  Neutral: 2,
+} as const;
+export type StepKind = (typeof StepKind)[keyof typeof StepKind];
+
 export class ClientConn {
   readonly writer = new BinaryWriter(MAX_PACKET_BYTES);
 
@@ -49,8 +69,18 @@ export class ClientConn {
   /** Newest server tick this client says it has applied — the delta baseline. */
   lastAckedServerTick = 0;
 
-  /** The last consumed command, repeated when the queue runs dry. */
+  /** The last consumed command, reused when a starved client is written off. */
   private lastCommand: QueuedCommand | null = null;
+
+  /** Consecutive ticks with no command available. Reset by every real command. */
+  starvedTicks = 0;
+
+  /** Previous tick's buttons, so presses can be edge-triggered. */
+  lastButtons = 0;
+
+  /** Set by `advance()`; read by the room's tick. */
+  stepKind: StepKind = StepKind.Neutral;
+  stepCommand: QueuedCommand | null = null;
 
   /** Snapshots we have sent, by server tick, for resolving a delta baseline. */
   readonly snapshotHistory = new Map<number, Map<number, EntitySnapshot>>();
@@ -92,19 +122,59 @@ export class ClientConn {
   }
 
   /**
-   * The command to simulate this tick. When the queue is dry — packet loss, or
-   * a client running below tick rate — repeat the last one with fire masked
-   * off, so lost packets can never cost a player ammo.
+   * Decide what the sim should do for this client this tick.
+   *
+   * The rule that matters: **one client command is one simulation step, always.**
+   * If the server invents a step the client never predicted, the server ends up
+   * one tick of travel ahead, the next ack disagrees, and the player is yanked
+   * backwards ~20cm. Client and server both nominally run at 30Hz but from
+   * unrelated clocks — rAF against a timer deadline — so the queue runs dry
+   * constantly. "Just repeat the last command" turns ordinary phase drift into
+   * several visible snaps per second.
+   *
+   * So when the queue is dry we HOLD: the player does not advance this tick.
+   * Alignment is preserved exactly and a held tick is invisible at these
+   * durations. Only if a client stays silent past the grace window do we
+   * simulate them without input — at that point their connection is in trouble
+   * and keeping the world consistent for everyone else matters more than
+   * protecting a prediction they are no longer making.
    */
-  nextCommand(): QueuedCommand | null {
+  advance(): void {
     const cmd = this.queue.shift();
     if (cmd !== undefined) {
+      this.starvedTicks = 0;
       this.lastCommand = cmd;
       this.lastProcessedClientTick = cmd.tick;
-      return cmd;
+      this.stepKind = StepKind.Apply;
+      this.stepCommand = cmd;
+      return;
     }
-    if (this.lastCommand === null) return null;
-    return { ...this.lastCommand, buttons: this.lastCommand.buttons & ~1 };
+
+    this.starvedTicks++;
+    this.stepCommand = null;
+
+    if (this.lastCommand === null) {
+      // Never heard from them: they just joined and prediction has not started,
+      // so there is no alignment to protect. Let gravity settle them.
+      this.stepKind = StepKind.Neutral;
+      return;
+    }
+    if (this.starvedTicks <= STARVE_GRACE_TICKS) {
+      this.stepKind = StepKind.Hold;
+      return;
+    }
+    // Sustained silence. Simulate with their last intent, fire masked off so a
+    // dead connection can never burn ammo.
+    this.stepKind = StepKind.Neutral;
+    this.stepCommand = { ...this.lastCommand, buttons: this.lastCommand.buttons & ~(1 << 0) };
+  }
+
+  /**
+   * The steering signal the client gets in every snapshot header: commands
+   * still queued after this tick consumed one, or −1 if we had nothing to run.
+   */
+  get inputBacklog(): number {
+    return this.stepKind === StepKind.Apply ? Math.min(127, this.queue.length) : -1;
   }
 
   get backlog(): number {

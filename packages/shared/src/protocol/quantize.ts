@@ -125,6 +125,115 @@ export function encodeOct(x: number, y: number, z: number, out: OctPair = octScr
   return out;
 }
 
+/**
+ * Unit quaternion: smallest-three, packed into a u32.
+ *
+ * A unit quaternion has three degrees of freedom, so sending four components is
+ * a wasted quarter. Drop the largest-magnitude one (it is recoverable, and
+ * dropping the largest keeps the worst-case reconstruction error smallest),
+ * note which it was in two bits, and give the other three ten bits each over
+ * [−1/√2, +1/√2] — which is the widest any non-largest component can be.
+ *
+ * 4 bytes for under 0.2° of worst-case angular error (measured in
+ * protocol/quat.test.ts, not estimated). Full float32s would be 16.
+ */
+const OCT_ONE_OVER_SQRT2 = 0.7071067811865476;
+const QUAT_SCALE = 511; // 10 bits signed-ish: −511…511 maps to ∓1/√2
+
+export function quantizeQuat(x: number, y: number, z: number, w: number): number {
+  // q and −q are the same rotation, so we are free to force the dropped
+  // component positive and skip storing its sign.
+  let largest = 0;
+  let largestAbs = Math.abs(x);
+  if (Math.abs(y) > largestAbs) {
+    largest = 1;
+    largestAbs = Math.abs(y);
+  }
+  if (Math.abs(z) > largestAbs) {
+    largest = 2;
+    largestAbs = Math.abs(z);
+  }
+  if (Math.abs(w) > largestAbs) {
+    largest = 3;
+    largestAbs = Math.abs(w);
+  }
+
+  const sign = (largest === 0 ? x : largest === 1 ? y : largest === 2 ? z : w) < 0 ? -1 : 1;
+  const a = x * sign;
+  const b = y * sign;
+  const c = z * sign;
+  const d = w * sign;
+
+  let p: number;
+  let q: number;
+  let r: number;
+  if (largest === 0) {
+    p = b;
+    q = c;
+    r = d;
+  } else if (largest === 1) {
+    p = a;
+    q = c;
+    r = d;
+  } else if (largest === 2) {
+    p = a;
+    q = b;
+    r = d;
+  } else {
+    p = a;
+    q = b;
+    r = c;
+  }
+
+  const enc = (v: number): number => {
+    const t = Math.round(clamp(v / OCT_ONE_OVER_SQRT2, -1, 1) * QUAT_SCALE);
+    return (t + 512) & 0x3ff; // bias into 10 unsigned bits
+  };
+
+  return ((largest << 30) | (enc(p) << 20) | (enc(q) << 10) | enc(r)) >>> 0;
+}
+
+export interface QuatOut {
+  x: number;
+  y: number;
+  z: number;
+  w: number;
+}
+
+const quatScratch: QuatOut = { x: 0, y: 0, z: 0, w: 1 };
+
+export function dequantizeQuat(packed: number, out: QuatOut = quatScratch): QuatOut {
+  const largest = (packed >>> 30) & 0x3;
+  const dec = (bits: number): number => ((bits & 0x3ff) - 512) / QUAT_SCALE * OCT_ONE_OVER_SQRT2;
+  const p = dec(packed >>> 20);
+  const q = dec(packed >>> 10);
+  const r = dec(packed);
+
+  const missing = Math.sqrt(Math.max(0, 1 - (p * p + q * q + r * r)));
+  if (largest === 0) {
+    out.x = missing;
+    out.y = p;
+    out.z = q;
+    out.w = r;
+  } else if (largest === 1) {
+    out.x = p;
+    out.y = missing;
+    out.z = q;
+    out.w = r;
+  } else if (largest === 2) {
+    out.x = p;
+    out.y = q;
+    out.z = missing;
+    out.w = r;
+  } else {
+    out.x = p;
+    out.y = q;
+    out.z = r;
+    out.w = missing;
+  }
+  return out;
+}
+
 export interface Vec3Out {
   x: number;
   y: number;

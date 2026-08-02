@@ -83,6 +83,8 @@ export const DroneTag = defineComponent();
 export const LootTag = defineComponent();
 export const ContainerTag = defineComponent();
 export const ExtractZoneTag = defineComponent();
+/** Dynamic physics debris. Server-simulated, never predicted. */
+export const PropTag = defineComponent();
 
 // ---------------------------------------------------------------------------
 // Server-only

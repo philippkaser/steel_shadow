@@ -21,6 +21,7 @@ import {
 import { Connection } from "../net/connection.ts";
 import { Interpolator } from "../net/interpolation.ts";
 import { Prediction } from "../net/prediction.ts";
+import { TickSteering } from "../net/tickSteering.ts";
 import { TransportState } from "../net/transport.ts";
 import { InputSampler } from "./input.ts";
 import { gameState } from "./state.ts";
@@ -41,6 +42,7 @@ export class GameClient {
   readonly input: InputSampler;
   private readonly prediction = new Prediction(GREYBOX_M0_WORLD);
   private readonly interpolator = new Interpolator();
+  private readonly steering = new TickSteering();
   private readonly connection: Connection;
 
   /** Ring of recently sent commands, for C_INPUT redundancy. */
@@ -104,6 +106,7 @@ export class GameClient {
     this.opts.onStatus?.(s);
     if (s !== TransportState.Open) {
       this.interpolator.reset();
+      this.steering.reset();
       this.spawned = false;
     }
   }
@@ -135,6 +138,8 @@ export class GameClient {
 
     this.prediction.reconcile(block, decoded.header.ackedClientTick);
     this.interpolator.push(decoded.header.serverTick, absolute);
+    // Close the loop on our own tick rate — see net/tickSteering.ts.
+    this.steering.observe(decoded.header.inputBacklog);
 
     gameState.local.health = block.health;
     gameState.local.ammoMag = block.ammoMag;
@@ -155,7 +160,10 @@ export class GameClient {
     this.statsFrames++;
 
     // --- fixed-step simulation -------------------------------------------
-    this.accumulator += dt;
+    // The scale is the control loop holding the server's input queue at a
+    // small positive depth. It is never far from 1; the sim step itself is
+    // still exactly TICK_DT, because a variable dt would break determinism.
+    this.accumulator += dt * this.steering.scale;
     let steps = 0;
     while (this.accumulator >= TICK_DT && steps < 5) {
       this.accumulator -= TICK_DT;
@@ -215,6 +223,8 @@ export class GameClient {
     net.snapshotsDropped = this.connection.snapshotsDropped;
     net.bufferedFrames = this.interpolator.bufferedFrames;
     net.interpDelayMs = this.interpolator.interpDelayTicks * (1000 / 30);
+    net.serverInputBacklog = this.steering.backlog;
+    net.tickScale = this.steering.scale;
 
     this.statsSnapshots = 0;
     this.statsBytesIn = this.connection.bytesIn;

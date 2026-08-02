@@ -8,6 +8,7 @@
     "start": "bun src/index.ts"
   },
   "dependencies": {
+    "@dimforge/rapier3d-compat": "^0.19.3",
     "@steel/shared": "workspace:*",
     "bitecs": "0.3.40"
   }

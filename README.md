@@ -23,14 +23,36 @@ bun run dev:client    # client       → http://localhost:3000
 ```
 
 Open `http://localhost:3000` in two tabs and click to capture the mouse.
-`WASD` to move, `SPACE` to jump, `CTRL` to crouch, `SHIFT` to sprint, `ESC` to
-release the pointer.
+`WASD` to move, `SPACE` to jump, `CTRL` to crouch, `SHIFT` to sprint, `E` to
+shove the crate you are looking at, `ESC` to release the pointer.
+
+While the mouse is captured the page swallows browser shortcuts, because `CTRL`
+is crouch and `D` is strafe-right — so crouch-strafing right would otherwise
+open the bookmark dialog mid-fight. `ESC`, `F5`, `F11` and `F12` still work.
+`CTRL+W` and `CTRL+T` are handled by the browser chrome above the page and are
+not cancelable from script; nothing on the web can intercept those.
 
 Query parameters on the client: `?raid=ws://host:port/ws` to point at another
 raid server, `?loss=0.1` to raise the dev input-loss rate.
 
 Environment variables on the raid server: `PORT` (default 8080), `STEEL_SEED`,
-`STEEL_SNAPSHOT_LOSS` (default 0.02 outside production — see below).
+`STEEL_PROPS` (sandbox crates, default 24), `STEEL_SNAPSHOT_LOSS` (default 0.02
+outside production — see below).
+
+## The physics sandbox
+
+The room contains crates simulated by Rapier **on the server only** and
+replicated like any other entity: position plus a packed quaternion,
+snapshot-interpolated. Nobody predicts a crate, so props need none of the
+cross-engine determinism that player movement does — which is exactly why player
+movement stays on the swept-AABB solver in `shared/sim/collision.ts`.
+
+Walk into them to push them; press `E` to shove the one you are looking at. The
+impulse lands off-centre, so crates topple rather than merely slide.
+
+A crate at rest is asleep on the server, so its transform stops changing, the
+delta mask comes out empty, and it costs **zero bytes**. Only crates actually in
+motion are paid for.
 
 `http://localhost:8080/health` reports tick number, player count, and the
 measured per-tick cost against the ≤5ms budget.

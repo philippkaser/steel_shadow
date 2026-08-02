@@ -131,9 +131,15 @@ describe("S_SNAPSHOT", () => {
 
   test("the header and local block are the documented sizes", () => {
     const w = writer();
-    writeSnapshotHeader(w, { serverTick: 10, ackedClientTick: 9, baselineTick: 0, flags: SNAP_FLAG.Keyframe });
+    writeSnapshotHeader(w, {
+      serverTick: 10,
+      ackedClientTick: 9,
+      baselineTick: 0,
+      flags: SNAP_FLAG.Keyframe,
+      inputBacklog: 2,
+    });
     expect(w.length).toBe(SNAPSHOT_HEADER_BYTES);
-    expect(SNAPSHOT_HEADER_BYTES).toBe(12);
+    expect(SNAPSHOT_HEADER_BYTES).toBe(13);
 
     const before = w.length;
     writeLocalBlock(w, createLocalBlock());
@@ -168,7 +174,7 @@ describe("S_SNAPSHOT", () => {
 
   test("keyframe round trips to identical absolute state", () => {
     const w = writer();
-    writeSnapshotHeader(w, { serverTick: 100, ackedClientTick: 90, baselineTick: 0, flags: SNAP_FLAG.Keyframe });
+    writeSnapshotHeader(w, { serverTick: 100, ackedClientTick: 90, baselineTick: 0, flags: SNAP_FLAG.Keyframe, inputBacklog: 1 });
     writeLocalBlock(w, createLocalBlock());
     const setRemoved = w.reserveU8();
     setRemoved(0);
@@ -207,7 +213,7 @@ describe("S_SNAPSHOT", () => {
     expect(mask12).toBe(0);
 
     const w = writer();
-    writeSnapshotHeader(w, { serverTick: 101, ackedClientTick: 91, baselineTick: 100, flags: 0 });
+    writeSnapshotHeader(w, { serverTick: 101, ackedClientTick: 91, baselineTick: 100, flags: 0, inputBacklog: 1 });
     writeLocalBlock(w, createLocalBlock());
     w.reserveU8()(0);
     w.reserveU8()(1);
@@ -231,7 +237,7 @@ describe("S_SNAPSHOT", () => {
       [12, entity(12)],
     ]);
     const w = writer();
-    writeSnapshotHeader(w, { serverTick: 102, ackedClientTick: 92, baselineTick: 101, flags: 0 });
+    writeSnapshotHeader(w, { serverTick: 102, ackedClientTick: 92, baselineTick: 101, flags: 0, inputBacklog: 1 });
     writeLocalBlock(w, createLocalBlock());
     const setRemoved = w.reserveU8();
     w.u16(12);

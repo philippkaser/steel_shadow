@@ -1,6 +1,7 @@
 import { Canvas } from "@react-three/fiber";
 import { useEffect, useRef, useState } from "react";
 import { GameClient } from "../game/loop.ts";
+import { gameState } from "../game/state.ts";
 import { Scene } from "../render/Scene.tsx";
 import { NetHud } from "./hud/NetHud.tsx";
 
@@ -39,6 +40,13 @@ export function App() {
     );
     clientRef.current = client;
     client.start();
+
+    // `?debug=1` exposes the live game state so smoothness can be measured from
+    // outside the page (see the browser check in the README). Off by default so
+    // nothing ships a global handle to the sim.
+    if (new URLSearchParams(location.search).get("debug") === "1") {
+      (window as unknown as { __steel?: unknown }).__steel = gameState;
+    }
 
     const onLockChange = () => setLocked(document.pointerLockElement !== null);
     document.addEventListener("pointerlockchange", onLockChange);

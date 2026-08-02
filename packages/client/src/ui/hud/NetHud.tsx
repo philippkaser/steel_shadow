@@ -26,6 +26,11 @@ const ROWS = [
   ],
   ["snap dropped", (n: typeof gameState.net) => `${n.snapshotsDropped}`],
   [
+    "input queue",
+    (n: typeof gameState.net) =>
+      `${n.serverInputBacklog.toFixed(1)} @ ${(n.tickScale * 100).toFixed(1)}% tick`,
+  ],
+  [
     "interp",
     (n: typeof gameState.net) => `${n.interpDelayMs.toFixed(0)} ms (${n.bufferedFrames} frames)`,
   ],

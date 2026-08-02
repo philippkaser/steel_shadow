@@ -36,12 +36,21 @@ interface Scenario {
   drones: number;
   /** Drones beyond 30m update at 10Hz on a stagger — §5.3's rate limiting. */
   droneRateHz: number;
+  /** Physics props simultaneously awake. A sleeping prop costs nothing. */
+  activeProps?: number;
 }
 
 const scenarios: Scenario[] = [
   { name: "brief worst case (8p, 20 drones, all near)", remotePlayers: 7, drones: 20, droneRateHz: 30 },
   { name: "with drone rate limiting (far drones @10Hz)", remotePlayers: 7, drones: 20, droneRateHz: 10 },
   { name: "stress: 40 drones, no rate limit", remotePlayers: 7, drones: 40, droneRateHz: 30 },
+  {
+    name: "sandbox: 24 props all awake at once",
+    remotePlayers: 7,
+    drones: 20,
+    droneRateHz: 30,
+    activeProps: 24,
+  },
 ];
 
 /**
@@ -53,10 +62,20 @@ const scenarios: Scenario[] = [
 const MOVING_MASK = CHANGE.Position | CHANGE.Rotation | CHANGE.StateFlags;
 const MOVING_BYTES = entityRecordBytes(MOVING_MASK);
 
+/**
+ * A physics prop in motion: position plus a packed quaternion, no rotation
+ * pair, no state flags, no health. A prop at rest is asleep on the server, so
+ * its quantised transform is byte-identical tick to tick, the delta mask comes
+ * out empty, and it appears in no snapshot at all — which is why the scenario
+ * below is "all awake at once" rather than "24 props exist".
+ */
+const PROP_MASK = CHANGE.Position | CHANGE.Orientation;
+const PROP_BYTES = entityRecordBytes(PROP_MASK);
+
 let failed = false;
 
 console.log(
-  `\nsnapshot budget — ${TICK_HZ}Hz, moving entity record = ${MOVING_BYTES}B ` +
+  `\nsnapshot budget — ${TICK_HZ}Hz, moving entity ${MOVING_BYTES}B, awake prop ${PROP_BYTES}B ` +
     `(header ${SNAPSHOT_HEADER_BYTES}B + local ${LOCAL_BLOCK_BYTES}B)\n`,
 );
 
@@ -67,7 +86,8 @@ for (const s of scenarios) {
     LOCAL_BLOCK_BYTES +
     2 + // removedCount + entityCount
     s.remotePlayers * MOVING_BYTES +
-    s.drones * MOVING_BYTES * droneShare;
+    s.drones * MOVING_BYTES * droneShare +
+    (s.activeProps ?? 0) * PROP_BYTES;
 
   const kbPerSec = ((perTick + PER_PACKET_OVERHEAD_BYTES) * TICK_HZ) / 1024;
   const headroom = BUDGET_KB_PER_SEC / kbPerSec;

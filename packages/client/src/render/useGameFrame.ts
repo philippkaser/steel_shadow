@@ -15,7 +15,7 @@
  */
 
 import { useFrame } from "@react-three/fiber";
-import { MOVE, STATE } from "@steel/shared";
+import { ARCHETYPE, MOVE, STATE } from "@steel/shared";
 import type { RefObject } from "react";
 import type { InstancedMesh } from "three";
 import { Euler, Matrix4, Quaternion, Vector3 } from "three";
@@ -23,6 +23,12 @@ import { gameState } from "../game/state.ts";
 
 /** Hard cap on rendered remotes. 8 players per raid; the extra is headroom. */
 export const MAX_REMOTES = 16;
+
+/** Hard cap on rendered physics props. Matches the server's default spawn. */
+export const MAX_PROPS = 64;
+
+/** Prop half-extent, mirroring PROP_HALF on the server. */
+export const PROP_HALF = 0.28;
 
 const matrix = new Matrix4();
 const position = new Vector3();
@@ -34,6 +40,7 @@ const hidden = new Vector3(0, 0, 0);
 export function useGameFrame(
   capsules: RefObject<InstancedMesh | null>,
   facings: RefObject<InstancedMesh | null>,
+  props: RefObject<InstancedMesh | null>,
 ): void {
   useFrame(({ camera, gl, scene }) => {
     const local = gameState.local;
@@ -45,15 +52,30 @@ export function useGameFrame(
 
     const capsuleMesh = capsules.current;
     const facingMesh = facings.current;
-    if (capsuleMesh === null || facingMesh === null) {
+    const propMesh = props.current;
+    if (capsuleMesh === null || facingMesh === null || propMesh === null) {
       gl.render(scene, camera);
       return;
     }
 
     let i = 0;
+    let p = 0;
     for (const r of gameState.remotes.values()) {
-      if (i >= MAX_REMOTES) break;
       if (!r.visible) continue;
+
+      // Physics props: a full orientation straight from the server's Rapier
+      // step, nlerped between snapshots. No prediction — nobody predicts a crate.
+      if (r.archetype === ARCHETYPE.Prop) {
+        if (p >= MAX_PROPS) continue;
+        position.set(r.x, r.y, r.z);
+        quaternion.set(r.ox, r.oy, r.oz, r.ow);
+        matrix.compose(position, quaternion, scale.set(1, 1, 1));
+        propMesh.setMatrixAt(p, matrix);
+        p++;
+        continue;
+      }
+
+      if (i >= MAX_REMOTES) continue;
 
       const crouched = (r.stateFlags & STATE.Crouched) !== 0;
       const height = crouched ? MOVE.hullCrouchHeight : MOVE.hullHeight;
@@ -83,11 +105,17 @@ export function useGameFrame(
       capsuleMesh.setMatrixAt(j, matrix);
       facingMesh.setMatrixAt(j, matrix);
     }
+    for (let j = p; j < MAX_PROPS; j++) {
+      matrix.compose(position.set(0, -1000, 0), quaternion.identity(), hidden);
+      propMesh.setMatrixAt(j, matrix);
+    }
 
     capsuleMesh.count = MAX_REMOTES;
     facingMesh.count = MAX_REMOTES;
+    propMesh.count = MAX_PROPS;
     capsuleMesh.instanceMatrix.needsUpdate = true;
     facingMesh.instanceMatrix.needsUpdate = true;
+    propMesh.instanceMatrix.needsUpdate = true;
 
     // We own the render because of the priority above. In M2 this becomes the
     // composer's render call and everything else in this function stays put.

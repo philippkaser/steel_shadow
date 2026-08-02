@@ -9,6 +9,7 @@
 
 import { afterAll, beforeAll, describe, expect, test } from "bun:test";
 import {
+  ARCHETYPE,
   BinaryWriter,
   MAX_PACKET_BYTES,
   PROTO_VERSION,
@@ -168,6 +169,8 @@ describe("Connection against a live raid server", () => {
         onSnapshot: (decoded, absolute) => {
           interpolator.push(decoded.header.serverTick, absolute);
           for (const [eid, s] of absolute) {
+            // The room also contains physics props; this test is about players.
+            if (s.archetype !== ARCHETYPE.Player) continue;
             remoteEid = eid;
             if (s.name !== "") remoteName = s.name;
             positions.push({ tick: decoded.header.serverTick, z: dequantizePosXZ(s.qz) });

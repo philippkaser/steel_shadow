@@ -51,6 +51,13 @@ export interface ReconcileStats {
   lastErrorM: number;
   worstErrorM: number;
   replayedCommands: number;
+  /**
+   * Times we threw our prediction away and took the server's state wholesale,
+   * because the acked tick was not in our history. Should be 1 (the join) for a
+   * whole session. Anything more means the input pipeline is broken somewhere,
+   * and it is felt as the player being yanked around.
+   */
+  adoptions: number;
 }
 
 const scratchCmd: Command = { tick: 0, buttons: 0, moveX: 0, moveY: 0, yaw: 0, pitch: 0 };
@@ -85,14 +92,23 @@ export class Prediction {
     lastErrorM: 0,
     worstErrorM: 0,
     replayedCommands: 0,
+    adoptions: 0,
   };
 
   private readonly history: HistoryEntry[] = [];
+
+  /**
+   * Newest client tick we have already reconciled against. Snapshots repeating
+   * an ack we have seen carry no new information about our own state, and
+   * acting on one is the single worst thing this class can do — see reconcile().
+   */
+  private lastAckedTick = -1;
 
   constructor(private readonly world: CollisionWorld) {}
 
   reset(x: number, y: number, z: number, yaw: number): void {
     this.history.length = 0;
+    this.lastAckedTick = -1;
     this.state.x = x;
     this.state.y = y;
     this.state.z = z;
@@ -127,11 +143,24 @@ export class Prediction {
    * `ackedTick` is the client tick of the last command the server consumed.
    */
   reconcile(block: LocalBlock, ackedTick: number): void {
+    // A snapshot whose ack we have already folded in tells us nothing new about
+    // our own state, and its local block is one tick staler than what we have
+    // already reconciled against. Acting on it means adopting a stale position
+    // and discarding every unacked command — a visible snap backwards of one
+    // tick of travel, about 20cm at walking speed.
+    //
+    // This is not an edge case. The server repeats an ack whenever it has no
+    // command for a tick, which at 30Hz with two unrelated clocks happens
+    // several times a second on a LAN. It was the dominant source of movement
+    // stutter, and `test/netcode-loop.test.ts` exists to keep it fixed.
+    if (ackedTick <= this.lastAckedTick) return;
+    this.lastAckedTick = ackedTick;
+
     const sx = dequantizePosXZ(block.qx);
     const sy = dequantizePosY(block.qy);
     const sz = dequantizePosXZ(block.qz);
 
-    // Find what we predicted for that tick.
+    // Find what we predicted for that tick, if we still have it.
     let idx = -1;
     for (let i = 0; i < this.history.length; i++) {
       if (this.history[i]!.tick === ackedTick) {
@@ -140,29 +169,32 @@ export class Prediction {
       }
     }
 
-    if (idx === -1) {
-      // No matching prediction: we just joined, or the ack is older than our
-      // history. Accept the server unconditionally — there is nothing to
-      // compare against and pretending otherwise would drift forever.
-      this.adoptServerState(block, sx, sy, sz);
-      this.history.length = 0;
-      return;
+    let error = Number.POSITIVE_INFINITY;
+    if (idx !== -1) {
+      const predicted = this.history[idx]!.state;
+      const dx = sx - predicted.x;
+      const dy = sy - predicted.y;
+      const dz = sz - predicted.z;
+      error = Math.sqrt(dx * dx + dy * dy + dz * dz);
+      this.stats.lastErrorM = error;
+      if (error > this.stats.worstErrorM) this.stats.worstErrorM = error;
+    } else {
+      // Nothing to compare against — we just joined, or a stall left the server
+      // acking a tick we no longer hold. Take the server's word for it.
+      this.stats.adoptions++;
     }
 
-    const predicted = this.history[idx]!.state;
-    const dx = sx - predicted.x;
-    const dy = sy - predicted.y;
-    const dz = sz - predicted.z;
-    const error = Math.sqrt(dx * dx + dy * dy + dz * dz);
-    this.stats.lastErrorM = error;
-    if (error > this.stats.worstErrorM) this.stats.worstErrorM = error;
+    // Retire only what the server has actually consumed. Commands NEWER than
+    // the ack are still in flight and must survive: dropping them means the
+    // player's most recent input is silently thrown away, and — because the
+    // next ack then names a tick we no longer have — the next snapshot adopts
+    // too, and the next, forever. That cascade was 593 adoptions in 600 ticks.
+    let retire = 0;
+    while (retire < this.history.length && this.history[retire]!.tick <= ackedTick) retire++;
+    this.history.splice(0, retire);
 
-    // Everything up to and including the acked tick is settled.
-    this.history.splice(0, idx + 1);
-
-    if (error <= CORRECTION_THRESHOLD_M) return;
-
-    this.stats.corrections++;
+    if (idx !== -1 && error <= CORRECTION_THRESHOLD_M) return;
+    if (idx !== -1) this.stats.corrections++;
 
     // Remember where we were rendering, so the correction can be absorbed
     // visually instead of teleporting the camera.

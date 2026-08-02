@@ -21,6 +21,7 @@ import {
   dequantizePitch,
   dequantizePosXZ,
   dequantizePosY,
+  dequantizeQuat,
   dequantizeYaw,
   type EntitySnapshot,
 } from "@steel/shared";
@@ -36,10 +37,16 @@ export interface RemoteRenderState {
   z: number;
   yaw: number;
   pitch: number;
+  /** Full orientation, for entities that tumble. Identity for players. */
+  ox: number;
+  oy: number;
+  oz: number;
+  ow: number;
   health: number;
   stateFlags: number;
   team: number;
   name: string;
+  archetype: number;
   /** True while the entity has a sample at the current render time. */
   visible: boolean;
 }
@@ -50,6 +57,37 @@ interface Frame {
 }
 
 const TWO_PI = 6.283185307179586;
+
+const qa = { x: 0, y: 0, z: 0, w: 1 };
+const qb = { x: 0, y: 0, z: 0, w: 1 };
+
+/**
+ * Normalised lerp between two quaternions, taking the short way round.
+ * nlerp rather than slerp: between two samples 33ms apart the angular
+ * difference is small enough that the two are indistinguishable, and nlerp is
+ * a handful of multiplies instead of two trig calls per prop per frame.
+ */
+function nlerpInto(out: RemoteRenderState, t: number): void {
+  let bx = qb.x;
+  let by = qb.y;
+  let bz = qb.z;
+  let bw = qb.w;
+  if (qa.x * bx + qa.y * by + qa.z * bz + qa.w * bw < 0) {
+    bx = -bx;
+    by = -by;
+    bz = -bz;
+    bw = -bw;
+  }
+  const x = qa.x + (bx - qa.x) * t;
+  const y = qa.y + (by - qa.y) * t;
+  const z = qa.z + (bz - qa.z) * t;
+  const w = qa.w + (bw - qa.w) * t;
+  const len = Math.sqrt(x * x + y * y + z * z + w * w) || 1;
+  out.ox = x / len;
+  out.oy = y / len;
+  out.oz = z / len;
+  out.ow = w / len;
+}
 
 /** Shortest-arc angle lerp — without this, a remote crossing yaw 0 spins 359°. */
 function lerpAngle(a: number, b: number, t: number): number {
@@ -141,10 +179,15 @@ export class Interpolator {
           z: 0,
           yaw: 0,
           pitch: 0,
+          ox: 0,
+          oy: 0,
+          oz: 0,
+          ow: 1,
           health: 0,
           stateFlags: 0,
           team: 0,
           name: "",
+          archetype: 0,
           visible: false,
         };
         this.remotes.set(eid, out);
@@ -166,6 +209,12 @@ export class Interpolator {
       out.stateFlags = sb.stateFlags;
       out.team = sb.team;
       out.name = sb.name;
+      out.archetype = sb.archetype !== 0 ? sb.archetype : sa.archetype;
+      if (sa.qOri !== 0 || sb.qOri !== 0) {
+        dequantizeQuat(sa.qOri, qa);
+        dequantizeQuat(sb.qOri, qb);
+        nlerpInto(out, alpha);
+      }
       out.visible = true;
     }
 

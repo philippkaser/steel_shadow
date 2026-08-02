@@ -13,7 +13,7 @@ import { GREYBOX_M0, MOVE } from "@steel/shared";
 import { useMemo, useRef } from "react";
 import type { InstancedMesh } from "three";
 import { Color } from "three";
-import { MAX_REMOTES, useGameFrame } from "./useGameFrame.ts";
+import { MAX_PROPS, MAX_REMOTES, PROP_HALF, useGameFrame } from "./useGameFrame.ts";
 
 function GreyboxRoom() {
   // Built once, from the same box list the sim collides against — so what you
@@ -55,10 +55,11 @@ function GreyboxRoom() {
  * budget is 200 for the whole frame and players are the one entity class
  * guaranteed to be present. Instances beyond the live count are scaled to zero.
  */
-function RemotePlayers() {
+function RemotesAndProps() {
   const capsules = useRef<InstancedMesh>(null);
   const facings = useRef<InstancedMesh>(null);
-  useGameFrame(capsules, facings);
+  const props = useRef<InstancedMesh>(null);
+  useGameFrame(capsules, facings, props);
 
   return (
     <group>
@@ -71,6 +72,13 @@ function RemotePlayers() {
       <instancedMesh ref={facings} args={[undefined, undefined, MAX_REMOTES]} frustumCulled={false}>
         <boxGeometry args={[0.08, 0.08, 0.5]} />
         <meshBasicMaterial color="#d8d8d2" />
+      </instancedMesh>
+
+      {/* Physics props — server-simulated by Rapier, replicated with a full
+          orientation and snapshot-interpolated like any other remote entity. */}
+      <instancedMesh ref={props} args={[undefined, undefined, MAX_PROPS]} frustumCulled={false}>
+        <boxGeometry args={[PROP_HALF * 2, PROP_HALF * 2, PROP_HALF * 2]} />
+        <meshStandardMaterial color="#9a968c" roughness={0.75} metalness={0.08} />
       </instancedMesh>
     </group>
   );
@@ -89,7 +97,7 @@ export function Scene() {
       <directionalLight position={[12, 18, 8]} intensity={1.9} color="#e8e4dc" />
       <directionalLight position={[-14, 6, -10]} intensity={0.7} color="#9fb4c4" />
       <GreyboxRoom />
-      <RemotePlayers />
+      <RemotesAndProps />
     </>
   );
 }

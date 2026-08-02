@@ -40,6 +40,10 @@ export interface NetStats {
   snapshotsDropped: number;
   bufferedFrames: number;
   interpDelayMs: number;
+  /** Smoothed depth of our command queue on the server. Should sit near 1.5. */
+  serverInputBacklog: number;
+  /** Tick-rate multiplier the steering loop is applying. Should sit near 1.0. */
+  tickScale: number;
   fps: number;
 }
 
@@ -76,6 +80,8 @@ export const gameState = {
     snapshotsDropped: 0,
     bufferedFrames: 0,
     interpDelayMs: 0,
+    serverInputBacklog: 0,
+    tickScale: 1,
     fps: 0,
   } as NetStats,
 };
