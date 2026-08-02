@@ -1,0 +1,150 @@
+/**
+ * ★ COUPLING POINT — every component store in the game.
+ *
+ * bitECS, struct-of-arrays. One `World` per raid on the server, one on the
+ * client. Fixed-size hot data only: anything variable-length, sparse, or cold
+ * (inventory, above all) lives in a side table, not here — see §7 of
+ * docs/architecture.md.
+ */
+
+import { defineComponent, Types } from "bitecs";
+
+// ---------------------------------------------------------------------------
+// Shared — replicated
+// ---------------------------------------------------------------------------
+
+/** Source of truth for transforms. Written by the movement step and by the
+ *  physics write-back, and by nothing else. */
+export const Position = defineComponent({ x: Types.f32, y: Types.f32, z: Types.f32 });
+
+/** Players and drones. No roll — a rolled player is a bug, not a feature. */
+export const Rotation = defineComponent({ yaw: Types.f32, pitch: Types.f32 });
+
+/** Free-rotating entities only (debris, dropped kit). */
+export const Orientation = defineComponent({
+  x: Types.f32,
+  y: Types.f32,
+  z: Types.f32,
+  w: Types.f32,
+});
+
+export const Velocity = defineComponent({ x: Types.f32, y: Types.f32, z: Types.f32 });
+
+/** Wire id. Stable for the entity's lifetime; never reused within a raid. */
+export const NetworkId = defineComponent({ id: Types.ui16 });
+
+export const Replicated = defineComponent({
+  mask: Types.ui8,
+  priority: Types.ui8,
+  lastSentTick: Types.ui32,
+});
+
+/** 0 means server-owned. */
+export const Owner = defineComponent({ clientId: Types.ui16 });
+
+export const Health = defineComponent({
+  current: Types.ui16,
+  max: Types.ui16,
+  lastDamageTick: Types.ui32,
+});
+
+export const Team = defineComponent({ id: Types.ui8 });
+
+export const MoveState = defineComponent({
+  flags: Types.ui8,
+  coyoteTicks: Types.ui8,
+  lastGroundTick: Types.ui32,
+});
+
+export const WeaponSlot = defineComponent({
+  configId: Types.ui16,
+  ammoMag: Types.ui16,
+  ammoReserve: Types.ui16,
+  nextFireTick: Types.ui32,
+  /** Drives the deterministic spray pattern. */
+  shotIndex: Types.ui16,
+  reloadEndTick: Types.ui32,
+});
+
+/** Dimensions live in config, keyed by configId — not per entity. */
+export const Hitbox = defineComponent({ configId: Types.ui16 });
+
+export const Extracting = defineComponent({
+  zoneId: Types.ui8,
+  startTick: Types.ui32,
+  progressTicks: Types.ui16,
+});
+
+export const Corpse = defineComponent({ ownerClientId: Types.ui16, despawnTick: Types.ui32 });
+
+// Tags — zero size.
+export const PlayerTag = defineComponent();
+export const DroneTag = defineComponent();
+export const LootTag = defineComponent();
+export const ContainerTag = defineComponent();
+export const ExtractZoneTag = defineComponent();
+
+// ---------------------------------------------------------------------------
+// Server-only
+// ---------------------------------------------------------------------------
+
+export const AIState = defineComponent({
+  behaviour: Types.ui8,
+  targetEid: Types.ui16,
+  alertLevel: Types.ui8,
+  lastSeenTick: Types.ui32,
+  nodeIndex: Types.ui8,
+});
+
+export const Perception = defineComponent({
+  fovCos: Types.f32,
+  rangeSq: Types.f32,
+  lastLosTick: Types.ui32,
+});
+
+export const PatrolRoute = defineComponent({
+  routeId: Types.ui16,
+  nodeIndex: Types.ui8,
+  waitUntilTick: Types.ui32,
+});
+
+export const PhysicsHandle = defineComponent({ body: Types.ui32, collider: Types.ui32 });
+
+export const LootTable = defineComponent({
+  tableId: Types.ui16,
+  seed: Types.ui32,
+  opened: Types.ui8,
+});
+
+// ---------------------------------------------------------------------------
+// Client-only
+// ---------------------------------------------------------------------------
+
+/** Index into a plain JS array of Object3D. `shared` never sees the Object3D. */
+export const RenderRef = defineComponent({ index: Types.ui32 });
+
+/** Feeds the interpolation buffer. Ring of 4 samples. */
+export const InterpBuffer = defineComponent({
+  tick: [Types.ui32, 4],
+  x: [Types.f32, 4],
+  y: [Types.f32, 4],
+  z: [Types.f32, 4],
+  yaw: [Types.f32, 4],
+  pitch: [Types.f32, 4],
+  head: Types.ui8,
+  count: Types.ui8,
+});
+
+/** Previous transform, for render-time smoothing between sim ticks. */
+export const PrevTransform = defineComponent({
+  x: Types.f32,
+  y: Types.f32,
+  z: Types.f32,
+  yaw: Types.f32,
+  pitch: Types.f32,
+});
+
+/** Tag — the local player only. */
+export const Predicted = defineComponent();
+
+export const AudioEmitter = defineComponent({ busId: Types.ui8, lastPlayTick: Types.ui32 });

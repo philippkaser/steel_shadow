@@ -1,0 +1,83 @@
+/**
+ * The render-facing view of the game.
+ *
+ * Plain mutable objects, deliberately. The render layer reads these inside its
+ * single `useFrame` and mutates Object3D refs; nothing here ever passes through
+ * React state, because React state at 60Hz is the thing the whole architecture
+ * is arranged to prevent.
+ */
+
+import type { RemoteRenderState } from "../net/interpolation.ts";
+
+export interface LocalRenderState {
+  x: number;
+  y: number;
+  z: number;
+  /** Camera height above the feet, from the current hull. */
+  eye: number;
+  yaw: number;
+  pitch: number;
+  flags: number;
+  health: number;
+  ammoMag: number;
+  ammoReserve: number;
+}
+
+export interface NetStats {
+  rttMs: number;
+  snapshotHz: number;
+  downKbPerSec: number;
+  upKbPerSec: number;
+  serverTick: number;
+  clientTick: number;
+  ackedClientTick: number;
+  unackedCommands: number;
+  /** Prediction corrections since connect, and the error that caused them. */
+  corrections: number;
+  lastErrorM: number;
+  worstErrorM: number;
+  /** Snapshots received but unusable — out of order, duplicate, or stale baseline. */
+  snapshotsDropped: number;
+  bufferedFrames: number;
+  interpDelayMs: number;
+  fps: number;
+}
+
+export const gameState = {
+  connected: false,
+  yourEid: 0,
+  mapId: 0,
+  local: {
+    x: 0,
+    y: 0,
+    z: 0,
+    eye: 1.6,
+    yaw: 0,
+    pitch: 0,
+    flags: 0,
+    health: 100,
+    ammoMag: 0,
+    ammoReserve: 0,
+  } as LocalRenderState,
+  /** Owned by the interpolator; the render layer only reads it. */
+  remotes: new Map<number, RemoteRenderState>() as ReadonlyMap<number, RemoteRenderState>,
+  net: {
+    rttMs: 0,
+    snapshotHz: 0,
+    downKbPerSec: 0,
+    upKbPerSec: 0,
+    serverTick: 0,
+    clientTick: 0,
+    ackedClientTick: 0,
+    unackedCommands: 0,
+    corrections: 0,
+    lastErrorM: 0,
+    worstErrorM: 0,
+    snapshotsDropped: 0,
+    bufferedFrames: 0,
+    interpDelayMs: 0,
+    fps: 0,
+  } as NetStats,
+};
+
+export type GameState = typeof gameState;

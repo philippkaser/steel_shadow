@@ -1,0 +1,508 @@
+/**
+ * ★ COUPLING POINT — message ids and byte layouts.
+ *
+ * Everything on both sides of the wire agrees here or nowhere. Rules:
+ *  - Client→server ids are 0x01–0x7F, server→client 0x80–0xFF, so a misrouted
+ *    packet is detectable in one comparison.
+ *  - Ids are append-only. Never reuse, never renumber.
+ *  - Little-endian throughout.
+ *  - Values on the wire are quantised ints (see quantize.ts). Baselines are kept
+ *    in quantised form too, so "changed" means "changed on the wire" and a
+ *    sub-quantum jitter can never pin a delta bit high forever.
+ *
+ * `PROTO_VERSION` is checked in C_HELLO. A browser game has stale tabs
+ * connected across a deploy; this is not hypothetical.
+ */
+
+import type { BinaryReader } from "./reader.ts";
+import type { BinaryWriter } from "./writer.ts";
+
+export const PROTO_VERSION = 1;
+
+export const MsgId = {
+  // client → server
+  C_HELLO: 0x01,
+  C_INPUT: 0x02,
+  C_ACTION: 0x03,
+  C_PING: 0x04,
+  C_ACK_EVENT: 0x05,
+  // server → client
+  S_WELCOME: 0x80,
+  S_REJECT: 0x81,
+  S_SNAPSHOT: 0x82,
+  S_EVENT_BATCH: 0x83,
+  S_PONG: 0x84,
+  S_INVENTORY: 0x85,
+  S_RAID_STATE: 0x86,
+} as const;
+export type MsgId = (typeof MsgId)[keyof typeof MsgId];
+
+export const RejectReason = {
+  BadTicket: 1,
+  VersionMismatch: 2,
+  RoomFull: 3,
+  RaidOver: 4,
+} as const;
+
+/** Per-entity delta bits in `changeMask`. Append-only. */
+export const CHANGE = {
+  Position: 1 << 0,
+  Rotation: 1 << 1,
+  Velocity: 1 << 2,
+  StateFlags: 1 << 3,
+  Health: 1 << 4,
+  Spawn: 1 << 5,
+} as const;
+
+/** Snapshot header flags. */
+export const SNAP_FLAG = {
+  Keyframe: 1 << 0,
+  MoreFollows: 1 << 1,
+} as const;
+
+/** Largest packet either side will build. Snapshots are the driver. */
+export const MAX_PACKET_BYTES = 8192;
+
+// ---------------------------------------------------------------------------
+// C_HELLO — 0x01
+// ---------------------------------------------------------------------------
+
+export interface Hello {
+  protoVersion: number;
+  /** The signed match ticket from the meta service. M0 sends a display name. */
+  token: string;
+}
+
+export function writeHello(w: BinaryWriter, h: Hello): void {
+  w.u8(MsgId.C_HELLO).u8(h.protoVersion).str8(h.token);
+}
+
+export function readHello(r: BinaryReader): Hello {
+  return { protoVersion: r.u8(), token: r.str8() };
+}
+
+// ---------------------------------------------------------------------------
+// C_INPUT — 0x02  (hot path, 30 Hz, unreliable-tolerant)
+// ---------------------------------------------------------------------------
+
+/** One command as it appears on the wire: 8 bytes, all quantised. */
+export interface WireCommand {
+  buttons: number;
+  qMoveX: number;
+  qMoveY: number;
+  qYaw: number;
+  qPitch: number;
+}
+
+export const WIRE_COMMAND_BYTES = 8;
+
+export interface InputPacket {
+  /** Tick of the NEWEST command in the packet. */
+  clientTick: number;
+  /** Newest snapshot this client has applied — the delta baseline ack. */
+  lastServerTick: number;
+  /** Oldest first. */
+  commands: WireCommand[];
+}
+
+export function writeInput(w: BinaryWriter, p: InputPacket): void {
+  w.u8(MsgId.C_INPUT)
+    .u32(p.clientTick)
+    .u16(p.lastServerTick & 0xffff)
+    .u8(p.commands.length);
+  for (let i = 0; i < p.commands.length; i++) {
+    const c = p.commands[i]!;
+    w.u16(c.buttons).i8(c.qMoveX).i8(c.qMoveY).u16(c.qYaw).i16(c.qPitch);
+  }
+}
+
+export function readInput(r: BinaryReader, out: InputPacket): InputPacket {
+  out.clientTick = r.u32();
+  out.lastServerTick = r.u16();
+  const count = r.u8();
+  out.commands.length = 0;
+  for (let i = 0; i < count; i++) {
+    out.commands.push({
+      buttons: r.u16(),
+      qMoveX: r.i8(),
+      qMoveY: r.i8(),
+      qYaw: r.u16(),
+      qPitch: r.i16(),
+    });
+  }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// C_PING / S_PONG — 0x04 / 0x84
+// ---------------------------------------------------------------------------
+
+export function writePing(w: BinaryWriter, clientTimeMs: number): void {
+  w.u8(MsgId.C_PING).u32(clientTimeMs >>> 0);
+}
+
+export function writePong(w: BinaryWriter, clientTimeMs: number, serverTimeMs: number): void {
+  w.u8(MsgId.S_PONG).u32(clientTimeMs >>> 0).u32(serverTimeMs >>> 0);
+}
+
+// ---------------------------------------------------------------------------
+// S_WELCOME — 0x80 / S_REJECT — 0x81
+// ---------------------------------------------------------------------------
+
+export interface Welcome {
+  protoVersion: number;
+  yourEntityId: number;
+  serverTick: number;
+  mapId: number;
+  raidEndTick: number;
+}
+
+export function writeWelcome(w: BinaryWriter, m: Welcome): void {
+  w.u8(MsgId.S_WELCOME)
+    .u8(m.protoVersion)
+    .u16(m.yourEntityId)
+    .u32(m.serverTick)
+    .u16(m.mapId)
+    .u32(m.raidEndTick);
+}
+
+export function readWelcome(r: BinaryReader): Welcome {
+  return {
+    protoVersion: r.u8(),
+    yourEntityId: r.u16(),
+    serverTick: r.u32(),
+    mapId: r.u16(),
+    raidEndTick: r.u32(),
+  };
+}
+
+export function writeReject(w: BinaryWriter, reason: number): void {
+  w.u8(MsgId.S_REJECT).u8(reason);
+}
+
+// ---------------------------------------------------------------------------
+// S_SNAPSHOT — 0x82  (hot path, 30 Hz)
+// ---------------------------------------------------------------------------
+
+/**
+ * The local player block is ALWAYS full, never delta-compressed.
+ * Reconciliation needs an unambiguous authoritative state every tick; delta-
+ * compressing it saves 15 bytes and costs a class of bug.
+ */
+export interface LocalBlock {
+  qx: number;
+  qy: number;
+  qz: number;
+  qvx: number;
+  qvy: number;
+  qvz: number;
+  qYaw: number;
+  qPitch: number;
+  health: number;
+  stateFlags: number;
+  weaponSlot: number;
+  ammoMag: number;
+  ammoReserve: number;
+}
+
+export const LOCAL_BLOCK_BYTES = 23;
+export const SNAPSHOT_HEADER_BYTES = 12;
+
+export function createLocalBlock(): LocalBlock {
+  return {
+    qx: 0,
+    qy: 0,
+    qz: 0,
+    qvx: 0,
+    qvy: 0,
+    qvz: 0,
+    qYaw: 0,
+    qPitch: 0,
+    health: 0,
+    stateFlags: 0,
+    weaponSlot: 0,
+    ammoMag: 0,
+    ammoReserve: 0,
+  };
+}
+
+/** Replicated entity state, held quantised on both sides. */
+export interface EntitySnapshot {
+  eid: number;
+  qx: number;
+  qy: number;
+  qz: number;
+  qYaw: number;
+  qPitch: number;
+  qvx: number;
+  qvy: number;
+  qvz: number;
+  stateFlags: number;
+  health: number;
+  // Spawn descriptor — sent once, when the entity enters the interest set.
+  archetype: number;
+  configId: number;
+  team: number;
+  name: string;
+}
+
+export function createEntitySnapshot(eid = 0): EntitySnapshot {
+  return {
+    eid,
+    qx: 0,
+    qy: 0,
+    qz: 0,
+    qYaw: 0,
+    qPitch: 0,
+    qvx: 0,
+    qvy: 0,
+    qvz: 0,
+    stateFlags: 0,
+    health: 0,
+    archetype: 0,
+    configId: 0,
+    team: 0,
+    name: "",
+  };
+}
+
+export function copyEntitySnapshot(src: EntitySnapshot, dst: EntitySnapshot): EntitySnapshot {
+  dst.eid = src.eid;
+  dst.qx = src.qx;
+  dst.qy = src.qy;
+  dst.qz = src.qz;
+  dst.qYaw = src.qYaw;
+  dst.qPitch = src.qPitch;
+  dst.qvx = src.qvx;
+  dst.qvy = src.qvy;
+  dst.qvz = src.qvz;
+  dst.stateFlags = src.stateFlags;
+  dst.health = src.health;
+  dst.archetype = src.archetype;
+  dst.configId = src.configId;
+  dst.team = src.team;
+  dst.name = src.name;
+  return dst;
+}
+
+/**
+ * Which fields differ between a baseline and the current state.
+ * This function defines what "changed" means on the wire, so it lives here
+ * rather than in the server, even though only the server calls it.
+ */
+export function computeChangeMask(
+  prev: EntitySnapshot | undefined,
+  next: EntitySnapshot,
+): number {
+  if (prev === undefined) {
+    return (
+      CHANGE.Spawn |
+      CHANGE.Position |
+      CHANGE.Rotation |
+      CHANGE.Velocity |
+      CHANGE.StateFlags |
+      CHANGE.Health
+    );
+  }
+  let mask = 0;
+  if (prev.qx !== next.qx || prev.qy !== next.qy || prev.qz !== next.qz) mask |= CHANGE.Position;
+  if (prev.qYaw !== next.qYaw || prev.qPitch !== next.qPitch) mask |= CHANGE.Rotation;
+  if (prev.qvx !== next.qvx || prev.qvy !== next.qvy || prev.qvz !== next.qvz)
+    mask |= CHANGE.Velocity;
+  if (prev.stateFlags !== next.stateFlags) mask |= CHANGE.StateFlags;
+  if (prev.health !== next.health) mask |= CHANGE.Health;
+  return mask;
+}
+
+export interface SnapshotHeader {
+  serverTick: number;
+  ackedClientTick: number;
+  baselineTick: number;
+  flags: number;
+}
+
+export function writeSnapshotHeader(w: BinaryWriter, h: SnapshotHeader): void {
+  w.u8(MsgId.S_SNAPSHOT)
+    .u32(h.serverTick)
+    .u32(h.ackedClientTick)
+    .u16(h.baselineTick & 0xffff)
+    .u8(h.flags);
+}
+
+export function writeLocalBlock(w: BinaryWriter, b: LocalBlock): void {
+  w.u16(b.qx)
+    .u16(b.qy)
+    .u16(b.qz)
+    .i16(b.qvx)
+    .i16(b.qvy)
+    .i16(b.qvz)
+    .u16(b.qYaw)
+    .i16(b.qPitch)
+    .u8(b.health)
+    .u8(b.stateFlags)
+    .u8(b.weaponSlot)
+    .u16(b.ammoMag)
+    .u16(b.ammoReserve);
+}
+
+export function writeEntityRecord(w: BinaryWriter, e: EntitySnapshot, mask: number): void {
+  w.u16(e.eid).u8(mask);
+  if (mask & CHANGE.Position) w.u16(e.qx).u16(e.qy).u16(e.qz);
+  if (mask & CHANGE.Rotation) w.u16(e.qYaw).i16(e.qPitch);
+  if (mask & CHANGE.Velocity) w.i16(e.qvx).i16(e.qvy).i16(e.qvz);
+  if (mask & CHANGE.StateFlags) w.u8(e.stateFlags);
+  if (mask & CHANGE.Health) w.u8(e.health);
+  if (mask & CHANGE.Spawn) w.u8(e.archetype).u16(e.configId).u8(e.team).str8(e.name);
+}
+
+/** Bytes an entity record occupies for a given mask — used by the size budget tool. */
+export function entityRecordBytes(mask: number, nameBytes = 0): number {
+  let n = 3;
+  if (mask & CHANGE.Position) n += 6;
+  if (mask & CHANGE.Rotation) n += 4;
+  if (mask & CHANGE.Velocity) n += 6;
+  if (mask & CHANGE.StateFlags) n += 1;
+  if (mask & CHANGE.Health) n += 1;
+  if (mask & CHANGE.Spawn) n += 5 + nameBytes;
+  return n;
+}
+
+export interface DecodedEntityRecord {
+  eid: number;
+  mask: number;
+  state: EntitySnapshot;
+}
+
+export interface DecodedSnapshot {
+  header: SnapshotHeader;
+  local: LocalBlock;
+  removed: number[];
+  records: DecodedEntityRecord[];
+}
+
+export function createDecodedSnapshot(): DecodedSnapshot {
+  return {
+    header: { serverTick: 0, ackedClientTick: 0, baselineTick: 0, flags: 0 },
+    local: createLocalBlock(),
+    removed: [],
+    records: [],
+  };
+}
+
+/**
+ * Decode a snapshot payload. The message id byte must already be consumed.
+ * Partial fields land in `record.state`; fields not present in the mask are left
+ * at zero and must be filled from the baseline by `applySnapshot`.
+ */
+export function readSnapshot(r: BinaryReader, out: DecodedSnapshot): DecodedSnapshot {
+  const h = out.header;
+  h.serverTick = r.u32();
+  h.ackedClientTick = r.u32();
+  h.baselineTick = r.u16();
+  h.flags = r.u8();
+
+  const b = out.local;
+  b.qx = r.u16();
+  b.qy = r.u16();
+  b.qz = r.u16();
+  b.qvx = r.i16();
+  b.qvy = r.i16();
+  b.qvz = r.i16();
+  b.qYaw = r.u16();
+  b.qPitch = r.i16();
+  b.health = r.u8();
+  b.stateFlags = r.u8();
+  b.weaponSlot = r.u8();
+  b.ammoMag = r.u16();
+  b.ammoReserve = r.u16();
+
+  out.removed.length = 0;
+  const removedCount = r.u8();
+  for (let i = 0; i < removedCount; i++) out.removed.push(r.u16());
+
+  out.records.length = 0;
+  const entityCount = r.u8();
+  for (let i = 0; i < entityCount; i++) {
+    const eid = r.u16();
+    const mask = r.u8();
+    const s = createEntitySnapshot(eid);
+    if (mask & CHANGE.Position) {
+      s.qx = r.u16();
+      s.qy = r.u16();
+      s.qz = r.u16();
+    }
+    if (mask & CHANGE.Rotation) {
+      s.qYaw = r.u16();
+      s.qPitch = r.i16();
+    }
+    if (mask & CHANGE.Velocity) {
+      s.qvx = r.i16();
+      s.qvy = r.i16();
+      s.qvz = r.i16();
+    }
+    if (mask & CHANGE.StateFlags) s.stateFlags = r.u8();
+    if (mask & CHANGE.Health) s.health = r.u8();
+    if (mask & CHANGE.Spawn) {
+      s.archetype = r.u8();
+      s.configId = r.u16();
+      s.team = r.u8();
+      s.name = r.str8();
+    }
+    out.records.push({ eid, mask, state: s });
+  }
+  return out;
+}
+
+/**
+ * Fold a decoded delta onto a baseline, producing the absolute state at
+ * `header.serverTick`. `baseline` is not mutated.
+ *
+ * Both sides use this: the server to reconstruct what a client believes, the
+ * client to reconstruct what the server sent. One implementation, so "what does
+ * a missing bit mean" can only have one answer.
+ */
+export function applySnapshot(
+  baseline: ReadonlyMap<number, EntitySnapshot>,
+  decoded: DecodedSnapshot,
+  out: Map<number, EntitySnapshot>,
+): Map<number, EntitySnapshot> {
+  out.clear();
+  const keyframe = (decoded.header.flags & SNAP_FLAG.Keyframe) !== 0;
+  if (!keyframe) {
+    for (const [eid, s] of baseline) out.set(eid, copyEntitySnapshot(s, createEntitySnapshot()));
+    for (let i = 0; i < decoded.removed.length; i++) out.delete(decoded.removed[i]!);
+  }
+
+  for (let i = 0; i < decoded.records.length; i++) {
+    const rec = decoded.records[i]!;
+    let target = out.get(rec.eid);
+    if (target === undefined) {
+      target = createEntitySnapshot(rec.eid);
+      out.set(rec.eid, target);
+    }
+    const s = rec.state;
+    if (rec.mask & CHANGE.Position) {
+      target.qx = s.qx;
+      target.qy = s.qy;
+      target.qz = s.qz;
+    }
+    if (rec.mask & CHANGE.Rotation) {
+      target.qYaw = s.qYaw;
+      target.qPitch = s.qPitch;
+    }
+    if (rec.mask & CHANGE.Velocity) {
+      target.qvx = s.qvx;
+      target.qvy = s.qvy;
+      target.qvz = s.qvz;
+    }
+    if (rec.mask & CHANGE.StateFlags) target.stateFlags = s.stateFlags;
+    if (rec.mask & CHANGE.Health) target.health = s.health;
+    if (rec.mask & CHANGE.Spawn) {
+      target.archetype = s.archetype;
+      target.configId = s.configId;
+      target.team = s.team;
+      target.name = s.name;
+    }
+  }
+  return out;
+}

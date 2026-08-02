@@ -1,0 +1,197 @@
+/**
+ * Snapshot assembly: per-client, delta against that client's acked baseline.
+ */
+
+import {
+  CHANGE,
+  Health,
+  MoveState,
+  Position,
+  Rotation,
+  Rng,
+  SNAP_FLAG,
+  Velocity,
+  WeaponSlot,
+  computeChangeMask,
+  copyEntitySnapshot,
+  createEntitySnapshot,
+  createLocalBlock,
+  quantizePitch,
+  quantizePosXZ,
+  quantizePosY,
+  quantizeVel,
+  quantizeYaw,
+  writeEntityRecord,
+  writeLocalBlock,
+  writeSnapshotHeader,
+  type EntitySnapshot,
+} from "@steel/shared";
+import type { ClientConn } from "./client.ts";
+import type { Room } from "../room.ts";
+
+/**
+ * Dev-build snapshot loss.
+ *
+ * The WebSocket transport pretends to have an unreliable channel; this is what
+ * makes the pretence true. If loss is not injected from day one, the WebRTC
+ * swap surfaces a year of latent "it always arrives" assumptions at once.
+ * Seeded, so a bad frame is reproducible.
+ */
+const LOSS_RATE = Number(process.env.STEEL_SNAPSHOT_LOSS ?? (process.env.NODE_ENV === "production" ? "0" : "0.02"));
+const lossRng = new Rng(0xc0ffee);
+
+/**
+ * Area-of-interest filter.
+ *
+ * In M0 every entity is in every client's interest set — one small room, eight
+ * players. The hook exists here, called on the real path, because AoI is not an
+ * optimisation: it is the only anti-wallhack a browser client gets, and it
+ * ships with the raid in M3. When it does, this is the only function that
+ * changes.
+ */
+function inInterestSet(_room: Room, _viewer: ClientConn, _eid: number): boolean {
+  return true;
+}
+
+const emptyBaseline = new Map<number, EntitySnapshot>();
+
+/** Reused scratch: this tick's absolute state for every replicated entity. */
+const currentStates = new Map<number, EntitySnapshot>();
+const statePool: EntitySnapshot[] = [];
+let poolUsed = 0;
+
+function takeState(): EntitySnapshot {
+  if (poolUsed < statePool.length) return statePool[poolUsed++]!;
+  const s = createEntitySnapshot();
+  statePool.push(s);
+  poolUsed++;
+  return s;
+}
+
+const localBlock = createLocalBlock();
+
+export function buildAndSendSnapshots(room: Room): void {
+  const tick = room.world.tick;
+
+  // 1. Quantise every replicated entity once, not once per viewer.
+  poolUsed = 0;
+  currentStates.clear();
+  for (const client of room.clients.values()) {
+    if (!client.authed) continue;
+    const eid = client.eid;
+    const s = takeState();
+    s.eid = eid;
+    s.qx = quantizePosXZ(Position.x[eid]!);
+    s.qy = quantizePosY(Position.y[eid]!);
+    s.qz = quantizePosXZ(Position.z[eid]!);
+    s.qYaw = quantizeYaw(Rotation.yaw[eid]!);
+    s.qPitch = quantizePitch(Rotation.pitch[eid]!);
+    // Velocity is deliberately NOT replicated for remote entities.
+    //
+    // Snapshot interpolation renders remotes between two received positions;
+    // it never needs their velocity. Sending it anyway costs 6 B per moving
+    // entity per tick — about 30% of the entire snapshot budget (18.2 KB/s vs
+    // 13.5 KB/s in the brief's worst case) for information the client does not
+    // consume. This is also the assumption behind the 415 B/tick figure in
+    // architecture.md §5.3.
+    //
+    // CHANGE.Velocity stays in the protocol for the case that will eventually
+    // want it: extrapolating an entity whose interpolation buffer has run dry.
+    // When that lands, set these here and the delta mask handles the rest. The
+    // baseline recorded below must always match what the client actually holds,
+    // so the field is zeroed rather than masked off after the fact.
+    s.qvx = 0;
+    s.qvy = 0;
+    s.qvz = 0;
+    s.stateFlags = MoveState.flags[eid]!;
+    s.health = Math.min(255, Health.current[eid]!);
+    s.archetype = room.archetypeOf(eid);
+    s.configId = 0;
+    s.team = client.team;
+    s.name = client.name;
+    currentStates.set(eid, s);
+  }
+
+  // 2. One packet per client.
+  for (const client of room.clients.values()) {
+    if (!client.authed) continue;
+
+    const baseline = client.snapshotHistory.get(client.lastAckedServerTick) ?? emptyBaseline;
+    const keyframe = baseline === emptyBaseline;
+
+    const w = client.writer.reset();
+    writeSnapshotHeader(w, {
+      serverTick: tick,
+      ackedClientTick: client.lastProcessedClientTick,
+      baselineTick: keyframe ? 0 : client.lastAckedServerTick,
+      flags: keyframe ? SNAP_FLAG.Keyframe : 0,
+    });
+
+    // Local player block — always full, never delta.
+    const eid = client.eid;
+    localBlock.qx = quantizePosXZ(Position.x[eid]!);
+    localBlock.qy = quantizePosY(Position.y[eid]!);
+    localBlock.qz = quantizePosXZ(Position.z[eid]!);
+    localBlock.qvx = quantizeVel(Velocity.x[eid]!);
+    localBlock.qvy = quantizeVel(Velocity.y[eid]!);
+    localBlock.qvz = quantizeVel(Velocity.z[eid]!);
+    localBlock.qYaw = quantizeYaw(Rotation.yaw[eid]!);
+    localBlock.qPitch = quantizePitch(Rotation.pitch[eid]!);
+    localBlock.health = Math.min(255, Health.current[eid]!);
+    localBlock.stateFlags = MoveState.flags[eid]!;
+    localBlock.weaponSlot = 0;
+    localBlock.ammoMag = WeaponSlot.ammoMag[eid]!;
+    localBlock.ammoReserve = WeaponSlot.ammoReserve[eid]!;
+    writeLocalBlock(w, localBlock);
+
+    // The state this client will hold once it applies this packet — which is
+    // what the next delta must be computed against, so we record it below.
+    const view = new Map<number, EntitySnapshot>();
+    for (const [otherEid, s] of currentStates) {
+      if (otherEid === eid) continue;
+      if (!inInterestSet(room, client, otherEid)) continue;
+      view.set(otherEid, s);
+    }
+
+    // Removals: in the baseline, gone from the view. Covers both "left the
+    // raid" and "left my interest set", which the client treats identically.
+    const setRemoved = w.reserveU8();
+    let removedCount = 0;
+    if (!keyframe) {
+      for (const otherEid of baseline.keys()) {
+        if (!view.has(otherEid)) {
+          w.u16(otherEid);
+          removedCount++;
+        }
+      }
+    }
+    setRemoved(removedCount);
+
+    const setCount = w.reserveU8();
+    let count = 0;
+    const recorded = new Map<number, EntitySnapshot>();
+    for (const [otherEid, s] of view) {
+      const prev = keyframe ? undefined : baseline.get(otherEid);
+      let mask = computeChangeMask(prev, s);
+      // A keyframe is self-contained: no baseline to fill the gaps from.
+      if (keyframe) mask |= CHANGE.Spawn;
+      if (mask !== 0) {
+        writeEntityRecord(w, s, mask);
+        count++;
+      }
+      recorded.set(otherEid, copyEntitySnapshot(s, createEntitySnapshot()));
+    }
+    setCount(count);
+
+    // The server cannot know a packet was lost, so history is recorded whether
+    // or not we then drop it. That is exactly the real case.
+    client.recordSnapshot(tick, recorded);
+
+    if (LOSS_RATE > 0 && lossRng.float() < LOSS_RATE) continue;
+
+    const bytes = w.slice();
+    client.send(bytes);
+    client.packetsOut++;
+    client.bytesOut += bytes.length;
+  }
+}

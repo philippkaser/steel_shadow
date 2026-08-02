@@ -1,0 +1,148 @@
+/**
+ * Raid server entry point.
+ *
+ * One process, one room, for M0. The hosting shape — process per match, or a
+ * pool of rooms per process — is an open question (architecture.md §12.9) and
+ * is deliberately not decided here; `Room` is already independent of it.
+ */
+
+import {
+  BinaryReader,
+  BinaryWriter,
+  MAX_PACKET_BYTES,
+  MsgId,
+  PROTO_VERSION,
+  RejectReason,
+  TICK_HZ,
+  readHello,
+  readInput,
+  writePong,
+  writeReject,
+  writeWelcome,
+  type InputPacket,
+} from "@steel/shared";
+import { ClientConn } from "./net/client.ts";
+import { Room } from "./room.ts";
+import { startTickLoop } from "./tick.ts";
+
+const PORT = Number(process.env.PORT ?? 8080);
+const SEED = Number(process.env.STEEL_SEED ?? 1);
+
+const room = new Room(SEED);
+let nextClientId = 1;
+
+interface SocketData {
+  clientId: number;
+}
+
+const reader = new BinaryReader(new ArrayBuffer(0));
+const inputScratch: InputPacket = { clientTick: 0, lastServerTick: 0, commands: [] };
+const outWriter = new BinaryWriter(MAX_PACKET_BYTES);
+
+const server = Bun.serve<SocketData>({
+  port: PORT,
+  fetch(req, srv) {
+    const url = new URL(req.url);
+    if (url.pathname === "/health") {
+      return Response.json({
+        ok: true,
+        tick: room.world.tick,
+        players: room.playerCount,
+        lastTickMs: Number(room.lastTickMs.toFixed(3)),
+        peakTickMs: Number(room.peakTickMs.toFixed(3)),
+      });
+    }
+    if (url.pathname === "/ws") {
+      const clientId = nextClientId++;
+      if (srv.upgrade(req, { data: { clientId } })) return undefined;
+      return new Response("upgrade failed", { status: 400 });
+    }
+    return new Response("steel-shadow raid server", { status: 200 });
+  },
+  websocket: {
+    // Compression on 32-byte binary packets at 30Hz costs CPU and saves nothing.
+    perMessageDeflate: false,
+    open(ws) {
+      const conn = new ClientConn(ws.data.clientId, (bytes) => {
+        ws.sendBinary(bytes);
+      });
+      room.clients.set(conn.id, conn);
+    },
+    close(ws) {
+      room.removeClient(ws.data.clientId);
+    },
+    message(ws, message) {
+      if (typeof message === "string") return; // never JSON in the hot path
+      const conn = room.clients.get(ws.data.clientId);
+      if (conn === undefined) return;
+      conn.packetsIn++;
+
+      reader.reset(message as Uint8Array);
+      const id = reader.u8();
+
+      // Client→server ids are 0x01–0x7F. A server id here is a misrouted packet.
+      if (id >= 0x80) return;
+
+      switch (id) {
+        case MsgId.C_HELLO: {
+          const hello = readHello(reader);
+          if (hello.protoVersion !== PROTO_VERSION) {
+            outWriter.reset();
+            writeReject(outWriter, RejectReason.VersionMismatch);
+            ws.sendBinary(outWriter.slice());
+            ws.close();
+            return;
+          }
+          if (room.isFull()) {
+            outWriter.reset();
+            writeReject(outWriter, RejectReason.RoomFull);
+            ws.sendBinary(outWriter.slice());
+            ws.close();
+            return;
+          }
+          // M0 has no meta service, so the ticket is just a display name.
+          // M4 replaces this with Ed25519 verification — locally, never a DB query.
+          const name = hello.token.slice(0, 24) || `player${conn.id}`;
+          room.addClient(conn, name);
+
+          outWriter.reset();
+          writeWelcome(outWriter, {
+            protoVersion: PROTO_VERSION,
+            yourEntityId: conn.eid,
+            serverTick: room.world.tick,
+            mapId: room.map.id,
+            raidEndTick: room.raidEndTick,
+          });
+          ws.sendBinary(outWriter.slice());
+          console.log(`[raid] ${name} joined as eid ${conn.eid} (${room.playerCount} in room)`);
+          return;
+        }
+
+        case MsgId.C_INPUT: {
+          if (!conn.authed) return;
+          readInput(reader, inputScratch);
+          conn.enqueueInput(inputScratch.commands, inputScratch.clientTick);
+          conn.ackServerTick(inputScratch.lastServerTick, room.world.tick);
+          return;
+        }
+
+        case MsgId.C_PING: {
+          const clientTimeMs = reader.u32();
+          outWriter.reset();
+          writePong(outWriter, clientTimeMs, Date.now() >>> 0);
+          ws.sendBinary(outWriter.slice());
+          return;
+        }
+
+        default:
+          return;
+      }
+    },
+  },
+});
+
+startTickLoop(() => room.tick());
+
+console.log(
+  `[raid] listening on :${server.port} — ws://localhost:${server.port}/ws — ${TICK_HZ}Hz, map "${room.map.name}", seed ${SEED}`,
+);

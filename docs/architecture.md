@@ -359,6 +359,16 @@ header 12 + local 23 + removed 1 + count 1
                           ≈ 13.8 KB/s   against a 30 KB/s budget
 ```
 
+**The 14 bytes per entity above exclude velocity, and that is load-bearing.**
+Remote entities are snapshot-interpolated between received positions; nothing
+reads their velocity. Replicating it anyway would add 6 B per moving entity per
+tick — 18.2 KB/s instead of 13.4, about 30% of the budget, for a field with no
+consumer. As implemented, remote velocity is left at zero so the delta mask never
+sets the bit and server and client baselines cannot disagree. `CHANGE.Velocity`
+stays in the protocol for the case that will eventually want it: extrapolating an
+entity whose interpolation buffer has run dry. `tools/protocol-size.ts` asserts
+this in CI.
+
 That fits, with roughly 2× headroom — but only because of two things that must be
 built, not deferred:
 
@@ -734,14 +744,16 @@ the post stack behind a thin interface and revisit after M5.
 
 ## 12. What I need from you
 
-Blocking — M0 cannot start without these:
+**Answered — settled before M0. See CLAUDE.md for the full wording.**
 
-1. **Target browser matrix.** Chrome-only for v1, or Safari too? Safari's WebGL2
-   float-target support, WebAudio behaviour, and `SharedArrayBuffer` availability
-   all differ, and it changes the post stack.
-2. **`ids.lock.json` policy** (§8): confirm append-only with retirement flags.
-3. **Raid-server crash policy** (§9): if a raid server dies mid-match, do players
-   get their escrowed loadout back, or lose it? This is a design decision with a
+1. ~~**Target browser matrix.**~~ **All of them** — Chrome/Edge, Firefox, Safari.
+   The cost lands in M2: Safari's WebGL2 float-target support, WebAudio
+   behaviour and `SharedArrayBuffer` availability differ, so the pass stack goes
+   behind a capability probe rather than assuming Chromium.
+2. ~~**`ids.lock.json` policy**~~ (§8): **append-only with retirement flags**,
+   ids never reused. Enforced by `tools/config-lock.ts`.
+3. ~~**Raid-server crash policy**~~ (§9): **full refund.** On timeout the meta
+   service returns every escrowed loadout and credits no in-raid loot. This is a design decision with a
    direct code path and there is no safe default.
 
 Blocking for M1:
@@ -775,11 +787,37 @@ Non-blocking but needed before M4:
 
 ---
 
-## 13. One process note
+## 13. What M0 actually built, and where it differs from this document
 
-`instructions.md` says to paste the kickoff "with `CLAUDE.md` in place", but there
-is no `CLAUDE.md` in the repo. The non-negotiables table, the React rule, the
-palette budget, and the module-boundary rules in §1 are exactly the things that
-should be in it so they survive into every future session. I have not written one,
-because you asked me to stop after these documents — say the word and it's ten
-minutes.
+M0 is in. The parts of this document it exercises held up; three things came out
+differently and are flagged in CLAUDE.md rather than changed here silently.
+
+- **Rapier is not in M0.** The greybox room is entirely axis-aligned, where a
+  swept-AABB solver is exact, needs no wasm init on two runtimes, and is
+  trivially identical on both sides — which is the one property M0 exists to
+  prove. It arrives in M1 as a second implementation of `CollisionWorld`.
+  §3's kinematic-controller argument is unaffected and still stands.
+- **Players collide as an AABB, render as a capsule.** §7's `Hitbox` component
+  is untouched; this is the *movement* hull only.
+- **Velocity is not replicated** for remote entities — see the note added to
+  §5.3. This is what makes §5.3's own 415 B/tick figure exact.
+
+Two things this document did not anticipate and that turned out to matter:
+
+- **`Math.sin`/`Math.cos` are not safe in sim code.** IEEE-754 guarantees
+  reproducibility for `+ − × ÷ √`; it guarantees nothing about the transcendental
+  library routines, which differ in the last ulp between JavaScriptCore on the
+  server and V8 or SpiderMonkey or JSC on the client. A last-ulp difference in
+  yaw→direction is a correction every tick. `shared/sim/trig.ts` provides `dsin`
+  and `dcos` built from arithmetic only. Treat this as sitting alongside the
+  existing `Math.random` ban.
+- **The client must predict from quantised input.** If it integrates raw mouse
+  deltas while the server integrates the rounded ones, prediction disagrees every
+  single tick and it looks exactly like a netcode bug. `InputSampler` emits
+  already-quantised commands, and `prediction.test.ts` fails if that stops being
+  true.
+
+The M0 acceptance evidence: `packages/client/test/prediction.test.ts` runs a real
+authoritative sim and a real client `Prediction` over one command stream and
+asserts **zero corrections** at 400ms latency with one-in-three snapshots
+dropped. If any of the above is ever violated, that number stops being zero.

@@ -4,9 +4,14 @@ Browser-based PvPvE extraction shooter. Monochrome cyberpunk, hi-fi pixel art,
 brutal gunplay, permanent gear loss. 8 players, one dense vertical map, 12-minute
 raid timer.
 
-**Current state: planning only. No code exists yet.** The repo contains
-`instructions.md` (the brief), `reference/` (art reference), and `docs/`. M0 has
-not started and is gated on the open decisions in the last section.
+**Current state: M0 landed.** Monorepo, 30Hz raid server, binary protocol, ECS
+and sim in `shared/`, R3F client with prediction and reconciliation. Two capsules
+in a grey-box room. No art, no weapons, no raid rules — M0 exists to prove the
+netcode and it does: the parity test holds at **zero prediction corrections**
+under 400ms latency and one-in-three packet loss.
+
+Next up is **M1 — the vertical slice**, which is gated on the two assets in
+"Blocking M1" below. Read `README.md` for how to run it.
 
 ---
 
@@ -151,8 +156,25 @@ Build in order. Each ends in something playable.
 
 ## Commands
 
-No build tooling exists yet. When M0 lands, this section gets `bun install`,
-`bun test`, `bun run dev`, and the CI checks. Until then there is nothing to run.
+Bun runs the TypeScript directly. There is no build step and no bundler config.
+
+```bash
+bun install
+bun run dev:raid     # raid server → ws://localhost:8080/ws  (+ /health)
+bun run dev:client   # client      → http://localhost:3000
+bun test             # unit + integration + end-to-end
+bun run check        # types, module boundaries, config ids, bandwidth budget
+bun run ids:sync     # append ids for new config files
+```
+
+`bun run check` is CI. It enforces the hard rules above mechanically:
+`check:boundaries` fails a build where `shared` imports an engine or where
+anything outside `client/src/render` and `client/src/ui` imports React;
+`check:ids` fails a changed or reused wire id; `check:protocol` fails a
+replication change that breaks the 30 KB/s snapshot budget.
+
+**Run `bun run check` before claiming anything works.** The three rules it
+enforces are the ones that are cheap now and structural later.
 
 ---
 
@@ -164,12 +186,41 @@ rotation GTAO, pulling a minimal composite into M1, 200ms lag comp, adaptive
 interpolation, `KinematicCharacterController` for players, range-limiting the
 through-wall core glow, and the split-tone grade. Read them as open questions.
 
-Blocking M0 (no safe default — ask, don't assume):
+### Settled before M0 (do not re-ask)
 
-1. **Target browser matrix.** Chrome-only, or Safari too? Changes the post stack.
-2. **Raid-server crash policy.** If a raid server dies mid-match, do players get
-   their escrowed loadout back or lose it?
-3. **`ids.lock.json` policy** — confirm append-only with retirement flags.
+1. **Target browser matrix: all of them** — Chrome/Edge, Firefox, Safari.
+   Costs land in M2, not M0. Safari constrains the post stack (float render
+   targets, `SharedArrayBuffer` behind COOP/COEP, WebAudio quirks), so the pass
+   stack goes behind a capability probe and anything Safari forces us to drop
+   gets flagged rather than silently disabled everywhere.
+2. **Raid-server crash policy: full refund.** If no `RaidResult` arrives within
+   `raidDuration + grace`, the meta service returns every escrowed loadout to the
+   stash and credits no in-raid loot. Infrastructure faults must never read as
+   theft. Implemented in M4; the timeout path is not optional.
+3. **`ids.lock.json`: append-only with retirement flags.** New config files get
+   the next free id appended; changing or removing an existing id fails the
+   build; retired content keeps its id and sets `"retired": true`. Ids are never
+   reused. Enforced by `tools/config-lock.ts` in `bun run check`.
+
+### M0 deviations that need a look
+
+Three calls made while building M0. None contradicts a non-negotiable, but say
+so if you disagree.
+
+- **Rapier is not in M0.** The M0 map is entirely axis-aligned, so a swept-AABB
+  solver is exact, needs no wasm init on either runtime, and is trivially
+  identical between prediction and authority — which is the property M0 exists
+  to demonstrate. Rapier arrives in M1 with real geometry, as a second
+  implementation of `CollisionWorld` in `shared/sim/collision.ts`. Nothing above
+  that interface changes.
+- **Players collide as an AABB and render as a capsule** (Quake/Source
+  convention). Capsule-vs-AABB has rounded Minkowski edges that catch on
+  corners, and the difference is invisible at these speeds.
+- **Velocity is not replicated for remote entities.** Snapshot interpolation
+  runs between received positions and never reads it; sending it costs ~30% of
+  the snapshot budget. This is also the assumption behind the 415 B/tick figure
+  in `docs/architecture.md` §5.3, which now holds exactly. `CHANGE.Velocity`
+  stays in the protocol for the day extrapolation needs it.
 
 Blocking M1: audio samples (layered transient/body/tail + round-robins, plus 3–4
 impulse responses) and the M1 weapon viewmodel. Neither can be generated here.

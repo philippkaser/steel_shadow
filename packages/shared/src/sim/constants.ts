@@ -1,0 +1,118 @@
+/**
+ * Simulation constants shared by prediction (client) and authority (server).
+ *
+ * Anything in here that is a *feel* number becomes a `leva`-exposed value in the
+ * M1 feel lab. It lives here rather than inline so there is exactly one
+ * definition and the feel lab can rebind it without touching sim code.
+ */
+
+/** Fixed server tick rate. Decoupled from render framerate on both sides. */
+export const TICK_HZ = 30;
+export const TICK_MS = 1000 / TICK_HZ;
+export const TICK_DT = 1 / TICK_HZ;
+
+/** Entity budget. Ids fit u16 with room to spare for generation bits later. */
+export const MAX_ENTITIES = 4096;
+
+/** Max players in one raid (brief: 8). */
+export const MAX_PLAYERS = 8;
+
+/**
+ * Remote-entity interpolation delay.
+ * architecture.md §11.5 proposes making this adaptive (60–100ms); that change is
+ * NOT accepted, so this stays the brief's fixed 100ms.
+ */
+export const INTERP_BUFFER_MS = 100;
+export const INTERP_BUFFER_TICKS = INTERP_BUFFER_MS / TICK_MS;
+
+/**
+ * Lag-compensation rewind clamp.
+ * architecture.md §11.4 proposes 200ms; NOT accepted, so this is the brief's 250.
+ * Unused in M0 (no hitscan yet) — defined here so M1 has one place to read it.
+ */
+export const LAG_COMP_MAX_MS = 250;
+
+/** Ticks of hitbox history kept for lag comp: 16 ticks = 533ms vs a 250ms clamp. */
+export const LAG_COMP_HISTORY_TICKS = 16;
+
+/** How many commands ride in one C_INPUT packet (newest + N-1 previous). */
+export const COMMAND_REDUNDANCY = 3;
+
+/** Per-client snapshot history ring, for resolving a delta baseline by tick. */
+export const SNAPSHOT_HISTORY_TICKS = 32;
+
+/** World bounds. Compile-time constant on both sides; changing it is a protocol bump. */
+export const WORLD_MIN_XZ = -256;
+export const WORLD_MAX_XZ = 256;
+export const WORLD_MIN_Y = -64;
+export const WORLD_MAX_Y = 192;
+
+/** Max linear speed representable on the wire (see protocol/quantize.ts). */
+export const MAX_SPEED = 128;
+
+/**
+ * Character movement. Every one of these is a feel number and every one is
+ * exposed in the feel lab in M1.
+ */
+export const MOVE = {
+  /** m/s on the ground, walking. */
+  maxGroundSpeed: 6.2,
+  /** m/s reachable through air control. */
+  maxAirSpeed: 6.2,
+  groundAccel: 60,
+  airAccel: 14,
+  /** Fraction of accel authority retained in air. */
+  airControl: 0.35,
+  friction: 8.0,
+  /** Below this speed friction is applied as if at this speed — kills sliding. */
+  stopSpeed: 1.2,
+  gravity: 22.0,
+  jumpSpeed: 6.4,
+  crouchSpeedMult: 0.45,
+  sprintSpeedMult: 1.45,
+  /** Half-extent of the collision hull on X/Z. See sim/collision.ts. */
+  hullRadius: 0.36,
+  hullHeight: 1.8,
+  hullCrouchHeight: 1.2,
+  /** Eye height as a fraction of current hull height. */
+  eyeHeightFrac: 0.9,
+  /** Ticks of grace after leaving ground during which jump still works. */
+  coyoteTicks: 4,
+  /** Downward probe distance used for the grounded test. */
+  groundProbe: 0.06,
+} as const;
+
+/** Bit positions in the command `buttons` bitfield. Wire-visible — append only. */
+export const BUTTON = {
+  Fire: 0,
+  Ads: 1,
+  Reload: 2,
+  Jump: 3,
+  Crouch: 4,
+  Sprint: 5,
+  Interact: 6,
+  Use: 7,
+  LeanL: 8,
+  LeanR: 9,
+  Melee: 10,
+} as const;
+
+/** Bit positions in the replicated `stateFlags` byte. Wire-visible — append only. */
+export const STATE = {
+  Grounded: 1 << 0,
+  Crouched: 1 << 1,
+  Ads: 1 << 2,
+  Reloading: 1 << 3,
+  Extracting: 1 << 4,
+  Downed: 1 << 5,
+  Sprinting: 1 << 6,
+} as const;
+
+/** Replicated entity archetypes. Wire-visible — append only. */
+export const ARCHETYPE = {
+  Player: 1,
+  Drone: 2,
+  Loot: 3,
+  Container: 4,
+  ExtractZone: 5,
+} as const;

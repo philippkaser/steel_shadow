@@ -1,0 +1,147 @@
+/**
+ * Input sampling.
+ *
+ * Mouse look is applied to the camera angles *immediately*, at frame rate, and
+ * only sampled into a command at tick boundaries. That keeps aiming as
+ * responsive as the display allows while the simulation still consumes exactly
+ * one command per tick.
+ *
+ * Commands are produced already quantised, because that is what the client must
+ * predict with — see net/prediction.ts.
+ */
+
+import {
+  BUTTON,
+  quantizeMoveAxis,
+  quantizePitch,
+  quantizeYaw,
+  type WireCommand,
+} from "@steel/shared";
+
+const HALF_PI = 1.5707963267948966;
+const TWO_PI = 6.283185307179586;
+
+/** radians per pixel of mouse movement at sensitivity 1. */
+const BASE_SENSITIVITY = 0.0022;
+
+export class InputSampler {
+  /** Live look angles, updated at frame rate. The camera reads these. */
+  yaw = 0;
+  pitch = 0;
+  sensitivity = 1;
+
+  private readonly down = new Set<string>();
+  private pointerLocked = false;
+  private attached = false;
+
+  constructor(private readonly canvasProvider: () => HTMLElement | null) {}
+
+  attach(): void {
+    if (this.attached) return;
+    this.attached = true;
+    window.addEventListener("keydown", this.onKeyDown);
+    window.addEventListener("keyup", this.onKeyUp);
+    window.addEventListener("mousemove", this.onMouseMove);
+    window.addEventListener("mousedown", this.onMouseDown);
+    window.addEventListener("mouseup", this.onMouseUp);
+    document.addEventListener("pointerlockchange", this.onPointerLockChange);
+    window.addEventListener("blur", this.onBlur);
+  }
+
+  detach(): void {
+    if (!this.attached) return;
+    this.attached = false;
+    window.removeEventListener("keydown", this.onKeyDown);
+    window.removeEventListener("keyup", this.onKeyUp);
+    window.removeEventListener("mousemove", this.onMouseMove);
+    window.removeEventListener("mousedown", this.onMouseDown);
+    window.removeEventListener("mouseup", this.onMouseUp);
+    document.removeEventListener("pointerlockchange", this.onPointerLockChange);
+    window.removeEventListener("blur", this.onBlur);
+  }
+
+  requestPointerLock(): void {
+    this.canvasProvider()?.requestPointerLock();
+  }
+
+  get locked(): boolean {
+    return this.pointerLocked;
+  }
+
+  private onKeyDown = (e: KeyboardEvent): void => {
+    this.down.add(e.code);
+    if (e.code === "Space") e.preventDefault();
+  };
+
+  private onKeyUp = (e: KeyboardEvent): void => {
+    this.down.delete(e.code);
+  };
+
+  private onMouseDown = (e: MouseEvent): void => {
+    if (!this.pointerLocked) {
+      this.requestPointerLock();
+      return;
+    }
+    this.down.add(`Mouse${e.button}`);
+  };
+
+  private onMouseUp = (e: MouseEvent): void => {
+    this.down.delete(`Mouse${e.button}`);
+  };
+
+  private onBlur = (): void => {
+    // Without this, alt-tabbing mid-strafe leaves the key latched and the
+    // player walks into a wall until they come back.
+    this.down.clear();
+  };
+
+  private onPointerLockChange = (): void => {
+    this.pointerLocked = document.pointerLockElement !== null;
+    if (!this.pointerLocked) this.down.clear();
+  };
+
+  private onMouseMove = (e: MouseEvent): void => {
+    if (!this.pointerLocked) return;
+    const k = BASE_SENSITIVITY * this.sensitivity;
+    this.yaw -= e.movementX * k;
+    this.pitch -= e.movementY * k;
+    if (this.pitch > HALF_PI) this.pitch = HALF_PI;
+    else if (this.pitch < -HALF_PI) this.pitch = -HALF_PI;
+    this.yaw -= Math.floor(this.yaw / TWO_PI) * TWO_PI;
+  };
+
+  /** Build the command for one tick, quantised exactly as it will go on the wire. */
+  sample(): WireCommand {
+    let moveX = 0;
+    let moveY = 0;
+    if (this.down.has("KeyW")) moveY += 1;
+    if (this.down.has("KeyS")) moveY -= 1;
+    if (this.down.has("KeyD")) moveX += 1;
+    if (this.down.has("KeyA")) moveX -= 1;
+
+    // Normalise here rather than in the sim: diagonal movement must not be
+    // faster, and the sim should receive intent, not a raw key combination.
+    if (moveX !== 0 && moveY !== 0) {
+      const inv = 0.7071067811865476;
+      moveX *= inv;
+      moveY *= inv;
+    }
+
+    let buttons = 0;
+    if (this.down.has("Mouse0")) buttons |= 1 << BUTTON.Fire;
+    if (this.down.has("Mouse2")) buttons |= 1 << BUTTON.Ads;
+    if (this.down.has("KeyR")) buttons |= 1 << BUTTON.Reload;
+    if (this.down.has("Space")) buttons |= 1 << BUTTON.Jump;
+    if (this.down.has("ControlLeft") || this.down.has("KeyC")) buttons |= 1 << BUTTON.Crouch;
+    if (this.down.has("ShiftLeft")) buttons |= 1 << BUTTON.Sprint;
+    if (this.down.has("KeyE")) buttons |= 1 << BUTTON.Interact;
+
+    return {
+      buttons,
+      qMoveX: quantizeMoveAxis(moveX),
+      qMoveY: quantizeMoveAxis(moveY),
+      qYaw: quantizeYaw(this.yaw),
+      qPitch: quantizePitch(this.pitch),
+    };
+  }
+}

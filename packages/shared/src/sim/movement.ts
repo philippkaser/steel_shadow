@@ -1,0 +1,251 @@
+/**
+ * The deterministic character step.
+ *
+ * THIS IS THE ONLY IMPLEMENTATION. The client calls it to predict, the server
+ * calls it for authority. If a second one ever appears, prediction will drift
+ * and the drift will be blamed on the network for a month.
+ *
+ * Determinism rules obeyed here:
+ *  - no `Math.random` (see sim/rng.ts)
+ *  - no `Math.sin`/`Math.cos` (see sim/trig.ts)
+ *  - no wall-clock time; `dt` is always TICK_DT because one command is one tick
+ *  - iteration order over world geometry is stable (see sim/collision.ts)
+ */
+
+import { BUTTON, MOVE, STATE, TICK_DT, WORLD_MAX_XZ, WORLD_MAX_Y, WORLD_MIN_XZ, WORLD_MIN_Y } from "./constants.ts";
+import { moveAndSlide, probeGround, type Aabb, type CollisionWorld, type Hull } from "./collision.ts";
+import { dcos, dsin } from "./trig.ts";
+
+/**
+ * One tick of player intent. Values are POST-QUANTISATION: the client rounds
+ * them through `protocol/quantize.ts` before predicting with them, so it
+ * predicts from exactly the bytes the server will decode. Skipping that step is
+ * a guaranteed one-correction-per-tick reconciliation loop.
+ */
+export interface Command {
+  /** Client tick this command belongs to. One command is one tick. */
+  tick: number;
+  buttons: number;
+  /** Strafe, -1..1. */
+  moveX: number;
+  /** Forward, -1..1. */
+  moveY: number;
+  /** Radians. */
+  yaw: number;
+  /** Radians, clamped to ±π/2. */
+  pitch: number;
+}
+
+export interface CharacterState {
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  yaw: number;
+  pitch: number;
+  /** STATE bitfield. */
+  flags: number;
+  /** Ticks since leaving the ground, for coyote-time jumps. */
+  coyoteTicks: number;
+}
+
+export function createCharacterState(x = 0, y = 0, z = 0): CharacterState {
+  return { x, y, z, vx: 0, vy: 0, vz: 0, yaw: 0, pitch: 0, flags: 0, coyoteTicks: 0 };
+}
+
+export function copyCharacterState(src: CharacterState, dst: CharacterState): CharacterState {
+  dst.x = src.x;
+  dst.y = src.y;
+  dst.z = src.z;
+  dst.vx = src.vx;
+  dst.vy = src.vy;
+  dst.vz = src.vz;
+  dst.yaw = src.yaw;
+  dst.pitch = src.pitch;
+  dst.flags = src.flags;
+  dst.coyoteTicks = src.coyoteTicks;
+  return dst;
+}
+
+const standHull: Hull = { radius: MOVE.hullRadius, height: MOVE.hullHeight };
+const crouchHull: Hull = { radius: MOVE.hullRadius, height: MOVE.hullCrouchHeight };
+
+export function hullFor(flags: number): Hull {
+  return flags & STATE.Crouched ? crouchHull : standHull;
+}
+
+/** Camera height above the entity origin, which sits at the feet. */
+export function eyeHeight(flags: number): number {
+  return hullFor(flags).height * MOVE.eyeHeightFrac;
+}
+
+const overheadScratch: Aabb[] = [];
+
+/** True if the hull can grow back to standing height where it currently is. */
+function canStand(s: CharacterState, world: CollisionWorld): boolean {
+  overheadScratch.length = 0;
+  world.query(
+    s.x - MOVE.hullRadius,
+    s.y + MOVE.hullCrouchHeight,
+    s.z - MOVE.hullRadius,
+    s.x + MOVE.hullRadius,
+    s.y + MOVE.hullHeight,
+    s.z + MOVE.hullRadius,
+    overheadScratch,
+  );
+  return overheadScratch.length === 0;
+}
+
+const accelOut = { x: 0, z: 0 };
+
+/** Quake-family acceleration: only accelerate up to `wishSpeed` along `wish`. */
+function accelerate(
+  vx: number,
+  vz: number,
+  wishX: number,
+  wishZ: number,
+  wishSpeed: number,
+  accel: number,
+  dt: number,
+): void {
+  accelOut.x = vx;
+  accelOut.z = vz;
+  const current = vx * wishX + vz * wishZ;
+  const add = wishSpeed - current;
+  if (add <= 0) return;
+  let accelSpeed = accel * dt * wishSpeed;
+  if (accelSpeed > add) accelSpeed = add;
+  accelOut.x = vx + wishX * accelSpeed;
+  accelOut.z = vz + wishZ * accelSpeed;
+}
+
+function applyFriction(s: CharacterState, dt: number): void {
+  const speed = Math.sqrt(s.vx * s.vx + s.vz * s.vz);
+  if (speed <= 0) return;
+  const control = speed < MOVE.stopSpeed ? MOVE.stopSpeed : speed;
+  const drop = control * MOVE.friction * dt;
+  let newSpeed = speed - drop;
+  if (newSpeed < 0) newSpeed = 0;
+  const scale = newSpeed / speed;
+  s.vx *= scale;
+  s.vz *= scale;
+}
+
+function clampToWorld(s: CharacterState): void {
+  // The wire format cannot represent anything outside these bounds, so a body
+  // that escaped them would teleport on the next snapshot instead of just
+  // being out of bounds. Clamp in the sim, on both sides, identically.
+  if (s.x < WORLD_MIN_XZ) s.x = WORLD_MIN_XZ;
+  else if (s.x > WORLD_MAX_XZ) s.x = WORLD_MAX_XZ;
+  if (s.z < WORLD_MIN_XZ) s.z = WORLD_MIN_XZ;
+  else if (s.z > WORLD_MAX_XZ) s.z = WORLD_MAX_XZ;
+  if (s.y < WORLD_MIN_Y) s.y = WORLD_MIN_Y;
+  else if (s.y > WORLD_MAX_Y) s.y = WORLD_MAX_Y;
+}
+
+/**
+ * Advance one character by exactly one tick. Mutates `s` in place.
+ * `dt` is a parameter only so tests can prove the step is dt-independent; the
+ * game always passes TICK_DT.
+ */
+export function stepCharacter(
+  s: CharacterState,
+  cmd: Command,
+  world: CollisionWorld,
+  dt: number = TICK_DT,
+): void {
+  s.yaw = cmd.yaw;
+  s.pitch = cmd.pitch;
+
+  const wantsCrouch = (cmd.buttons & (1 << BUTTON.Crouch)) !== 0;
+  const wasCrouched = (s.flags & STATE.Crouched) !== 0;
+  let crouched = wantsCrouch;
+  if (wasCrouched && !wantsCrouch && !canStand(s, world)) crouched = true;
+  s.flags = crouched ? s.flags | STATE.Crouched : s.flags & ~STATE.Crouched;
+
+  const ads = (cmd.buttons & (1 << BUTTON.Ads)) !== 0;
+  s.flags = ads ? s.flags | STATE.Ads : s.flags & ~STATE.Ads;
+
+  // Wish direction in world space from the quantised yaw.
+  const sy = dsin(s.yaw);
+  const cy = dcos(s.yaw);
+  const forwardX = -sy;
+  const forwardZ = -cy;
+  const rightX = cy;
+  const rightZ = -sy;
+
+  let wishX = rightX * cmd.moveX + forwardX * cmd.moveY;
+  let wishZ = rightZ * cmd.moveX + forwardZ * cmd.moveY;
+  const wishLen = Math.sqrt(wishX * wishX + wishZ * wishZ);
+  if (wishLen > 1) {
+    wishX /= wishLen;
+    wishZ /= wishLen;
+  }
+
+  const sprinting =
+    (cmd.buttons & (1 << BUTTON.Sprint)) !== 0 && !crouched && !ads && cmd.moveY > 0;
+  s.flags = sprinting ? s.flags | STATE.Sprinting : s.flags & ~STATE.Sprinting;
+
+  let speedMult = 1;
+  if (crouched) speedMult = MOVE.crouchSpeedMult;
+  else if (sprinting) speedMult = MOVE.sprintSpeedMult;
+  const wishSpeed = MOVE.maxGroundSpeed * speedMult * (wishLen > 1 ? 1 : wishLen);
+
+  const grounded = (s.flags & STATE.Grounded) !== 0;
+
+  if (grounded) {
+    applyFriction(s, dt);
+    accelerate(s.vx, s.vz, wishX, wishZ, wishSpeed, MOVE.groundAccel, dt);
+    s.vx = accelOut.x;
+    s.vz = accelOut.z;
+    s.vy = 0;
+  } else {
+    const airWishSpeed = Math.min(wishSpeed, MOVE.maxAirSpeed);
+    accelerate(
+      s.vx,
+      s.vz,
+      wishX,
+      wishZ,
+      airWishSpeed,
+      MOVE.airAccel * MOVE.airControl,
+      dt,
+    );
+    s.vx = accelOut.x;
+    s.vz = accelOut.z;
+    s.vy -= MOVE.gravity * dt;
+  }
+
+  const canJump = grounded || s.coyoteTicks < MOVE.coyoteTicks;
+  if ((cmd.buttons & (1 << BUTTON.Jump)) !== 0 && canJump) {
+    s.vy = MOVE.jumpSpeed;
+    s.flags &= ~STATE.Grounded;
+    s.coyoteTicks = MOVE.coyoteTicks;
+  }
+
+  const hull = hullFor(s.flags);
+  const r = moveAndSlide(s.x, s.y, s.z, s.vx, s.vy, s.vz, dt, hull, world);
+  s.x = r.x;
+  s.y = r.y;
+  s.z = r.z;
+  s.vx = r.vx;
+  s.vy = r.vy;
+  s.vz = r.vz;
+
+  // Grounded is decided after the move, by probe, not by whatever the slide
+  // happened to touch — otherwise brushing a wall while falling reads as ground.
+  const onGround =
+    (r.grounded && s.vy <= 0) ||
+    (s.vy <= 0 && probeGround(s.x, s.y, s.z, MOVE.groundProbe, hull, world));
+  if (onGround) {
+    s.flags |= STATE.Grounded;
+    s.coyoteTicks = 0;
+    if (s.vy < 0) s.vy = 0;
+  } else {
+    s.flags &= ~STATE.Grounded;
+    if (s.coyoteTicks < 255) s.coyoteTicks++;
+  }
+
+  clampToWorld(s);
+}

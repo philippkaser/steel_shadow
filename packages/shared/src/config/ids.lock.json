@@ -1,0 +1,28 @@
+{
+  "version": 1,
+  "policy": "append-only: ids are assigned by tools/config-lock.ts and are never reused, renumbered, or removed. Retired content keeps its id and sets retired:true. Changing an existing id fails CI, because ids go on the wire.",
+  "namespaces": {
+    "map": {
+      "next": 2,
+      "entries": {
+        "m0_room": { "id": 1 }
+      }
+    },
+    "weapon": {
+      "next": 1,
+      "entries": {}
+    },
+    "enemy": {
+      "next": 1,
+      "entries": {}
+    },
+    "skill": {
+      "next": 1,
+      "entries": {}
+    },
+    "material": {
+      "next": 1,
+      "entries": {}
+    }
+  }
+}
