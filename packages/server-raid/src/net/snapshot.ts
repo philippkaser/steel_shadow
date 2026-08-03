@@ -8,6 +8,7 @@ import {
   Health,
   Orientation,
   MoveState,
+  PROP_STATE,
   Position,
   Rotation,
   Rng,
@@ -138,7 +139,9 @@ export function buildAndSendSnapshots(room: Room): void {
       Orientation.z[eid]!,
       Orientation.w[eid]!,
     );
-    s.stateFlags = 0;
+    // Solidity is replicated, not inferred, because the client must collide
+    // against exactly the same crates — see PROP_STATE in sim/constants.ts.
+    s.stateFlags = room.isPropSolid(eid) ? PROP_STATE.Solid : 0;
     s.health = 0;
     s.archetype = ARCHETYPE.Prop;
     s.configId = 0;

@@ -895,3 +895,49 @@ Bandwidth: a prop at rest is asleep, so its quantised transform is byte-identica
 tick to tick, the delta mask comes out empty, and it appears in no snapshot at
 all. Only props actually in motion are paid for. `tools/protocol-size.ts` models
 the pathological case (24 awake simultaneously: 22.6 KB/s, still inside budget).
+
+### Players collide with props, and solidity is replicated
+
+The player's movement step collides against crates on **both** sides — the
+server from its Rapier state, the client from the newest snapshot it holds. That
+is what makes crates something you can be stopped by, stand on, and shove.
+
+Doing that naively desyncs prediction, because the client only knows where a
+crate was as of its last snapshot while the server knows where it is now. The
+resolution is a single rule, carried on the wire as `PROP_STATE.Solid`:
+
+> **A crate is solid only while it is asleep and unoccupied.**
+
+Asleep means its transform *cannot change*, so every client holds it in exactly
+the same place however stale their snapshot is. Agreement stops depending on
+timing and becomes a property of the data. Unoccupied means a crate that settles
+around a player never becomes a wall they are embedded in.
+
+A crate in motion is therefore deliberately not solid. That is the one position
+the two sides cannot agree on — and it is also, almost always, the crate the
+player is shoving away from themselves, so yielding is what pushing ought to
+look like anyway.
+
+Two supporting pieces:
+
+- **Pushing is velocity-targeted, not impulse-based.** A contact accelerates the
+  crate towards the speed the player is actually moving, capped at
+  `PROP.maxPushSpeed`. Without this, making crates solid would make them
+  immovable: the movement solver stops the player dead at the crate face, so the
+  kinematic body has no velocity left to push with.
+- **Depenetration is rate-limited** (`MAX_DEPEN_PER_STEP`). Resolving a
+  penetration in one tick is a teleport; at ~1.5 m/s it reads as being shoved.
+
+Measured with the real `Room` and the real `Prediction` over a jittery, lossy
+link: **zero backwards motion, zero penetration of a solid crate, and client and
+server agreeing to within wire quantisation (3mm)** while walking into crates,
+standing on them and pushing them. `test/netcode-loop.test.ts` holds it there.
+
+**Known artifact, not yet addressed.** Props are snapshot-interpolated at the
+brief's fixed 100ms like every other remote entity, but collision uses the
+newest snapshot. So for the fraction of a second in which a crate settles, the
+player can be touching where it *is* while seeing where it *was* — up to ~0.2m
+of visual overlap, decaying as interpolation catches up. It causes no
+correction, no desync and no snap. Fixing it means either a shorter
+interpolation delay for props specifically, or the adaptive buffer proposed in
+§11.5 — which is still an open question, so neither has been done.

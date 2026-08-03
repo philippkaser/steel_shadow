@@ -145,6 +145,38 @@ export class PhysicsWorld {
     prop.body.applyImpulseAtPoint({ x: ix, y: iy, z: iz }, { x: px, y: py, z: pz }, true);
   }
 
+  /**
+   * Push a prop towards a target speed along a direction, rather than adding a
+   * fixed impulse. This is what "leaning on a crate" is: it accelerates until
+   * it is moving with you and then stops gaining speed, instead of being
+   * launched harder the faster you happen to be walking.
+   */
+  pushTowardsSpeed(
+    eid: number,
+    dx: number,
+    dy: number,
+    dz: number,
+    targetSpeed: number,
+    response: number,
+    px: number,
+    py: number,
+    pz: number,
+  ): void {
+    const prop = this.props.get(eid);
+    if (prop === undefined) return;
+    const v = prop.body.linvel();
+    const along = v.x * dx + v.y * dy + v.z * dz;
+    const deficit = targetSpeed - along;
+    if (deficit <= 0) return;
+    const j = prop.body.mass() * deficit * response;
+    prop.body.wakeUp();
+    prop.body.applyImpulseAtPoint(
+      { x: dx * j, y: dy * j, z: dz * j },
+      { x: px, y: py, z: pz },
+      true,
+    );
+  }
+
   step(): void {
     this.world.step();
   }

@@ -4,9 +4,10 @@ Browser-based PvPvE extraction shooter. Monochrome cyberpunk, hi-fi pixel art,
 brutal gunplay, permanent gear loss. 8 players, one dense vertical map, 12-minute
 raid timer.
 
-**Current state: M0 landed, plus a physics sandbox.** Monorepo, 30Hz raid server,
+**Current state: M0 landed, plus a physics playground.** Monorepo, 30Hz raid server,
 binary protocol, ECS and sim in `shared/`, R3F client with prediction and
-reconciliation, and Rapier-simulated crates you can walk into and shove. No art,
+reconciliation, and Rapier-simulated crates that are solid to the player — you
+can be stopped by them, stand on them, and shove them around. No art,
 no weapons, no raid rules — M0 exists to prove the netcode and it does: the loop
 holds at **zero prediction corrections and zero backwards snaps** under latency,
 jitter, clock drift and 25% packet loss.
@@ -132,6 +133,12 @@ These are the ones that get violated by accident. Several should be CI checks
 - Area-of-interest culling is not an optimisation, it is the only anti-wallhack a
   browser client gets. It ships with the raid, not later.
 - Dev builds drop ~2% of outgoing snapshots, so the WebRTC swap isn't a surprise.
+- **Never drop a queued command.** The client predicted it; a command the server
+  skips is a guaranteed correction. When a client runs ahead, run the extra
+  steps to catch up — that is still one command, one step.
+- **Anything the player collides against must be identical on both sides.** If a
+  thing's position can differ between client and server, it cannot be solid.
+  Replicate a flag saying when it is safe rather than inferring it locally.
 
 ---
 
@@ -237,6 +244,12 @@ so if you disagree.
 - **Players collide as an AABB and render as a capsule** (Quake/Source
   convention). Capsule-vs-AABB has rounded Minkowski edges that catch on
   corners, and the difference is invisible at these speeds.
+- **Solidity is replicated, not inferred.** The player collides against crates on
+  both sides, so the two must agree on the geometry exactly. A crate is solid
+  only while asleep and unoccupied (`PROP_STATE.Solid`), because an asleep crate
+  *cannot move* and is therefore in the same place on every client regardless of
+  snapshot age. A crate in motion is not solid — that is the one position the
+  sides cannot agree on, and it is the crate you are shoving anyway.
 - **Velocity is not replicated for remote entities.** Snapshot interpolation
   runs between received positions and never reads it; sending it costs ~30% of
   the snapshot budget. This is also the assumption behind the 415 B/tick figure

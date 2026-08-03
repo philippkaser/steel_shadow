@@ -47,12 +47,26 @@ snapshot-interpolated. Nobody predicts a crate, so props need none of the
 cross-engine determinism that player movement does — which is exactly why player
 movement stays on the swept-AABB solver in `shared/sim/collision.ts`.
 
-Walk into them to push them; press `E` to shove the one you are looking at. The
-impulse lands off-centre, so crates topple rather than merely slide.
+Crates are **solid**: they stop you, you can stand on them, and walking into one
+shoves it along at the speed you are pushing. Press `E` to shove the one you are
+looking at — the impulse lands off-centre, so crates topple rather than slide.
 
-A crate at rest is asleep on the server, so its transform stops changing, the
-delta mask comes out empty, and it costs **zero bytes**. Only crates actually in
-motion are paid for.
+The rule that makes this work over a network is that **a crate is solid only
+while it is asleep and unoccupied**, and that flag is replicated. An asleep crate
+cannot move, so it is in the same place on the client as on the server however
+stale the client's snapshot is — which means colliding with one costs no
+prediction corrections at all. A crate in motion is deliberately not solid: its
+position is the one thing the two sides cannot agree on, and it is the crate you
+are pushing away from yourself.
+
+A crate at rest is also free on the wire: its transform stops changing, the delta
+mask comes out empty, and it costs **zero bytes**. Only crates in motion are paid
+for.
+
+Known artifact: props are interpolated 100ms in the past like every other remote
+entity, while collision uses the newest snapshot — so as a crate settles you can
+briefly touch where it *is* while seeing where it *was*, up to about 20cm. It
+causes no correction and no snapping. See `docs/architecture.md` §14.
 
 `http://localhost:8080/health` reports tick number, player count, and the
 measured per-tick cost against the ≤5ms budget.

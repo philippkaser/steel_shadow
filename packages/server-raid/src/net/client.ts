@@ -20,17 +20,29 @@ export interface QueuedCommand extends WireCommand {
 }
 
 /**
- * How many un-consumed commands we will hold before dropping the oldest.
+ * Hard ceiling on queued commands. Only a client flooding us should ever reach
+ * it; ordinary bursts are absorbed by the catch-up below instead of dropped.
  *
- * Note on the design: architecture.md §3 says "apply newest unprocessed cmd per
- * client". Taken literally that discards a backlog, which turns one late packet
- * into a visible skip. Instead we consume the OLDEST unprocessed command each
- * tick — so no input is silently lost — and only drop when the backlog exceeds
- * this bound, which is the point at which the client is running ahead of us and
- * the extra commands are latency rather than intent. Same effect under loss,
- * better under jitter.
+ * Dropping a command is never free: the client predicted it, so a command the
+ * server never runs puts the two out of step by exactly that much movement, and
+ * the player is snapped when the next ack lands. That was still happening after
+ * the first stutter fix, whenever a frame hitch made the client emit several
+ * commands at once and the old cap of 5 threw the excess away.
  */
-const MAX_INPUT_BACKLOG = 5;
+const MAX_INPUT_BACKLOG = 32;
+
+/**
+ * How many commands one tick may consume when the client has run ahead.
+ *
+ * Consuming two commands means running two simulation steps — which is exactly
+ * what the client did, so alignment is preserved and nothing is lost. This is
+ * the right way to absorb a burst; dropping is not. Bounded so a client cannot
+ * buy itself unbounded server CPU by flooding.
+ */
+const MAX_STEPS_PER_TICK = 4;
+
+/** Queue depth above which we start taking more than one command per tick. */
+const CATCHUP_ABOVE = 3;
 
 /**
  * How many consecutive ticks we will freeze a player whose commands have not
@@ -81,6 +93,11 @@ export class ClientConn {
   /** Set by `advance()`; read by the room's tick. */
   stepKind: StepKind = StepKind.Neutral;
   stepCommand: QueuedCommand | null = null;
+  /**
+   * Commands to run this tick, in order. Usually exactly one. More than one
+   * means the client ran ahead and we are catching up without losing input.
+   */
+  readonly stepCommands: QueuedCommand[] = [];
 
   /** Snapshots we have sent, by server tick, for resolving a delta baseline. */
   readonly snapshotHistory = new Map<number, Map<number, EntitySnapshot>>();
@@ -140,13 +157,25 @@ export class ClientConn {
    * protecting a prediction they are no longer making.
    */
   advance(): void {
-    const cmd = this.queue.shift();
-    if (cmd !== undefined) {
+    this.stepCommands.length = 0;
+
+    if (this.queue.length > 0) {
+      // Catch up gently when the client has run ahead of us — one extra step
+      // per tick is enough to drain a burst within a few ticks, and every one
+      // of them is a command the client actually predicted.
+      let take = 1;
+      if (this.queue.length > CATCHUP_ABOVE) {
+        take = Math.min(MAX_STEPS_PER_TICK, 1 + (this.queue.length - CATCHUP_ABOVE));
+      }
+      for (let i = 0; i < take && this.queue.length > 0; i++) {
+        const c = this.queue.shift()!;
+        this.stepCommands.push(c);
+        this.lastCommand = c;
+        this.lastProcessedClientTick = c.tick;
+      }
       this.starvedTicks = 0;
-      this.lastCommand = cmd;
-      this.lastProcessedClientTick = cmd.tick;
       this.stepKind = StepKind.Apply;
-      this.stepCommand = cmd;
+      this.stepCommand = this.stepCommands[this.stepCommands.length - 1] ?? null;
       return;
     }
 
@@ -167,6 +196,7 @@ export class ClientConn {
     // dead connection can never burn ammo.
     this.stepKind = StepKind.Neutral;
     this.stepCommand = { ...this.lastCommand, buttons: this.lastCommand.buttons & ~(1 << 0) };
+    this.stepCommands.push(this.stepCommand);
   }
 
   /**
@@ -189,7 +219,10 @@ export class ClientConn {
     }
   }
 
-  /** Acks arrive as the low 16 bits of a server tick; widen against our clock. */
+  /**
+   * Fold in a delta-baseline ack. Monotonic: an out-of-order packet must never
+   * walk the baseline backwards onto a snapshot the client has moved past.
+   */
   ackServerTick(low16: number, serverTick: number): void {
     const high = serverTick & ~0xffff;
     let candidate = high | low16;

@@ -54,11 +54,26 @@ describe("swept collision", () => {
     expect(r.grounded).toBe(true);
   });
 
-  test("depenetrates a body that starts inside geometry", () => {
+  test("depenetrates a body that starts inside geometry, but not instantly", () => {
     const world = new StaticAabbWorld([floor, box(-1, 0, -1, 1, 3, 1)]);
-    const r = moveAndSlide(0.5, 0.5, 0, 0, 0, 0, 1 / 30, hull, world);
+    let x = 0.5;
+    let y = 0.5;
+    let z = 0;
+
+    // Bounded per step: an instant teleport out is exactly what makes a crate
+    // settling around a player read as a glitch instead of a shove.
+    const first = moveAndSlide(x, y, z, 0, 0, 0, 1 / 30, hull, world);
+    expect(Math.hypot(first.x - x, first.y - y, first.z - z)).toBeLessThanOrEqual(0.0501);
+
+    // But it does resolve, within a few ticks.
+    for (let i = 0; i < 60; i++) {
+      const r = moveAndSlide(x, y, z, 0, 0, 0, 1 / 30, hull, world);
+      x = r.x;
+      y = r.y;
+      z = r.z;
+    }
     const inside =
-      r.x > -1 - hull.radius && r.x < 1 + hull.radius && r.z > -1 - hull.radius && r.z < 1 + hull.radius && r.y < 3;
+      x > -1 - hull.radius && x < 1 + hull.radius && z > -1 - hull.radius && z < 1 + hull.radius && y < 3;
     expect(inside).toBe(false);
   });
 

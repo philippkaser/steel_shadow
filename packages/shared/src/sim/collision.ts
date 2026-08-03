@@ -24,6 +24,12 @@ export interface Aabb {
   maxX: number;
   maxY: number;
   maxZ: number;
+  /**
+   * 0 or absent means immovable world geometry. Non-zero identifies a dynamic
+   * body (an entity id), so the caller can tell "I hit a wall" from "I hit a
+   * crate, which ought to move".
+   */
+  id?: number;
 }
 
 /**
@@ -86,6 +92,16 @@ export interface Hull {
 
 /** Gap kept between hull and surface so a flush contact never re-collides at t=0. */
 const SKIN = 1e-3;
+/**
+ * Most the hull may be pushed out of geometry in one tick, metres.
+ *
+ * Depenetration used to resolve in full immediately, which is fine for the
+ * static world (you are never inside a wall) but not for crates: a crate that
+ * moves into the player would teleport them out of it in a single tick. Bounded
+ * to ~1.5 m/s, being shoved by a crate reads as being shoved rather than as a
+ * glitch, and the player is still out within a few ticks.
+ */
+const MAX_DEPEN_PER_STEP = 0.05;
 /** Below this, a delta component is treated as parallel to the slab. */
 const PARALLEL_EPS = 1e-9;
 const MAX_SLIDE_ITERATIONS = 4;
@@ -95,6 +111,7 @@ export interface SweepHit {
   nx: number;
   ny: number;
   nz: number;
+  id: number;
 }
 
 /**
@@ -202,13 +219,31 @@ function sweepBox(
   out.nx = axis === 0 ? sign : 0;
   out.ny = axis === 1 ? sign : 0;
   out.nz = axis === 2 ? sign : 0;
+  out.id = box.id ?? 0;
   return true;
 }
 
 /** Scratch, reused so the sim allocates nothing per tick. */
 const scratchBoxes: Aabb[] = [];
-const scratchHit: SweepHit = { t: 0, nx: 0, ny: 0, nz: 0 };
-const scratchBest: SweepHit = { t: 0, nx: 0, ny: 0, nz: 0 };
+const scratchHit: SweepHit = { t: 0, nx: 0, ny: 0, nz: 0, id: 0 };
+const scratchBest: SweepHit = { t: 0, nx: 0, ny: 0, nz: 0, id: 0 };
+
+/** A surface the hull ran into during a move. */
+export interface Contact {
+  /** `Aabb.id` of what was hit. 0 for immovable world geometry. */
+  id: number;
+  nx: number;
+  ny: number;
+  nz: number;
+  /** Speed lost into the surface, m/s. What a push should be proportional to. */
+  impactSpeed: number;
+  /** Where the hull was when it made contact. */
+  x: number;
+  y: number;
+  z: number;
+}
+
+export const MAX_CONTACTS = 4;
 
 export interface MoveResult {
   x: number;
@@ -219,10 +254,32 @@ export interface MoveResult {
   vz: number;
   /** True if a surface with an upward normal was contacted during the move. */
   grounded: boolean;
+  /** Contacts made this step, valid up to `contactCount`. Reused — copy to keep. */
+  contacts: Contact[];
+  contactCount: number;
 }
 
 /** Reused output so `moveAndSlide` allocates nothing. Copy it if you keep it. */
-const moveResult: MoveResult = { x: 0, y: 0, z: 0, vx: 0, vy: 0, vz: 0, grounded: false };
+const moveResult: MoveResult = {
+  x: 0,
+  y: 0,
+  z: 0,
+  vx: 0,
+  vy: 0,
+  vz: 0,
+  grounded: false,
+  contacts: Array.from({ length: MAX_CONTACTS }, () => ({
+    id: 0,
+    nx: 0,
+    ny: 0,
+    nz: 0,
+    impactSpeed: 0,
+    x: 0,
+    y: 0,
+    z: 0,
+  })),
+  contactCount: 0,
+};
 
 /**
  * Push the hull out of anything it is already inside, along the axis of least
@@ -240,7 +297,11 @@ function depenetrate(
   out.x = px;
   out.y = py;
   out.z = pz;
+  // Budget is per call, not per pass, so MAX_DEPEN_PER_STEP is the real
+  // per-tick bound rather than half of it.
+  let budget = MAX_DEPEN_PER_STEP;
   for (let pass = 0; pass < 2; pass++) {
+    if (budget <= 0) return;
     scratchBoxes.length = 0;
     world.query(
       out.x - hull.radius,
@@ -306,7 +367,9 @@ function depenetrate(
       }
     }
     if (bestDepth === Infinity) return;
-    const push = bestDepth + SKIN;
+    let push = bestDepth + SKIN;
+    if (push > budget) push = budget;
+    budget -= push;
     out.x += bx * push;
     out.y += by * push;
     out.z += bz * push;
@@ -337,6 +400,7 @@ export function moveAndSlide(
   let z = depenOut.z;
   let grounded = false;
   let remaining = dt;
+  let contactCount = 0;
 
   for (let iter = 0; iter < MAX_SLIDE_ITERATIONS; iter++) {
     if (remaining <= 0) break;
@@ -365,6 +429,7 @@ export function moveAndSlide(
           scratchBest.nx = scratchHit.nx;
           scratchBest.ny = scratchHit.ny;
           scratchBest.nz = scratchHit.nz;
+          scratchBest.id = scratchHit.id;
         }
       }
     }
@@ -390,6 +455,20 @@ export function moveAndSlide(
 
     // Slide: remove the velocity component going into the surface.
     const into = vx * scratchBest.nx + vy * scratchBest.ny + vz * scratchBest.nz;
+
+    if (contactCount < MAX_CONTACTS) {
+      const c = moveResult.contacts[contactCount]!;
+      c.id = scratchBest.id;
+      c.nx = scratchBest.nx;
+      c.ny = scratchBest.ny;
+      c.nz = scratchBest.nz;
+      c.impactSpeed = into < 0 ? -into : 0;
+      c.x = x;
+      c.y = y;
+      c.z = z;
+      contactCount++;
+    }
+
     if (into < 0) {
       vx -= scratchBest.nx * into;
       vy -= scratchBest.ny * into;
@@ -405,6 +484,7 @@ export function moveAndSlide(
   moveResult.vy = vy;
   moveResult.vz = vz;
   moveResult.grounded = grounded;
+  moveResult.contactCount = contactCount;
   return moveResult;
 }
 
@@ -433,4 +513,150 @@ export function probeGround(
     }
   }
   return false;
+}
+
+/**
+ * Collision against dynamic bodies — the physics props.
+ *
+ * Rebuilt every tick from replicated prop transforms, so that BOTH sides can
+ * collide the player against crates: the server from its Rapier state, the
+ * client from the newest snapshot it has received.
+ *
+ * The agreement property this relies on is worth stating plainly. A prop that
+ * is asleep has a transform that is byte-identical on both sides, so prediction
+ * against it is exact and produces no corrections at all — which is the common
+ * case, because crates spend almost all of their time at rest. A prop that is
+ * *moving* is at a slightly different place on the client (which knows it as of
+ * the last snapshot) than on the server (which knows it now), so standing on a
+ * crate that is being shoved will produce small corrections. That is the honest
+ * trade: exact when it matters, slightly soft for the second or two a crate is
+ * actually in flight.
+ *
+ * A rotated cube is approximated by its axis-aligned bound. Settled crates are
+ * axis-aligned, so the approximation is exact exactly when precision matters;
+ * a crate caught mid-tumble is at most √3 too fat for a moment.
+ */
+export class DynamicBoxWorld implements CollisionWorld {
+  /** Rebuilt in place each tick; never reallocated. */
+  readonly boxes: Aabb[] = [];
+  private count = 0;
+
+  clear(): void {
+    this.count = 0;
+  }
+
+  get size(): number {
+    return this.count;
+  }
+
+  /** Add an axis-aligned box centred at (cx,cy,cz). */
+  addBox(id: number, cx: number, cy: number, cz: number, ex: number, ey: number, ez: number): void {
+    let b = this.boxes[this.count];
+    if (b === undefined) {
+      b = { minX: 0, minY: 0, minZ: 0, maxX: 0, maxY: 0, maxZ: 0, id };
+      this.boxes.push(b);
+    }
+    b.id = id;
+    b.minX = cx - ex;
+    b.maxX = cx + ex;
+    b.minY = cy - ey;
+    b.maxY = cy + ey;
+    b.minZ = cz - ez;
+    b.maxZ = cz + ez;
+    this.count++;
+  }
+
+  /** Add a cube of half-extent `half` rotated by the given unit quaternion. */
+  addOrientedCube(
+    id: number,
+    cx: number,
+    cy: number,
+    cz: number,
+    half: number,
+    qx: number,
+    qy: number,
+    qz: number,
+    qw: number,
+  ): void {
+    // Rows of the rotation matrix; the AABB half-extent along an axis is the
+    // box half-extent times the L1 norm of that row.
+    const xx = qx * qx;
+    const yy = qy * qy;
+    const zz = qz * qz;
+    const xy = qx * qy;
+    const xz = qx * qz;
+    const yz = qy * qz;
+    const wx = qw * qx;
+    const wy = qw * qy;
+    const wz = qw * qz;
+
+    const m00 = 1 - 2 * (yy + zz);
+    const m01 = 2 * (xy - wz);
+    const m02 = 2 * (xz + wy);
+    const m10 = 2 * (xy + wz);
+    const m11 = 1 - 2 * (xx + zz);
+    const m12 = 2 * (yz - wx);
+    const m20 = 2 * (xz - wy);
+    const m21 = 2 * (yz + wx);
+    const m22 = 1 - 2 * (xx + yy);
+
+    this.addBox(
+      id,
+      cx,
+      cy,
+      cz,
+      half * (Math.abs(m00) + Math.abs(m01) + Math.abs(m02)),
+      half * (Math.abs(m10) + Math.abs(m11) + Math.abs(m12)),
+      half * (Math.abs(m20) + Math.abs(m21) + Math.abs(m22)),
+    );
+  }
+
+  query(
+    minX: number,
+    minY: number,
+    minZ: number,
+    maxX: number,
+    maxY: number,
+    maxZ: number,
+    out: Aabb[],
+  ): void {
+    for (let i = 0; i < this.count; i++) {
+      const b = this.boxes[i]!;
+      if (
+        b.maxX > minX &&
+        b.minX < maxX &&
+        b.maxY > minY &&
+        b.minY < maxY &&
+        b.maxZ > minZ &&
+        b.minZ < maxZ
+      ) {
+        out.push(b);
+      }
+    }
+  }
+}
+
+/**
+ * Two collision worlds as one. Static geometry is queried first so that, on a
+ * tie, an immovable wall wins over a pushable crate — a tie broken differently
+ * on the two sides would be a desync.
+ */
+export class CompositeWorld implements CollisionWorld {
+  constructor(
+    private readonly first: CollisionWorld,
+    private readonly second: CollisionWorld,
+  ) {}
+
+  query(
+    minX: number,
+    minY: number,
+    minZ: number,
+    maxX: number,
+    maxY: number,
+    maxZ: number,
+    out: Aabb[],
+  ): void {
+    this.first.query(minX, minY, minZ, maxX, maxY, maxZ, out);
+    this.second.query(minX, minY, minZ, maxX, maxY, maxZ, out);
+  }
 }

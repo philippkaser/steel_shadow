@@ -9,9 +9,17 @@
  */
 
 import {
+  ARCHETYPE,
   COMMAND_REDUNDANCY,
+  CompositeWorld,
+  DynamicBoxWorld,
   GREYBOX_M0_WORLD,
+  PROP,
+  PROP_STATE,
   TICK_DT,
+  dequantizePosXZ,
+  dequantizePosY,
+  dequantizeQuat,
   eyeHeight,
   type DecodedSnapshot,
   type EntitySnapshot,
@@ -25,6 +33,8 @@ import { TickSteering } from "../net/tickSteering.ts";
 import { TransportState } from "../net/transport.ts";
 import { InputSampler } from "./input.ts";
 import { gameState } from "./state.ts";
+
+const quatScratch = { x: 0, y: 0, z: 0, w: 1 };
 
 /** Guard against a monster dt after a tab has been backgrounded. */
 const MAX_FRAME_DT = 0.25;
@@ -40,7 +50,23 @@ export interface GameClientOptions {
 
 export class GameClient {
   readonly input: InputSampler;
-  private readonly prediction = new Prediction(GREYBOX_M0_WORLD);
+
+  /**
+   * Crate bounds, rebuilt from the newest snapshot.
+   *
+   * Prediction has to collide against the same crates the server does, or the
+   * player walks through them locally and gets shoved back out on every ack.
+   * Deliberately built from the newest RECEIVED snapshot rather than the
+   * interpolated render state: the server resolves movement against where the
+   * crates were at the end of the previous tick, and the newest snapshot is
+   * exactly that. For a crate at rest the two are byte-identical, so prediction
+   * stays exact — which is the case that matters, since crates are at rest
+   * almost all of the time.
+   */
+  private readonly propBounds = new DynamicBoxWorld();
+  private readonly prediction = new Prediction(
+    new CompositeWorld(GREYBOX_M0_WORLD, this.propBounds),
+  );
   private readonly interpolator = new Interpolator();
   private readonly steering = new TickSteering();
   private readonly connection: Connection;
@@ -136,6 +162,10 @@ export class GameClient {
       this.input.pitch = 0;
     }
 
+    // Refresh the crate bounds BEFORE reconciling: the replay inside
+    // reconciliation must collide against the same crates the server used.
+    this.rebuildPropBounds(absolute);
+
     this.prediction.reconcile(block, decoded.header.ackedClientTick);
     this.interpolator.push(decoded.header.serverTick, absolute);
     // Close the loop on our own tick rate — see net/tickSteering.ts.
@@ -147,6 +177,30 @@ export class GameClient {
     gameState.net.serverTick = decoded.header.serverTick;
     gameState.net.ackedClientTick = decoded.header.ackedClientTick;
     this.statsSnapshots++;
+  }
+
+  private rebuildPropBounds(absolute: ReadonlyMap<number, EntitySnapshot>): void {
+    this.propBounds.clear();
+    for (const [eid, s] of absolute) {
+      if (s.archetype !== ARCHETYPE.Prop) continue;
+      // Only crates the server has marked solid. A solid crate is asleep, so it
+      // sits in the same place here as on the server no matter how old this
+      // snapshot is — which is what makes colliding with one free of prediction
+      // error. See PROP_STATE in shared/sim/constants.ts.
+      if ((s.stateFlags & PROP_STATE.Solid) === 0) continue;
+      const q = dequantizeQuat(s.qOri, quatScratch);
+      this.propBounds.addOrientedCube(
+        eid,
+        dequantizePosXZ(s.qx),
+        dequantizePosY(s.qy),
+        dequantizePosXZ(s.qz),
+        PROP.half,
+        q.x,
+        q.y,
+        q.z,
+        q.w,
+      );
+    }
   }
 
   private frame = (nowMs: number): void => {

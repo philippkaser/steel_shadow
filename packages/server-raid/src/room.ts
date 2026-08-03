@@ -27,8 +27,11 @@ import {
   Velocity,
   WeaponSlot,
   BUTTON,
+  PROP,
   Rng,
   STATE,
+  CompositeWorld,
+  DynamicBoxWorld,
   createCharacterState,
   createGameWorld,
   dcos,
@@ -36,11 +39,13 @@ import {
   dequantizeMoveAxis,
   dequantizePitch,
   dequantizeYaw,
+  hullFor,
   readCharacter,
   stepCharacter,
   writeCharacter,
   type Command,
   type GameWorld,
+  type MoveResult,
 } from "@steel/shared";
 import { addComponent, addEntity, hasComponent, removeEntity } from "bitecs";
 import { ClientConn, StepKind } from "./net/client.ts";
@@ -50,8 +55,8 @@ import { buildAndSendSnapshots } from "./net/snapshot.ts";
 /** Brief: 12-minute raid timer. Not enforced until M3; the clock runs from M0. */
 export const RAID_DURATION_TICKS = 12 * 60 * TICK_HZ;
 
-/** Half-extent of a sandbox crate. */
-const PROP_HALF = 0.28;
+/** Half-extent of a sandbox crate. Shared, because the client collides too. */
+const PROP_HALF = PROP.half;
 /** How hard the interact key shoves a prop, and how far it reaches. */
 const SHOVE_IMPULSE = 26;
 const SHOVE_RANGE = 3.2;
@@ -62,7 +67,20 @@ const scratchCmd: Command = { tick: 0, buttons: 0, moveX: 0, moveY: 0, yaw: 0, p
 export class Room {
   readonly world: GameWorld;
   readonly map = GREYBOX_M0;
-  readonly collision = GREYBOX_M0_WORLD;
+  /** Static map geometry. */
+  readonly staticCollision = GREYBOX_M0_WORLD;
+  /**
+   * Bounds of the crates that are currently RESTING — the only ones the player
+   * collides against. See `PROP_STATE` in shared/sim/constants.ts for why a
+   * moving crate is deliberately not solid.
+   */
+  readonly propCollision = new DynamicBoxWorld();
+  /**
+   * What the player's movement step actually collides against: the map plus the
+   * crates. The client builds the same composite from replicated prop state, so
+   * prediction and authority resolve against the same shapes.
+   */
+  readonly collision: CompositeWorld;
   readonly clients = new Map<number, ClientConn>();
   readonly raidEndTick: number;
 
@@ -80,6 +98,7 @@ export class Room {
     readonly physics: PhysicsWorld | null = null,
   ) {
     this.world = createGameWorld(seed);
+    this.collision = new CompositeWorld(this.staticCollision, this.propCollision);
     this.raidEndTick = RAID_DURATION_TICKS;
     // Reserve entity 0. `Owner.clientId === 0` means server-owned and
     // `conn.eid === 0` means unassigned, so id 0 has to be a sentinel and not
@@ -215,6 +234,10 @@ export class Room {
     const t0 = performance.now();
     this.world.tick++;
 
+    // Prop bounds first: movement this tick resolves against where the crates
+    // ended up last tick, which is exactly the state the client was sent.
+    this.rebuildPropBounds();
+
     for (const client of this.clients.values()) {
       if (!client.authed) continue;
       client.advance();
@@ -224,43 +247,55 @@ export class Room {
       // See the comment on ClientConn.advance().
       if (client.stepKind === StepKind.Hold) continue;
 
-      const cmd = client.stepCommand;
-      if (cmd === null) {
-        // Simulating without client input: gravity, collision and settling do
-        // not wait for a packet. Look direction is held rather than snapped.
-        scratchCmd.tick = client.lastProcessedClientTick;
-        scratchCmd.buttons = 0;
-        scratchCmd.moveX = 0;
-        scratchCmd.moveY = 0;
-        scratchCmd.yaw = Rotation.yaw[client.eid]!;
-        scratchCmd.pitch = Rotation.pitch[client.eid]!;
-      } else {
-        scratchCmd.tick = cmd.tick;
-        scratchCmd.buttons = cmd.buttons;
-        scratchCmd.moveX = dequantizeMoveAxis(cmd.qMoveX);
-        scratchCmd.moveY = dequantizeMoveAxis(cmd.qMoveY);
-        scratchCmd.yaw = dequantizeYaw(cmd.qYaw);
-        scratchCmd.pitch = dequantizePitch(cmd.qPitch);
+      readCharacter(client.eid, scratchChar);
+
+      // Usually one command. More than one means the client ran ahead of us —
+      // a frame hitch, a burst of packets — and we are draining the backlog by
+      // running the steps it already predicted rather than discarding them.
+      const commands = client.stepCommands;
+      const steps = commands.length > 0 ? commands.length : 1;
+
+      for (let i = 0; i < steps; i++) {
+        const cmd = commands[i] ?? null;
+        if (cmd === null) {
+          // Simulating without client input: gravity, collision and settling do
+          // not wait for a packet. Look direction is held rather than snapped.
+          scratchCmd.tick = client.lastProcessedClientTick;
+          scratchCmd.buttons = 0;
+          scratchCmd.moveX = 0;
+          scratchCmd.moveY = 0;
+          scratchCmd.yaw = Rotation.yaw[client.eid]!;
+          scratchCmd.pitch = Rotation.pitch[client.eid]!;
+        } else {
+          scratchCmd.tick = cmd.tick;
+          scratchCmd.buttons = cmd.buttons;
+          scratchCmd.moveX = dequantizeMoveAxis(cmd.qMoveX);
+          scratchCmd.moveY = dequantizeMoveAxis(cmd.qMoveY);
+          scratchCmd.yaw = dequantizeYaw(cmd.qYaw);
+          scratchCmd.pitch = dequantizePitch(cmd.qPitch);
+        }
+
+        const move = stepCharacter(scratchChar, scratchCmd, this.collision);
+
+        if (this.physics !== null) {
+          this.pushContactedProps(move);
+          // Edge-triggered, so holding the key does not fire an impulse a tick.
+          const pressed = (scratchCmd.buttons & (1 << BUTTON.Interact)) !== 0;
+          const wasPressed = (client.lastButtons & (1 << BUTTON.Interact)) !== 0;
+          if (pressed && !wasPressed) this.shove(scratchChar);
+          client.lastButtons = scratchCmd.buttons;
+        }
       }
 
-      readCharacter(client.eid, scratchChar);
-      stepCharacter(scratchChar, scratchCmd, this.collision);
       writeCharacter(this.world, client.eid, scratchChar);
 
-      if (this.physics !== null) {
-        this.physics.setPlayerPosition(
-          client.eid,
-          scratchChar.x,
-          scratchChar.y,
-          scratchChar.z,
-          (scratchChar.flags & STATE.Crouched) !== 0,
-        );
-        // Edge-triggered, so holding the key does not fire an impulse a tick.
-        const pressed = (scratchCmd.buttons & (1 << BUTTON.Interact)) !== 0;
-        const wasPressed = (client.lastButtons & (1 << BUTTON.Interact)) !== 0;
-        if (pressed && !wasPressed) this.shove(scratchChar);
-        client.lastButtons = scratchCmd.buttons;
-      }
+      this.physics?.setPlayerPosition(
+        client.eid,
+        scratchChar.x,
+        scratchChar.y,
+        scratchChar.z,
+        (scratchChar.flags & STATE.Crouched) !== 0,
+      );
     }
 
     if (this.physics !== null) {
@@ -272,6 +307,106 @@ export class Room {
 
     this.lastTickMs = performance.now() - t0;
     if (this.lastTickMs > this.peakTickMs) this.peakTickMs = this.lastTickMs;
+  }
+
+  /**
+   * Refresh the prop bounds the movement solver collides against.
+   *
+   * This is what makes crates solid to the player. The client builds the same
+   * set from the newest snapshot it holds, so for a prop at rest — which is
+   * almost always — the two sides resolve against an identical box and
+   * prediction stays exact.
+   */
+  /**
+   * Is this crate solid right now? Replicated as `PROP_STATE.Solid` so the
+   * client collides against exactly the same set — see that constant for why.
+   */
+  isPropSolid(eid: number): boolean {
+    const physics = this.physics;
+    if (physics === null) return false;
+    if (!physics.isSleeping(eid)) return false;
+
+    // A crate that settled around a player must not become a wall they are
+    // stuck inside. It goes solid again as soon as they step clear.
+    const cx = Position.x[eid]!;
+    const cy = Position.y[eid]!;
+    const cz = Position.z[eid]!;
+    for (const client of this.clients.values()) {
+      if (!client.authed) continue;
+      const e = client.eid;
+      const hull = hullFor(MoveState.flags[e]!);
+      if (
+        Math.abs(Position.x[e]! - cx) < hull.radius + PROP_HALF &&
+        Math.abs(Position.z[e]! - cz) < hull.radius + PROP_HALF &&
+        Position.y[e]! < cy + PROP_HALF &&
+        Position.y[e]! + hull.height > cy - PROP_HALF
+      ) {
+        return false;
+      }
+    }
+    return true;
+  }
+
+  private rebuildPropBounds(): void {
+    this.propCollision.clear();
+    if (this.physics === null) return;
+    for (let i = 0; i < this.propEids.length; i++) {
+      const eid = this.propEids[i]!;
+      if (!this.isPropSolid(eid)) continue;
+      this.propCollision.addOrientedCube(
+        eid,
+        Position.x[eid]!,
+        Position.y[eid]!,
+        Position.z[eid]!,
+        PROP_HALF,
+        Orientation.x[eid]!,
+        Orientation.y[eid]!,
+        Orientation.z[eid]!,
+        Orientation.w[eid]!,
+      );
+    }
+  }
+
+  /**
+   * Turn "the player was blocked by a crate" into "the crate gets shoved".
+   *
+   * Without this, making crates solid would make them immovable walls: the
+   * movement solver stops the player dead at the crate's face, so the kinematic
+   * body has no velocity left to push with, and the crate never moves. Reading
+   * the blocked velocity out of the contact and feeding it back as an impulse
+   * is what closes the loop — you lean on a crate and it slides away, then you
+   * follow it.
+   *
+   * Only roughly-horizontal contacts push. A contact with a steep upward normal
+   * is the player *standing on* the crate, and shoving that downwards would
+   * jitter it into the floor.
+   */
+  private pushContactedProps(move: MoveResult): void {
+    const physics = this.physics;
+    if (physics === null) return;
+    for (let i = 0; i < move.contactCount; i++) {
+      const c = move.contacts[i]!;
+      if (c.id === 0) continue; // world geometry: immovable, by definition
+      if (c.ny > PROP.maxPushNormalY) continue; // standing on it, not into it
+      if (c.impactSpeed <= 0.05) continue;
+
+      // The normal points out of the crate towards the player, so push along −n,
+      // up to the speed the player is actually moving at.
+      const target = Math.min(c.impactSpeed, PROP.maxPushSpeed);
+      physics.pushTowardsSpeed(
+        c.id,
+        -c.nx,
+        -c.ny,
+        -c.nz,
+        target,
+        PROP.pushResponse,
+        // Land it at the player's chest height on the crate's face, so leaning
+        // on a tall stack topples it instead of sliding the whole tower.
+        c.x - c.nx * MOVE.hullRadius,
+        Math.min(c.y + MOVE.hullHeight * 0.55, Position.y[c.id]! + PROP_HALF),
+        c.z - c.nz * MOVE.hullRadius,
+      );
+    }
   }
 
   /**

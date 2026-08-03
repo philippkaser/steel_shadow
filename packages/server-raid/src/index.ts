@@ -129,8 +129,8 @@ const server = Bun.serve<SocketData>({
         case MsgId.C_INPUT: {
           if (!conn.authed) return;
           readInput(reader, inputScratch);
-          conn.enqueueInput(inputScratch.commands, inputScratch.clientTick);
           conn.ackServerTick(inputScratch.lastServerTick, room.world.tick);
+          conn.enqueueInput(inputScratch.commands, inputScratch.clientTick);
           return;
         }
 

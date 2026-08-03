@@ -13,7 +13,14 @@
  */
 
 import { BUTTON, MOVE, STATE, TICK_DT, WORLD_MAX_XZ, WORLD_MAX_Y, WORLD_MIN_XZ, WORLD_MIN_Y } from "./constants.ts";
-import { moveAndSlide, probeGround, type Aabb, type CollisionWorld, type Hull } from "./collision.ts";
+import {
+  moveAndSlide,
+  probeGround,
+  type Aabb,
+  type CollisionWorld,
+  type Hull,
+  type MoveResult,
+} from "./collision.ts";
 import { dcos, dsin } from "./trig.ts";
 
 /**
@@ -149,13 +156,18 @@ function clampToWorld(s: CharacterState): void {
  * Advance one character by exactly one tick. Mutates `s` in place.
  * `dt` is a parameter only so tests can prove the step is dt-independent; the
  * game always passes TICK_DT.
+ *
+ * Returns the move result, whose `contacts` name what was run into. The server
+ * uses that to push crates; the client ignores it, because a crate's reaction
+ * comes back over the wire rather than being predicted. The returned object is
+ * reused — copy anything you intend to keep.
  */
 export function stepCharacter(
   s: CharacterState,
   cmd: Command,
   world: CollisionWorld,
   dt: number = TICK_DT,
-): void {
+): MoveResult {
   s.yaw = cmd.yaw;
   s.pitch = cmd.pitch;
 
@@ -248,4 +260,5 @@ export function stepCharacter(
   }
 
   clampToWorld(s);
+  return r;
 }

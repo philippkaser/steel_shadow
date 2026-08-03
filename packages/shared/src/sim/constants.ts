@@ -82,6 +82,53 @@ export const MOVE = {
   groundProbe: 0.06,
 } as const;
 
+/**
+ * Physics props (sandbox crates, later dropped kit and debris).
+ * Shared because the player collides against props on BOTH sides — the server
+ * from Rapier, the client from the newest snapshot — so the two must agree on
+ * how big a crate is.
+ */
+export const PROP = {
+  /** Half-extent of a cube prop, metres. */
+  half: 0.28,
+  /**
+   * Fastest a player can push a crate, m/s.
+   *
+   * The push targets the speed the player is actually moving at, so a crate you
+   * lean on keeps pace with you rather than being launched. Keeping the cap at
+   * or above sprint speed matters for more than feel: a crate that cannot keep
+   * up is a crate you walk into the space of, and a moving crate is not solid
+   * (see `PROP_STATE.Solid`).
+   */
+  maxPushSpeed: 9.2,
+  /** Fraction of the speed difference converted to impulse each tick. */
+  pushResponse: 0.6,
+  /** Contacts flatter than this are "walked into"; steeper is "stood on". */
+  maxPushNormalY: 0.5,
+} as const;
+
+/**
+ * Replicated `stateFlags` bits for physics props.
+ *
+ * `Solid` is the load-bearing one, and it is replicated rather than inferred
+ * because both sides collide the player against crates and must agree on the
+ * geometry exactly, or prediction corrects forever.
+ *
+ * A crate is solid when it is asleep AND no player is standing inside it:
+ *
+ *  - Asleep means its transform cannot change, so every client holds it at the
+ *    identical position however stale their snapshot is. Agreement by
+ *    construction rather than by timing. A crate in motion is deliberately not
+ *    solid — its position is the one thing the two sides cannot agree on, and
+ *    it is also the crate you are shoving away from yourself, so yielding is
+ *    what pushing ought to look like anyway.
+ *  - Nobody inside means a crate that settles around a player never becomes a
+ *    wall they are embedded in. It goes solid again the moment they step clear.
+ */
+export const PROP_STATE = {
+  Solid: 1 << 0,
+} as const;
+
 /** Bit positions in the command `buttons` bitfield. Wire-visible — append only. */
 export const BUTTON = {
   Fire: 0,

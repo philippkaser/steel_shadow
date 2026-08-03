@@ -19,19 +19,32 @@
  */
 
 import {
+  ARCHETYPE,
   BinaryReader,
   COMMAND_REDUNDANCY,
+  CompositeWorld,
+  DynamicBoxWorld,
   GREYBOX_M0_WORLD,
   MsgId,
+  PROP,
+  PROP_STATE,
   Rng,
+  SNAPSHOT_HISTORY_TICKS,
   TICK_DT,
+  applySnapshot,
   createDecodedSnapshot,
+  dequantizePosXZ,
+  dequantizePosY,
+  dequantizeQuat,
   quantizeMoveAxis,
   quantizePitch,
   quantizeYaw,
   readSnapshot,
+  type EntitySnapshot,
   type WireCommand,
 } from "@steel/shared";
+import type { PhysicsWorld } from "../../packages/server-raid/src/physics.ts";
+import { MoveState, Position, Rotation, hullFor } from "@steel/shared";
 import { ClientConn } from "../../packages/server-raid/src/net/client.ts";
 import { Room } from "../../packages/server-raid/src/room.ts";
 import { Prediction } from "../../packages/client/src/net/prediction.ts";
@@ -43,6 +56,8 @@ interface LinkPacket {
   /** Input packets only: the redundancy window and the newest tick in it. */
   cmds?: WireCommand[];
   newestTick?: number;
+  /** The client's newest applied snapshot when it sent this — C_INPUT carries it. */
+  ackedServerTick?: number;
 }
 
 export interface LoopOptions {
@@ -57,6 +72,29 @@ export interface LoopOptions {
   clientRateScale: number;
   /** Set false to measure what the loop looks like without tick steering. */
   steer?: boolean;
+  /** Give the room a physics world so the room contains crates. */
+  physics?: PhysicsWorld;
+  /** Crates to spawn. Requires `physics`. */
+  props?: number;
+  /** Ticks to let the crates settle before the player starts moving. */
+  settleTicks?: number;
+  /** Command stream. Defaults to holding W. */
+  command?: (tick: number) => WireCommand;
+  /** Where the player starts. Defaults to the map's first spawn. */
+  spawn?: { x: number; y: number; z: number; yaw: number };
+  /** Capture a per-tick trace of the client's rendered position. */
+  trace?: boolean;
+}
+
+export interface TraceRow {
+  tick: number;
+  renderZ: number;
+  stateZ: number;
+  offsetZ: number;
+  serverZ: number;
+  corrections: number;
+  adoptions: number;
+  unacked: number;
 }
 
 export interface LoopResult {
@@ -68,9 +106,30 @@ export interface LoopResult {
   snapBacks: number;
   /** Ticks on which the server had no command and had to invent one. */
   starvedTicks: number;
+  /**
+   * Deepest the player's hull ever got inside a crate that was ASLEEP, metres.
+   * A sleeping crate is in the same place on both sides, so this is the real
+   * test of "solid" and it must stay at the collision skin width.
+   */
+  worstPenetrationSleepingM: number;
+  /**
+   * Deepest overlap with any crate, including one being actively shoved. Bounded
+   * by how far a crate travels during one rewind window — the cost of resolving
+   * movement against the crate the client predicted against rather than the one
+   * the server has now.
+   */
+  worstPenetrationM: number;
+  trace: TraceRow[];
   adoptions: number;
   finalClientZ: number;
   finalServerZ: number;
+  playerX: number;
+  playerY: number;
+  playerZ: number;
+  serverX: number;
+  serverY: number;
+  serverZ: number;
+  room: Room;
 }
 
 /** Hold W, look down −Z. The simplest thing a player can do. */
@@ -85,10 +144,15 @@ function forwardCommand(): WireCommand {
 }
 
 export function runLoop(opts: LoopOptions): LoopResult {
-  const room = new Room(1);
+  const room = new Room(1, opts.physics ?? null);
+  if (opts.props !== undefined) room.spawnProps(opts.props);
+  for (let i = 0; i < (opts.settleTicks ?? 0); i++) room.tick();
   const toClient: LinkPacket[] = [];
   const toServer: LinkPacket[] = [];
   const rng = new Rng(0x5115);
+
+  const spawn = opts.spawn;
+  const makeCommand = opts.command ?? forwardCommand;
 
   const conn = new ClientConn(1, (bytes) => {
     if (opts.lossOneIn > 0 && rng.int(opts.lossOneIn) === 0) return;
@@ -98,8 +162,23 @@ export function runLoop(opts: LoopOptions): LoopResult {
     });
   });
   room.addClient(conn, "loop");
+  if (spawn !== undefined) {
+    Position.x[conn.eid] = spawn.x;
+    Position.y[conn.eid] = spawn.y;
+    Position.z[conn.eid] = spawn.z;
+    Rotation.yaw[conn.eid] = spawn.yaw;
+    room.physics?.setPlayerPosition(conn.eid, spawn.x, spawn.y, spawn.z, false);
+  }
 
-  const prediction = new Prediction(GREYBOX_M0_WORLD);
+  // The client collides against crates too, exactly as GameClient does: bounds
+  // rebuilt from the newest received snapshot, not from the render-time
+  // interpolation. This is the property under test — a crate at rest must be
+  // in the same place on both sides, or prediction corrects every tick.
+  const propBounds = new DynamicBoxWorld();
+  const prediction = new Prediction(new CompositeWorld(GREYBOX_M0_WORLD, propBounds));
+  const clientHistory = new Map<number, Map<number, EntitySnapshot>>();
+  const emptyBaseline = new Map<number, EntitySnapshot>();
+  const quat = { x: 0, y: 0, z: 0, w: 1 };
   const steering = new TickSteering();
   const steer = opts.steer !== false;
   /** The client's C_INPUT redundancy window, as GameClient sends it. */
@@ -109,13 +188,23 @@ export function runLoop(opts: LoopOptions): LoopResult {
 
   let clientTick = 0;
   let clientAccumulator = 0;
+  /** Mirrors Connection.lastServerTick — what the client acks in every C_INPUT. */
+  let clientLastServerTick = 0;
   let spawned = false;
   let renderedZ = Number.POSITIVE_INFINITY;
   let snapBacks = 0;
   let worstSnapBack = 0;
   let starvedTicks = 0;
+  let worstPenetration = 0;
+  let worstPenetrationSleeping = 0;
+  const trace: TraceRow[] = [];
 
-  for (let serverTick = 1; serverTick <= opts.ticks; serverTick++) {
+  for (let step = 1; step <= opts.ticks; step++) {
+    // The link is timed off the room's own clock. Using a loop counter instead
+    // silently breaks delivery the moment anything ticks the room beforehand
+    // (a settle phase, a warm-up) — the packets are then scheduled in a future
+    // the loop never reaches, and every test quietly becomes "client alone".
+    const serverTick = room.world.tick;
     // --- client frames for this slice of wall-clock time -------------------
     // The client runs on rAF, the server on its own deadline clock. They agree
     // on rate only on average, which is exactly the source of the trouble.
@@ -123,7 +212,7 @@ export function runLoop(opts: LoopOptions): LoopResult {
     while (clientAccumulator >= TICK_DT) {
       clientAccumulator -= TICK_DT;
       clientTick++;
-      const cmd = forwardCommand();
+      const cmd = makeCommand(clientTick);
       prediction.predict(clientTick, cmd);
       recent.push({ cmd, tick: clientTick });
       while (recent.length > COMMAND_REDUNDANCY) recent.shift();
@@ -137,6 +226,7 @@ export function runLoop(opts: LoopOptions): LoopResult {
           arriveAt: serverTick + opts.latency + rng.int(opts.jitter + 1),
           cmds: recent.map((r) => r.cmd),
           newestTick: clientTick,
+          ackedServerTick: clientLastServerTick,
         } as LinkPacket);
       }
     }
@@ -146,6 +236,7 @@ export function runLoop(opts: LoopOptions): LoopResult {
     for (let i = 0; i < toServer.length; ) {
       const p = toServer[i]!;
       if (p.arriveAt <= serverTick) {
+        conn.ackServerTick((p.ackedServerTick ?? 0) & 0xffff, room.world.tick);
         conn.enqueueInput(p.cmds!, p.newestTick!);
         toServer.splice(i, 1);
       } else {
@@ -156,24 +247,83 @@ export function runLoop(opts: LoopOptions): LoopResult {
     const backlogBefore = conn.backlog;
     room.tick();
     if (backlogBefore === 0) starvedTicks++;
+    const afterTick = room.world.tick;
 
     // --- deliver snapshots -------------------------------------------------
     for (let i = toClient.length - 1; i >= 0; i--) {
       const p = toClient[i]!;
-      if (p.arriveAt > serverTick) continue;
+      if (p.arriveAt > afterTick) continue;
       toClient.splice(i, 1);
       reader.reset(p.bytes);
       if (reader.u8() !== MsgId.S_SNAPSHOT) continue;
       readSnapshot(reader, decoded);
-      if (!spawned) {
-        spawned = true;
-        prediction.reconcile(decoded.local, decoded.header.ackedClientTick);
-        renderedZ = prediction.state.z;
-        continue;
+
+      // Mirror Connection.handle exactly. Getting this wrong makes the harness
+      // quietly kinder than the real client: applying a stale snapshot, or
+      // advancing the ack without applying one, desyncs the crate bounds from
+      // the tick the client claims to be predicting against.
+      const tick = decoded.header.serverTick;
+      if (tick <= clientLastServerTick) continue; // latest wins
+      const baseline =
+        decoded.header.baselineTick === 0
+          ? emptyBaseline
+          : clientHistory.get(decoded.header.baselineTick);
+      if (baseline === undefined) continue; // cannot reconstruct; wait for a keyframe
+
+      const absolute = applySnapshot(baseline, decoded, new Map());
+      clientHistory.set(tick, absolute);
+      for (const t of clientHistory.keys()) {
+        if (t < tick - SNAPSHOT_HISTORY_TICKS) clientHistory.delete(t);
       }
+      clientLastServerTick = tick;
+
+      // Crate bounds first: the replay inside reconcile has to resolve against
+      // the same crates the server will use for these commands.
+      propBounds.clear();
+      for (const [eid, st] of absolute) {
+        if (st.archetype !== ARCHETYPE.Prop) continue;
+        if ((st.stateFlags & PROP_STATE.Solid) === 0) continue;
+        dequantizeQuat(st.qOri, quat);
+        propBounds.addOrientedCube(
+          eid,
+          dequantizePosXZ(st.qx),
+          dequantizePosY(st.qy),
+          dequantizePosXZ(st.qz),
+          PROP.half,
+          quat.x,
+          quat.y,
+          quat.z,
+          quat.w,
+        );
+      }
+
       prediction.reconcile(decoded.local, decoded.header.ackedClientTick);
       steering.observe(decoded.header.inputBacklog);
-      conn.ackServerTick(decoded.header.serverTick & 0xffff, room.world.tick);
+      if (!spawned) {
+        spawned = true;
+        renderedZ = prediction.state.z;
+      }
+    }
+
+    // --- solidity: is the player ever inside a crate? ---------------------
+    {
+      const px = Position.x[conn.eid]!;
+      const py = Position.y[conn.eid]!;
+      const pz = Position.z[conn.eid]!;
+      const hull = hullFor(MoveState.flags[conn.eid]!);
+      for (let i = 0; i < room.propCollision.size; i++) {
+        const b = room.propCollision.boxes[i]!;
+        const ox = Math.min(px + hull.radius, b.maxX) - Math.max(px - hull.radius, b.minX);
+        const oy = Math.min(py + hull.height, b.maxY) - Math.max(py, b.minY);
+        const oz = Math.min(pz + hull.radius, b.maxZ) - Math.max(pz - hull.radius, b.minZ);
+        if (ox > 0 && oy > 0 && oz > 0) {
+          const depth = Math.min(ox, oy, oz);
+          worstPenetration = Math.max(worstPenetration, depth);
+          if (room.physics?.isSleeping(b.id ?? 0) !== false) {
+            worstPenetrationSleeping = Math.max(worstPenetrationSleeping, depth);
+          }
+        }
+      }
     }
 
     // --- what the player sees ---------------------------------------------
@@ -185,17 +335,39 @@ export function runLoop(opts: LoopOptions): LoopResult {
         snapBacks++;
         worstSnapBack = Math.max(worstSnapBack, z - renderedZ);
       }
+      if (opts.trace === true) {
+        trace.push({
+          tick: room.world.tick,
+          renderZ: z,
+          stateZ: prediction.state.z,
+          offsetZ: prediction.offsetZ,
+          serverZ: Position.z[conn.eid]!,
+          corrections: prediction.stats.corrections,
+          adoptions: prediction.stats.adoptions,
+          unacked: prediction.unackedCommands,
+        });
+      }
       renderedZ = z;
       prediction.decayOffset(TICK_DT);
     }
   }
 
   return {
+    playerX: prediction.state.x,
+    playerY: prediction.state.y,
+    playerZ: prediction.state.z,
+    serverX: Position.x[conn.eid]!,
+    serverY: Position.y[conn.eid]!,
+    serverZ: Position.z[conn.eid]!,
+    room,
     corrections: prediction.stats.corrections,
     worstErrorM: prediction.stats.worstErrorM,
     worstSnapBackM: worstSnapBack,
     snapBacks,
     starvedTicks,
+    worstPenetrationM: worstPenetration,
+    worstPenetrationSleepingM: worstPenetrationSleeping,
+    trace,
     adoptions: prediction.stats.adoptions,
     finalClientZ: prediction.state.z,
     finalServerZ: 0,

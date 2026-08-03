@@ -97,3 +97,120 @@ describe("the three faults that caused the stutter", () => {
     expect(steered.worstSnapBackM).toBeLessThan(IMPERCEPTIBLE_M);
   });
 });
+
+describe("the physics playground", () => {
+  async function physics() {
+    const { PhysicsWorld } = await import("../packages/server-raid/src/physics.ts");
+    return PhysicsWorld.create();
+  }
+
+  /**
+   * The whole design rests on one property: a crate the server has marked
+   * `Solid` is asleep, so its position cannot change, so the client holds it in
+   * exactly the same place however stale its snapshot is. Colliding against it
+   * therefore costs nothing — no corrections, no snapping. If solidity ever
+   * stops implying "cannot move", walking into a crate starts yanking players.
+   */
+  test("walking into a crate is solid, exact, and never snaps", async () => {
+    const r = runLoop({
+      ticks: 400,
+      latency: 3,
+      jitter: 2,
+      lossOneIn: 0,
+      clientRateScale: 1,
+      physics: await physics(),
+      props: 8,
+      settleTicks: 240,
+      spawn: { x: -5.86, y: 0.05, z: 2.4, yaw: 0 },
+    });
+
+    // Solid: the hull never enters a crate the server called solid.
+    expect(r.worstPenetrationSleepingM).toBeLessThan(0.005);
+    // Exact: client and server differ only by wire quantisation.
+    expect(Math.abs(r.playerX - r.serverX)).toBeLessThan(0.01);
+    expect(Math.abs(r.playerZ - r.serverZ)).toBeLessThan(0.01);
+    // And no snapping, which is the thing a player actually feels.
+    expect(r.worstSnapBackM).toBe(0);
+    expect(r.adoptions).toBe(1);
+  }, 30000);
+
+  test("solid crates hold up under latency, jitter and loss", async () => {
+    const r = runLoop({
+      ticks: 500,
+      latency: 5,
+      jitter: 3,
+      lossOneIn: 8,
+      clientRateScale: 1.01,
+      physics: await physics(),
+      props: 8,
+      settleTicks: 240,
+      spawn: { x: -5.86, y: 0.05, z: 6.0, yaw: 0 },
+    });
+    expect(r.worstPenetrationSleepingM).toBeLessThan(0.005);
+    expect(r.worstSnapBackM).toBe(0);
+  }, 30000);
+
+  test("leaning on a crate pushes it — solid does not mean immovable", async () => {
+    const { Position } = await import("@steel/shared");
+    const r = runLoop({
+      ticks: 300,
+      latency: 2,
+      jitter: 1,
+      lossOneIn: 0,
+      clientRateScale: 1,
+      physics: await physics(),
+      props: 8,
+      settleTicks: 240,
+      spawn: { x: -5.9, y: 0.05, z: 2.2, yaw: 0 },
+    });
+
+    // The crate ahead of the player was shoved well past where it settled.
+    let pushed = false;
+    for (const eid of r.room.propEids) {
+      if (Position.z[eid]! < -3.8) pushed = true;
+    }
+    expect(pushed).toBe(true);
+    // The player followed it rather than being stopped by a wall.
+    expect(r.playerZ).toBeLessThan(0.5);
+    // And pushing never yanked them.
+    expect(r.worstSnapBackM).toBe(0);
+  }, 30000);
+
+  test("a crate can be stood on, at the same height on both sides", async () => {
+    const r = runLoop({
+      ticks: 150,
+      latency: 2,
+      jitter: 1,
+      lossOneIn: 0,
+      clientRateScale: 1,
+      physics: await physics(),
+      props: 8,
+      settleTicks: 240,
+      // Dropped straight down onto a settled crate.
+      spawn: { x: -5.86, y: 2.2, z: -3.19, yaw: 0 },
+      command: () => ({ buttons: 0, qMoveX: 0, qMoveY: 0, qYaw: 0, qPitch: 0 }),
+    });
+
+    // The crate's top surface is at 0.56; the player stands on it, not in it
+    // and not through it onto the floor.
+    expect(r.playerY).toBeGreaterThan(0.5);
+    expect(r.playerY).toBeLessThan(0.7);
+    expect(Math.abs(r.playerY - r.serverY)).toBeLessThan(0.01);
+    expect(r.worstSnapBackM).toBe(0);
+  }, 30000);
+});
+
+describe("input bursts", () => {
+  /**
+   * A frame hitch makes the client emit several commands in one frame. The
+   * server used to cap its queue at 5 and drop the oldest, silently discarding
+   * commands the client had already predicted — a guaranteed correction. It now
+   * catches up by running the extra steps instead.
+   */
+  test("a client running fast loses no commands and is never corrected", () => {
+    const r = runLoop({ ticks: 900, latency: 2, jitter: 2, lossOneIn: 0, clientRateScale: 1.06 });
+    expect(r.corrections).toBe(0);
+    expect(r.adoptions).toBe(1);
+    expect(r.worstSnapBackM).toBeLessThan(IMPERCEPTIBLE_M);
+  });
+});
