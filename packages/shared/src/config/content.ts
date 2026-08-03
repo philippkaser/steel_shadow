@@ -1,0 +1,382 @@
+/**
+ * Content loading: JSON on disk → validated, typed, id-stamped configs.
+ *
+ * A weapon is data (`docs/architecture.md` §8). The test of that claim is that
+ * adding one touches its own JSON file and nothing else — no sim code, no
+ * render code, no net code. This file is what makes that true, and it is also
+ * where the claim gets checked: every field is validated on load and a bad
+ * config throws at startup rather than producing a weapon that fires blanks in
+ * a raid.
+ *
+ * Derived values (the fire-interval accumulator, radian spray, the falloff
+ * table) are computed once here so no hot-path code ever converts units.
+ */
+
+import { TICK_HZ, TICK_MS } from "../sim/constants.ts";
+import { hitboxByName, type HitboxConfig } from "../sim/hitbox.ts";
+import { RAW_ENEMIES, RAW_WEAPONS } from "./index.generated.ts";
+import { idOf } from "./registry.ts";
+
+const DEG_TO_RAD = 0.017453292519943295;
+
+/**
+ * Fire modes. A genuinely new firing BEHAVIOUR is the one case §8 allows to
+ * touch code: it adds a value here and a branch in `sim/weapons.ts`, and
+ * nothing else.
+ */
+export const FireMode = {
+  Auto: 0,
+  Semi: 1,
+} as const;
+export type FireMode = (typeof FireMode)[keyof typeof FireMode];
+
+export interface ConeConfig {
+  hipBase: number;
+  adsBase: number;
+  bloomPerShot: number;
+  bloomMax: number;
+  decayPerSec: number;
+  movePerMetrePerSec: number;
+  airborneAdd: number;
+  crouchMult: number;
+}
+
+export interface CameraRecoilConfig {
+  /** Degrees of upward kick per shot. */
+  kick: number;
+  /** Degrees of horizontal kick per shot, sign alternating with the pattern. */
+  kickYaw: number;
+  /** Fraction of accumulated kick that returns. The brief's "~70%". */
+  returnFrac: number;
+  /** Degrees per second the kick is applied at (rise), and recovered at. */
+  risePerSec: number;
+  returnPerSec: number;
+}
+
+export interface ViewmodelRecoilConfig {
+  kickBack: number;
+  kickUp: number;
+  kickRotDeg: number;
+  risePerSec: number;
+  returnPerSec: number;
+}
+
+export interface RecoilConfig {
+  camera: CameraRecoilConfig;
+  viewmodel: ViewmodelRecoilConfig;
+  traumaPerShot: number;
+}
+
+export interface WeaponConfig {
+  /** From ids.lock.json. Goes on the wire in SHOT_FIRED. */
+  readonly id: number;
+  readonly key: string;
+  readonly name: string;
+  readonly fireMode: FireMode;
+  readonly rpm: number;
+  /**
+   * Ticks between shots, in 1/256ths.
+   *
+   * Fire timing is an integer accumulator rather than a tick count because a
+   * 30 Hz tick would otherwise quantise fire rate to 1800/n RPM — 600, 900,
+   * 450 — and 680 RPM is not on that list. Credit accrues at 256 per tick and a
+   * shot costs `fireIntervalQ8`, so the rate is exact in the long run and the
+   * arithmetic stays integer, which is what keeps client and server bit-equal.
+   */
+  readonly fireIntervalQ8: number;
+  readonly magazine: number;
+  readonly reserve: number;
+  readonly rangeM: number;
+  readonly damage: number;
+  /** Ascending by distance. `[metres, multiplier]`, linear between points. */
+  readonly falloff: readonly (readonly [number, number])[];
+  readonly reloadTacticalTicks: number;
+  readonly reloadEmptyTicks: number;
+  readonly adsTicks: number;
+  readonly hitbox: HitboxConfig;
+  /** Radians, `[yawOffset, pitchOffset]`, indexed by shot number. */
+  readonly spray: readonly (readonly [number, number])[];
+  readonly sprayResetTicks: number;
+  readonly cone: ConeConfig;
+  readonly recoil: RecoilConfig;
+  readonly audio: Readonly<Record<string, string>>;
+  readonly assets: Readonly<Record<string, string>>;
+}
+
+export interface DroneWeaponConfig {
+  readonly damage: number;
+  readonly intervalTicks: number;
+  readonly burst: number;
+  readonly burstGapTicks: number;
+  readonly spreadRad: number;
+  readonly rangeM: number;
+  readonly windUpTicks: number;
+}
+
+export interface EnemyConfig {
+  readonly id: number;
+  readonly key: string;
+  readonly name: string;
+  readonly behaviour: string;
+  readonly health: number;
+  readonly hitbox: HitboxConfig;
+  readonly hoverHeight: number;
+  readonly patrolSpeed: number;
+  readonly engageSpeed: number;
+  readonly accel: number;
+  /** Cosine of the half-angle, so perception is a dot-product compare. */
+  readonly fovCos: number;
+  readonly rangeM: number;
+  readonly loseTargetTicks: number;
+  readonly weapon: DroneWeaponConfig;
+}
+
+// ---------------------------------------------------------------------------
+// Validation. Deliberately loud: a config error must surface at load, not as a
+// weapon that quietly does nothing in a raid.
+// ---------------------------------------------------------------------------
+
+function fail(what: string, msg: string): never {
+  throw new Error(`config "${what}": ${msg}`);
+}
+
+function obj(what: string, v: unknown, path: string): Record<string, unknown> {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) {
+    fail(what, `${path} must be an object`);
+  }
+  return v as Record<string, unknown>;
+}
+
+function num(what: string, v: unknown, path: string, min = -Infinity, max = Infinity): number {
+  if (typeof v !== "number" || !Number.isFinite(v)) fail(what, `${path} must be a finite number`);
+  if (v < min || v > max) fail(what, `${path} must be within [${min}, ${max}], got ${v}`);
+  return v;
+}
+
+function str(what: string, v: unknown, path: string): string {
+  if (typeof v !== "string" || v.length === 0) fail(what, `${path} must be a non-empty string`);
+  return v;
+}
+
+function strMap(what: string, v: unknown, path: string): Record<string, string> {
+  const src = obj(what, v, path);
+  const out: Record<string, string> = {};
+  for (const k of Object.keys(src)) out[k] = str(what, src[k], `${path}.${k}`);
+  return out;
+}
+
+function pairs(
+  what: string,
+  v: unknown,
+  path: string,
+  scale: number,
+): (readonly [number, number])[] {
+  if (!Array.isArray(v) || v.length === 0) fail(what, `${path} must be a non-empty array`);
+  return v.map((entry, i) => {
+    if (!Array.isArray(entry) || entry.length !== 2) fail(what, `${path}[${i}] must be [a, b]`);
+    return [
+      num(what, entry[0], `${path}[${i}][0]`) * scale,
+      num(what, entry[1], `${path}[${i}][1]`) * scale,
+    ] as const;
+  });
+}
+
+function parseFireMode(what: string, v: unknown): FireMode {
+  const s = str(what, v, "fireMode");
+  if (s === "auto") return FireMode.Auto;
+  if (s === "semi") return FireMode.Semi;
+  // The one case §8 allows to touch code. If you are here to add a mode, add it
+  // to `FireMode`, add the branch in sim/weapons.ts, and stop.
+  return fail(what, `unknown fireMode "${s}" — adding one is a sim change, see architecture §8`);
+}
+
+function parseWeapon(key: string, raw: unknown): WeaponConfig {
+  const w = obj(key, raw, "root");
+  const damage = obj(key, w.damage, "damage");
+  const reload = obj(key, w.reloadTicks, "reloadTicks");
+  const coneRaw = obj(key, w.cone, "cone");
+  const recoilRaw = obj(key, w.recoil, "recoil");
+  const camRaw = obj(key, recoilRaw.camera, "recoil.camera");
+  const vmRaw = obj(key, recoilRaw.viewmodel, "recoil.viewmodel");
+
+  const rpm = num(key, w.rpm, "rpm", 1, 6000);
+  const falloff = pairs(key, damage.falloff, "damage.falloff", 1);
+  for (let i = 1; i < falloff.length; i++) {
+    if (falloff[i]![0] < falloff[i - 1]![0]) {
+      fail(key, "damage.falloff must be ascending by distance");
+    }
+  }
+
+  // Spray is authored in degrees, positive x right and positive y up. It is
+  // stored in radians and with the x sign flipped, because the sim's yaw
+  // increases to the LEFT — converting here means the hot path never does.
+  const sprayDeg = pairs(key, w.spray, "spray", 1);
+  const spray = sprayDeg.map(
+    ([x, y]) => [-x * DEG_TO_RAD, y * DEG_TO_RAD] as const,
+  );
+
+  return {
+    id: idOf("weapon", key),
+    key,
+    name: str(key, w.name, "name"),
+    fireMode: parseFireMode(key, w.fireMode),
+    rpm,
+    fireIntervalQ8: Math.max(1, Math.round(((TICK_HZ * 60) / rpm) * 256)),
+    magazine: num(key, w.magazine, "magazine", 1, 65535),
+    reserve: num(key, w.reserve, "reserve", 0, 65535),
+    rangeM: num(key, w.rangeM, "rangeM", 1, 1024),
+    damage: num(key, damage.base, "damage.base", 1, 255),
+    falloff,
+    reloadTacticalTicks: num(key, reload.tactical, "reloadTicks.tactical", 1, 65535),
+    reloadEmptyTicks: num(key, reload.empty, "reloadTicks.empty", 1, 65535),
+    adsTicks: num(key, w.adsTicks, "adsTicks", 0, 255),
+    hitbox: hitboxByName(str(key, w.hitbox, "hitbox")),
+    spray,
+    sprayResetTicks: num(key, w.sprayResetTicks, "sprayResetTicks", 0, 65535),
+    cone: {
+      hipBase: num(key, coneRaw.hipBase, "cone.hipBase", 0) * DEG_TO_RAD,
+      adsBase: num(key, coneRaw.adsBase, "cone.adsBase", 0) * DEG_TO_RAD,
+      bloomPerShot: num(key, coneRaw.bloomPerShot, "cone.bloomPerShot", 0) * DEG_TO_RAD,
+      bloomMax: num(key, coneRaw.bloomMax, "cone.bloomMax", 0) * DEG_TO_RAD,
+      decayPerSec: num(key, coneRaw.decayPerSec, "cone.decayPerSec", 0) * DEG_TO_RAD,
+      movePerMetrePerSec:
+        num(key, coneRaw.movePerMetrePerSec, "cone.movePerMetrePerSec", 0) * DEG_TO_RAD,
+      airborneAdd: num(key, coneRaw.airborneAdd, "cone.airborneAdd", 0) * DEG_TO_RAD,
+      crouchMult: num(key, coneRaw.crouchMult, "cone.crouchMult", 0, 4),
+    },
+    recoil: {
+      camera: {
+        kick: num(key, camRaw.kick, "recoil.camera.kick", 0) * DEG_TO_RAD,
+        kickYaw: num(key, camRaw.kickYaw, "recoil.camera.kickYaw", 0) * DEG_TO_RAD,
+        returnFrac: num(key, camRaw.returnFrac, "recoil.camera.returnFrac", 0, 1),
+        risePerSec: num(key, camRaw.risePerSec, "recoil.camera.risePerSec", 0) * DEG_TO_RAD,
+        returnPerSec: num(key, camRaw.returnPerSec, "recoil.camera.returnPerSec", 0) * DEG_TO_RAD,
+      },
+      viewmodel: {
+        kickBack: num(key, vmRaw.kickBack, "recoil.viewmodel.kickBack", 0),
+        kickUp: num(key, vmRaw.kickUp, "recoil.viewmodel.kickUp", 0),
+        kickRotDeg: num(key, vmRaw.kickRotDeg, "recoil.viewmodel.kickRotDeg", 0) * DEG_TO_RAD,
+        risePerSec: num(key, vmRaw.risePerSec, "recoil.viewmodel.risePerSec", 0),
+        returnPerSec: num(key, vmRaw.returnPerSec, "recoil.viewmodel.returnPerSec", 0),
+      },
+      traumaPerShot: num(key, recoilRaw.traumaPerShot, "recoil.traumaPerShot", 0, 1),
+    },
+    audio: strMap(key, w.audio, "audio"),
+    assets: strMap(key, w.assets, "assets"),
+  };
+}
+
+function parseEnemy(key: string, raw: unknown): EnemyConfig {
+  const e = obj(key, raw, "root");
+  const speed = obj(key, e.speed, "speed");
+  const perception = obj(key, e.perception, "perception");
+  const weapon = obj(key, e.weapon, "weapon");
+
+  const fovDeg = num(key, perception.fovDeg, "perception.fovDeg", 1, 360);
+
+  return {
+    id: idOf("enemy", key),
+    key,
+    name: str(key, e.name, "name"),
+    behaviour: str(key, e.behaviour, "behaviour"),
+    health: num(key, e.health, "health", 1, 65535),
+    hitbox: hitboxByName(str(key, e.hitbox, "hitbox")),
+    hoverHeight: num(key, e.hoverHeight, "hoverHeight", 0, 64),
+    patrolSpeed: num(key, speed.patrol, "speed.patrol", 0, 64),
+    engageSpeed: num(key, speed.engage, "speed.engage", 0, 64),
+    accel: num(key, speed.accel, "speed.accel", 0, 512),
+    // Half-angle, because perception compares against a dot product.
+    fovCos: Math.cos((fovDeg * 0.5) * DEG_TO_RAD),
+    rangeM: num(key, perception.rangeM, "perception.rangeM", 0, 512),
+    loseTargetTicks: num(key, perception.loseTargetTicks, "perception.loseTargetTicks", 0, 65535),
+    weapon: {
+      damage: num(key, weapon.damage, "weapon.damage", 0, 255),
+      intervalTicks: num(key, weapon.intervalTicks, "weapon.intervalTicks", 1, 65535),
+      burst: num(key, weapon.burst, "weapon.burst", 1, 255),
+      burstGapTicks: num(key, weapon.burstGapTicks, "weapon.burstGapTicks", 1, 65535),
+      spreadRad: num(key, weapon.spreadDeg, "weapon.spreadDeg", 0, 180) * DEG_TO_RAD,
+      rangeM: num(key, weapon.rangeM, "weapon.rangeM", 0, 512),
+      windUpTicks: num(key, weapon.windUpTicks, "weapon.windUpTicks", 0, 65535),
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Registries, built once at module load.
+// ---------------------------------------------------------------------------
+
+function build<T extends { id: number; key: string }>(
+  raw: Readonly<Record<string, unknown>>,
+  parse: (key: string, value: unknown) => T,
+): { byKey: Map<string, T>; byId: Map<number, T>; all: T[] } {
+  const byKey = new Map<string, T>();
+  const byId = new Map<number, T>();
+  const all: T[] = [];
+  for (const key of Object.keys(raw).sort()) {
+    const cfg = parse(key, raw[key]);
+    byKey.set(key, cfg);
+    byId.set(cfg.id, cfg);
+    all.push(cfg);
+  }
+  return { byKey, byId, all };
+}
+
+const weapons = build(RAW_WEAPONS, parseWeapon);
+const enemies = build(RAW_ENEMIES, parseEnemy);
+
+export const ALL_WEAPONS: readonly WeaponConfig[] = weapons.all;
+export const ALL_ENEMIES: readonly EnemyConfig[] = enemies.all;
+
+export function weaponByKey(key: string): WeaponConfig {
+  const cfg = weapons.byKey.get(key);
+  if (cfg === undefined) throw new Error(`no weapon config "${key}"`);
+  return cfg;
+}
+
+/** Undefined rather than a throw: the id came off the wire and may be garbage. */
+export function weaponById(id: number): WeaponConfig | undefined {
+  return weapons.byId.get(id);
+}
+
+export function enemyByKey(key: string): EnemyConfig {
+  const cfg = enemies.byKey.get(key);
+  if (cfg === undefined) throw new Error(`no enemy config "${key}"`);
+  return cfg;
+}
+
+export function enemyById(id: number): EnemyConfig | undefined {
+  return enemies.byId.get(id);
+}
+
+/** The weapon every player spawns with in M1. M4's loadouts replace this. */
+export const M1_WEAPON = weaponByKey("vk9");
+export const M1_DRONE = enemyByKey("sentry_drone");
+
+/**
+ * Damage after distance falloff, before the zone multiplier.
+ * Exported so the feel lab can plot the curve rather than describing it.
+ */
+export function damageAtRange(cfg: WeaponConfig, distanceM: number): number {
+  const table = cfg.falloff;
+  if (distanceM <= table[0]![0]) return cfg.damage * table[0]![1];
+  for (let i = 1; i < table.length; i++) {
+    const [d1, m1] = table[i]!;
+    if (distanceM <= d1) {
+      const [d0, m0] = table[i - 1]!;
+      const span = d1 - d0;
+      const f = span <= 0 ? 1 : (distanceM - d0) / span;
+      return cfg.damage * (m0 + (m1 - m0) * f);
+    }
+  }
+  return cfg.damage * table[table.length - 1]![1];
+}
+
+/** Reload duration for the current magazine — empty reloads are slower. */
+export function reloadTicks(cfg: WeaponConfig, ammoInMag: number): number {
+  return ammoInMag > 0 ? cfg.reloadTacticalTicks : cfg.reloadEmptyTicks;
+}
+
+/** Milliseconds, for anything that reports in time rather than ticks. */
+export function ticksToMs(ticks: number): number {
+  return ticks * TICK_MS;
+}

@@ -56,14 +56,29 @@ export const MoveState = defineComponent({
   lastGroundTick: Types.ui32,
 });
 
+/**
+ * One equipped weapon.
+ *
+ * `nextFireTick` from the M0 schema is gone, replaced by `fireCreditQ8`: a tick
+ * counter quantises fire rate to 1800/n RPM and 680 is not on that list, so
+ * timing accrues in 1/256ths of a tick instead. See sim/weapons.ts.
+ */
 export const WeaponSlot = defineComponent({
   configId: Types.ui16,
   ammoMag: Types.ui16,
   ammoReserve: Types.ui16,
-  nextFireTick: Types.ui32,
+  /** Accrued fire credit, 1/256-tick units. */
+  fireCreditQ8: Types.ui16,
   /** Drives the deterministic spray pattern. */
   shotIndex: Types.ui16,
+  lastFireTick: Types.i32,
   reloadEndTick: Types.ui32,
+  /** Accumulated random-cone bloom, radians. */
+  bloom: Types.f32,
+  /** Previous tick's buttons, for edge-triggered fire and reload. */
+  lastButtons: Types.ui16,
+  /** Per-player, per-raid cone seed. Issued in S_WELCOME. */
+  seed: Types.ui32,
 });
 
 /** Dimensions live in config, keyed by configId — not per entity. */

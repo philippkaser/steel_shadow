@@ -40,7 +40,15 @@ import { Prediction } from "../src/net/prediction.ts";
 class AuthoritativeSim {
   readonly state: CharacterState;
   lastProcessedTick = 0;
-  private readonly cmd: Command = { tick: 0, buttons: 0, moveX: 0, moveY: 0, yaw: 0, pitch: 0 };
+  private readonly cmd: Command = {
+    tick: 0,
+    buttons: 0,
+    moveX: 0,
+    moveY: 0,
+    yaw: 0,
+    pitch: 0,
+    subtick: 0,
+  };
 
   constructor(x: number, y: number, z: number, yaw: number) {
     this.state = createCharacterState(x, y, z);
@@ -98,7 +106,7 @@ function commandAt(tick: number): WireCommand {
     qMoveX: quantizeMoveAxis(mx),
     qMoveY: quantizeMoveAxis(my),
     qYaw: quantizeYaw(yaw),
-    qPitch: quantizePitch(Math.sin(tick * 0.009) * 1.2),
+    qPitch: quantizePitch(Math.sin(tick * 0.009) * 1.2), subtick: 0
   };
 }
 

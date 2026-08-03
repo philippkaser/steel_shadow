@@ -1,0 +1,262 @@
+/**
+ * The feel store: every gun-feel number, in one mutable object.
+ *
+ * CLAUDE.md: "Every gun-feel constant is a `leva`-exposed value in the feel lab.
+ * **Never hardcode a feel number.** If you typed a magic number into recoil,
+ * particle, or camera code, it belongs in config." This is that config. Nothing
+ * under `game/`, `feel/` or `render/` may write a recoil, shake, tracer or flash
+ * constant inline — it reads from here, and the feel lab writes here.
+ *
+ * ── Which numbers the lab may actually move, and which it may not ────────────
+ *
+ * This is the part that is easy to get wrong, so it is enforced by the shape of
+ * the object rather than by a comment alone.
+ *
+ *  - `view` is client-only. Camera kick, viewmodel kick, trauma, tracers, the
+ *    flash. Nothing on the server has an opinion about any of it, so it can be
+ *    dragged live in a real match and the worst case is that it looks silly.
+ *  - `sim` MIRRORS the weapon's authoritative numbers — rate of fire, spray,
+ *    cone, damage. The server runs its own copy from `shared/config/weapons/`.
+ *    Changing these on a connected client does not change the game; it changes
+ *    what the client PREDICTS, which desynchronises prediction from authority
+ *    and shows up as corrections. So they are editable only in the offline feel
+ *    lab, where there is no server to disagree with, and the lab exports JSON to
+ *    paste back into the weapon file.
+ *
+ * `simEditable` is what the lab checks before it lets a slider move.
+ */
+
+import { M1_WEAPON, type WeaponConfig } from "@steel/shared";
+
+const DEG = 0.017453292519943295;
+
+export interface ViewFeel {
+  // --- camera kick ---------------------------------------------------------
+  /** Degrees of upward camera kick per shot. */
+  camKickPitch: number;
+  /** Degrees of horizontal camera kick per shot; sign alternates. */
+  camKickYaw: number;
+  /**
+   * Fraction of accumulated kick that returns. The brief's "returns to ~70% of
+   * origin" — 0.7 means 30% of the kick is permanent until the player pulls
+   * down, which is what makes a long spray require correction.
+   */
+  camReturnFrac: number;
+  /** Degrees/sec the kick is applied at. High = snappy, low = a shove. */
+  camRisePerSec: number;
+  /** Degrees/sec the kick recovers at. */
+  camReturnPerSec: number;
+
+  // --- viewmodel kick ------------------------------------------------------
+  // Deliberately a SECOND, independent system. CLAUDE.md: "Recoil is two
+  // independent systems: camera kick (returns to ~70%) and viewmodel kick
+  // (faster, more travel)." Coupling them to one spring is the classic mistake
+  // and it makes the gun feel attached to the camera rather than held.
+  vmKickBack: number;
+  vmKickUp: number;
+  vmKickRotDeg: number;
+  vmRisePerSec: number;
+  vmReturnPerSec: number;
+  /** Positional sway from look movement, metres per rad/s. */
+  vmSwayPerRadPerSec: number;
+  vmSwayMax: number;
+  vmSwayReturnPerSec: number;
+
+  // --- shake ---------------------------------------------------------------
+  /**
+   * Trauma added per shot.
+   *
+   * CLAUDE.md: "Camera shake is a trauma model: `shake = trauma²`, linear decay,
+   * sources add. Never drive a sine directly." The square is what makes a small
+   * trauma nearly invisible and a large one violent, and the linear decay is
+   * what stops a long fight from being a permanent earthquake.
+   */
+  traumaPerShot: number;
+  traumaPerHitTaken: number;
+  traumaDecayPerSec: number;
+  /** Maximum angular shake at trauma 1, degrees. */
+  shakeMaxDeg: number;
+  /** Maximum positional shake at trauma 1, metres. */
+  shakeMaxOffset: number;
+  /** Shake noise frequency, Hz. */
+  shakeFrequency: number;
+
+  // --- muzzle and tracers --------------------------------------------------
+  /** Seconds the muzzle flash is visible. Two frames at 60fps is 0.033. */
+  flashSeconds: number;
+  flashScale: number;
+  /** Metres/sec a tracer travels. Real rounds are instant; tracers are legible. */
+  tracerSpeed: number;
+  tracerLength: number;
+  tracerSeconds: number;
+  /** Fraction of shots that draw a tracer. 1 is a laser show. */
+  tracerFraction: number;
+  impactSeconds: number;
+
+  // --- feedback ------------------------------------------------------------
+  hitmarkerSeconds: number;
+  killmarkerSeconds: number;
+  damageIndicatorSeconds: number;
+  /** Seconds of red vignette after taking damage. */
+  hurtFlashSeconds: number;
+
+  // --- aim ------------------------------------------------------------------
+  /** Mouse sensitivity multiplier while ADS. */
+  adsSensitivityMult: number;
+  /** Camera FOV, degrees, hip and ADS. */
+  fovHip: number;
+  fovAds: number;
+  /** Degrees/sec the FOV moves between them. */
+  fovLerpPerSec: number;
+}
+
+/** The sim numbers, mirrored so the lab can show and export them. */
+export interface SimFeel {
+  rpm: number;
+  damage: number;
+  magazine: number;
+  reloadTacticalTicks: number;
+  reloadEmptyTicks: number;
+  adsTicks: number;
+  coneHipDeg: number;
+  coneAdsDeg: number;
+  bloomPerShotDeg: number;
+  bloomDecayDegPerSec: number;
+  sprayResetTicks: number;
+}
+
+export interface FeelStore {
+  view: ViewFeel;
+  sim: SimFeel;
+  /** True only in the offline feel lab. See the header. */
+  simEditable: boolean;
+}
+
+function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
+  const cam = cfg.recoil.camera;
+  const vm = cfg.recoil.viewmodel;
+  return {
+    camKickPitch: cam.kick / DEG,
+    camKickYaw: cam.kickYaw / DEG,
+    camReturnFrac: cam.returnFrac,
+    camRisePerSec: cam.risePerSec / DEG,
+    camReturnPerSec: cam.returnPerSec / DEG,
+
+    vmKickBack: vm.kickBack,
+    vmKickUp: vm.kickUp,
+    vmKickRotDeg: vm.kickRotDeg / DEG,
+    vmRisePerSec: vm.risePerSec,
+    vmReturnPerSec: vm.returnPerSec,
+    vmSwayPerRadPerSec: 0.018,
+    vmSwayMax: 0.05,
+    vmSwayReturnPerSec: 9,
+
+    traumaPerShot: cfg.recoil.traumaPerShot,
+    traumaPerHitTaken: 0.35,
+    traumaDecayPerSec: 1.6,
+    shakeMaxDeg: 2.2,
+    shakeMaxOffset: 0.035,
+    shakeFrequency: 18,
+
+    flashSeconds: 0.045,
+    flashScale: 1,
+    tracerSpeed: 340,
+    tracerLength: 6,
+    tracerSeconds: 0.35,
+    tracerFraction: 0.34,
+    impactSeconds: 0.35,
+
+    hitmarkerSeconds: 0.18,
+    killmarkerSeconds: 0.45,
+    damageIndicatorSeconds: 1.2,
+    hurtFlashSeconds: 0.35,
+
+    adsSensitivityMult: 0.62,
+    fovHip: 90,
+    fovAds: 62,
+    fovLerpPerSec: 420,
+  };
+}
+
+function simFromWeapon(cfg: WeaponConfig): SimFeel {
+  return {
+    rpm: cfg.rpm,
+    damage: cfg.damage,
+    magazine: cfg.magazine,
+    reloadTacticalTicks: cfg.reloadTacticalTicks,
+    reloadEmptyTicks: cfg.reloadEmptyTicks,
+    adsTicks: cfg.adsTicks,
+    coneHipDeg: cfg.cone.hipBase / DEG,
+    coneAdsDeg: cfg.cone.adsBase / DEG,
+    bloomPerShotDeg: cfg.cone.bloomPerShot / DEG,
+    bloomDecayDegPerSec: cfg.cone.decayPerSec / DEG,
+    sprayResetTicks: cfg.sprayResetTicks,
+  };
+}
+
+/**
+ * The live store. Mutated in place — never replaced — so every system that
+ * captured a reference at startup sees changes without a subscription.
+ */
+export const feel: FeelStore = {
+  view: viewFromWeapon(M1_WEAPON),
+  sim: simFromWeapon(M1_WEAPON),
+  simEditable: false,
+};
+
+/** Reset to what the weapon JSON says. The lab's "revert" button. */
+export function resetFeel(): void {
+  Object.assign(feel.view, viewFromWeapon(M1_WEAPON));
+  Object.assign(feel.sim, simFromWeapon(M1_WEAPON));
+}
+
+/**
+ * Serialise the current values back into the shape of the weapon JSON.
+ *
+ * The feel lab's whole point is that the numbers it produces end up in
+ * `shared/config/weapons/vk9.json`, not in someone's notes. This is the
+ * copy-paste bridge until there is a tool that writes the file directly.
+ */
+export function exportFeelJson(): string {
+  const v = feel.view;
+  const s = feel.sim;
+  return JSON.stringify(
+    {
+      rpm: s.rpm,
+      magazine: s.magazine,
+      damage: { base: s.damage },
+      reloadTicks: { tactical: s.reloadTacticalTicks, empty: s.reloadEmptyTicks },
+      adsTicks: s.adsTicks,
+      sprayResetTicks: s.sprayResetTicks,
+      cone: {
+        hipBase: round(s.coneHipDeg),
+        adsBase: round(s.coneAdsDeg),
+        bloomPerShot: round(s.bloomPerShotDeg),
+        decayPerSec: round(s.bloomDecayDegPerSec),
+      },
+      recoil: {
+        camera: {
+          kick: round(v.camKickPitch),
+          kickYaw: round(v.camKickYaw),
+          returnFrac: round(v.camReturnFrac),
+          risePerSec: round(v.camRisePerSec),
+          returnPerSec: round(v.camReturnPerSec),
+        },
+        viewmodel: {
+          kickBack: round(v.vmKickBack),
+          kickUp: round(v.vmKickUp),
+          kickRotDeg: round(v.vmKickRotDeg),
+          risePerSec: round(v.vmRisePerSec),
+          returnPerSec: round(v.vmReturnPerSec),
+        },
+        traumaPerShot: round(v.traumaPerShot),
+      },
+    },
+    null,
+    2,
+  );
+}
+
+function round(v: number): number {
+  return Math.round(v * 1000) / 1000;
+}

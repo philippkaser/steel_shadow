@@ -1,0 +1,18 @@
+{
+  "name": "Sentry Drone",
+  "behaviour": "patrol_engage",
+  "health": 70,
+  "hitbox": "drone_std",
+  "hoverHeight": 1.35,
+  "speed": { "patrol": 2.1, "engage": 3.4, "accel": 9.0 },
+  "perception": { "fovDeg": 150, "rangeM": 26, "loseTargetTicks": 60 },
+  "weapon": {
+    "damage": 9,
+    "intervalTicks": 12,
+    "burst": 3,
+    "burstGapTicks": 4,
+    "spreadDeg": 1.8,
+    "rangeM": 30,
+    "windUpTicks": 9
+  }
+}

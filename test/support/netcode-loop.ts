@@ -139,7 +139,7 @@ function forwardCommand(): WireCommand {
     qMoveX: 0,
     qMoveY: quantizeMoveAxis(1),
     qYaw: quantizeYaw(0),
-    qPitch: quantizePitch(0),
+    qPitch: quantizePitch(0), subtick: 0
   };
 }
 

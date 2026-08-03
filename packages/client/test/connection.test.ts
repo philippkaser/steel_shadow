@@ -76,7 +76,7 @@ async function rawPlayer(name: string): Promise<{ drive(ticks: number): Promise<
           qMoveX: 0,
           qMoveY: quantizeMoveAxis(1),
           qYaw: quantizeYaw(0),
-          qPitch: quantizePitch(0),
+          qPitch: quantizePitch(0), subtick: 0
         };
         const p = new BinaryWriter(MAX_PACKET_BYTES);
         writeInput(p, { clientTick: tick, lastServerTick: 0, commands: [cmd] });
@@ -115,6 +115,7 @@ describe("Connection against a live raid server", () => {
         },
         onReject: () => {},
         onStateChange: () => {},
+      onEvent: () => {},
       },
       0,
     );
@@ -134,7 +135,7 @@ describe("Connection against a live raid server", () => {
       qMoveX: 0,
       qMoveY: quantizeMoveAxis(1),
       qYaw: quantizeYaw(0),
-      qPitch: quantizePitch(0),
+      qPitch: quantizePitch(0), subtick: 0
     };
     for (let t = 1; t <= 30; t++) {
       conn.sendInput(t, [cmd, cmd, cmd]);
@@ -178,6 +179,7 @@ describe("Connection against a live raid server", () => {
         },
         onReject: () => {},
         onStateChange: () => {},
+      onEvent: () => {},
       },
       0,
     );

@@ -5,16 +5,26 @@
     "map": {
       "next": 2,
       "entries": {
-        "m0_room": { "id": 1 }
+        "m0_room": {
+          "id": 1
+        }
       }
     },
     "weapon": {
-      "next": 1,
-      "entries": {}
+      "next": 2,
+      "entries": {
+        "vk9": {
+          "id": 1
+        }
+      }
     },
     "enemy": {
-      "next": 1,
-      "entries": {}
+      "next": 2,
+      "entries": {
+        "sentry_drone": {
+          "id": 1
+        }
+      }
     },
     "skill": {
       "next": 1,

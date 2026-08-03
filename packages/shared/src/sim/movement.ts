@@ -52,6 +52,15 @@ export interface Command {
   yaw: number;
   /** Radians, clamped to ±π/2. */
   pitch: number;
+  /**
+   * Where within this tick the trigger was pulled, 0–255 mapping to 0–33.33 ms.
+   *
+   * A 30 Hz tick quantises fire time to 33 ms, which at a 250–400 ms TTK is
+   * 8–13% of a kill (docs/architecture.md §3). Movement ignores this field
+   * entirely — one command is still exactly one step — but the weapon step
+   * stamps it onto the shot and the server rewinds to `tickTime + subtick`.
+   */
+  subtick: number;
 }
 
 export interface CharacterState {

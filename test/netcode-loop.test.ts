@@ -238,7 +238,7 @@ describe("the physics playground", () => {
       settleTicks: 240,
       // Dropped straight down onto a settled crate.
       spawn: { x: -5.86, y: 2.2, z: -3.19, yaw: 0 },
-      command: () => ({ buttons: 0, qMoveX: 0, qMoveY: 0, qYaw: 0, qPitch: 0 }),
+      command: () => ({ buttons: 0, qMoveX: 0, qMoveY: 0, qYaw: 0, qPitch: 0 , subtick: 0}),
     });
 
     // The crate's top surface is at 0.56; the player stands on it, not in it

@@ -25,7 +25,7 @@ function box(minX: number, minY: number, minZ: number, maxX: number, maxY: numbe
 const flatWorld = new StaticAabbWorld([box(-100, -1, -100, 100, 0, 100)]);
 
 function cmd(over: Partial<Command> = {}): Command {
-  return { tick: 0, buttons: 0, moveX: 0, moveY: 0, yaw: 0, pitch: 0, ...over };
+  return { tick: 0, buttons: 0, moveX: 0, moveY: 0, yaw: 0, pitch: 0, subtick: 0, ...over };
 }
 
 /** Round a command through the wire, as the client is required to do. */
@@ -37,6 +37,7 @@ function quantised(c: Command): Command {
     moveY: dequantizeMoveAxis(quantizeMoveAxis(c.moveY)),
     yaw: dequantizeYaw(quantizeYaw(c.yaw)),
     pitch: dequantizePitch(quantizePitch(c.pitch)),
+    subtick: c.subtick,
   };
 }
 

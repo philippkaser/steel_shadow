@@ -70,6 +70,7 @@ describe("C_HELLO / S_WELCOME", () => {
       serverTick: 1234,
       mapId: 1,
       raidEndTick: 21600,
+      weaponSeed: 0xdeadbeef,
     });
     const r = new BinaryReader(w.slice());
     expect(r.u8()).toBe(MsgId.S_WELCOME);
@@ -77,25 +78,28 @@ describe("C_HELLO / S_WELCOME", () => {
     expect(m.yourEntityId).toBe(42);
     expect(m.serverTick).toBe(1234);
     expect(m.raidEndTick).toBe(21600);
+    expect(m.weaponSeed).toBe(0xdeadbeef);
   });
 });
 
 describe("C_INPUT", () => {
-  test("is 32 bytes with the documented redundancy, and round trips", () => {
+  test("is 35 bytes with the documented redundancy, and round trips", () => {
     const packet: InputPacket = {
       clientTick: 900,
       lastServerTick: 880,
       commands: [
-        { buttons: 0b1, qMoveX: -127, qMoveY: 127, qYaw: 65535, qPitch: -32767 },
-        { buttons: 0b1000, qMoveX: 0, qMoveY: 90, qYaw: 1000, qPitch: 500 },
-        { buttons: 0, qMoveX: 64, qMoveY: -64, qYaw: 32768, qPitch: 0 },
+        { buttons: 0b1, qMoveX: -127, qMoveY: 127, qYaw: 65535, qPitch: -32767, subtick: 0 },
+        { buttons: 0b1000, qMoveX: 0, qMoveY: 90, qYaw: 1000, qPitch: 500, subtick: 128 },
+        { buttons: 0, qMoveX: 64, qMoveY: -64, qYaw: 32768, qPitch: 0, subtick: 255 },
       ],
     };
     const w = writer();
     writeInput(w, packet);
-    // architecture.md §5.2: 8-byte header + 3 × 8-byte commands = 32 B.
+    // architecture.md §5.2 sized this at 8-byte header + 3 × 8-byte commands.
+    // M1 added the sub-tick fire stamp, so a command is 9 bytes and the packet
+    // is 35 B — still an order of magnitude under the upstream budget.
     expect(w.length).toBe(8 + 3 * WIRE_COMMAND_BYTES);
-    expect(w.length).toBe(32);
+    expect(w.length).toBe(35);
 
     const r = new BinaryReader(w.slice());
     expect(r.u8()).toBe(MsgId.C_INPUT);
@@ -106,8 +110,12 @@ describe("C_INPUT", () => {
     expect(out.commands).toEqual(packet.commands);
   });
 
-  test("32 B at 30Hz is under 1 KB/s up", () => {
-    expect((32 * 30) / 1024).toBeLessThan(1);
+  // The sub-tick byte took uplink from 0.94 KB/s to 1.03 KB/s. Worth stating
+  // rather than moving the assertion quietly: it is 3 bytes per packet for
+  // removing a 33 ms quantisation from every duel, and uplink was never the
+  // constrained direction — the 30 KB/s budget is downstream.
+  test("35 B at 30Hz stays trivial upstream", () => {
+    expect((35 * 30) / 1024).toBeLessThan(2);
   });
 });
 

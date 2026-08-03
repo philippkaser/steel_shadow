@@ -5,6 +5,7 @@
 import {
   ARCHETYPE,
   CHANGE,
+  M1_DRONE,
   Health,
   Orientation,
   MoveState,
@@ -117,6 +118,31 @@ export function buildAndSendSnapshots(room: Room): void {
     currentStates.set(eid, s);
   }
 
+  // Drones. Replicated like players — position, facing, health — but with a
+  // configId, because the client needs to know WHICH enemy to draw and M5 will
+  // have several. `stateFlags` carries nothing yet; a drone has no crouch.
+  for (let i = 0; i < room.droneEids.length; i++) {
+    const eid = room.droneEids[i]!;
+    const s2 = takeState();
+    s2.eid = eid;
+    s2.qx = quantizePosXZ(Position.x[eid]!);
+    s2.qy = quantizePosY(Position.y[eid]!);
+    s2.qz = quantizePosXZ(Position.z[eid]!);
+    s2.qYaw = quantizeYaw(Rotation.yaw[eid]!);
+    s2.qPitch = quantizePitch(Rotation.pitch[eid]!);
+    s2.qvx = 0;
+    s2.qvy = 0;
+    s2.qvz = 0;
+    s2.qOri = 0;
+    s2.stateFlags = 0;
+    s2.health = Math.min(255, Health.current[eid]!);
+    s2.archetype = ARCHETYPE.Drone;
+    s2.configId = M1_DRONE.id;
+    s2.team = 255;
+    s2.name = "";
+    currentStates.set(eid, s2);
+  }
+
   // Physics props. Position and orientation only — they have no health, no
   // state flags and no name. A sleeping prop quantises to exactly what it
   // quantised to last tick, so `computeChangeMask` returns 0 and it costs
@@ -178,7 +204,7 @@ export function buildAndSendSnapshots(room: Room): void {
     localBlock.qPitch = quantizePitch(Rotation.pitch[eid]!);
     localBlock.health = Math.min(255, Health.current[eid]!);
     localBlock.stateFlags = MoveState.flags[eid]!;
-    localBlock.weaponSlot = 0;
+    localBlock.weaponSlot = WeaponSlot.configId[eid]!;
     localBlock.ammoMag = WeaponSlot.ammoMag[eid]!;
     localBlock.ammoReserve = WeaponSlot.ammoReserve[eid]!;
     writeLocalBlock(w, localBlock);

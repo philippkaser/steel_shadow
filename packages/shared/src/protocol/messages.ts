@@ -18,12 +18,14 @@ import type { BinaryReader } from "./reader.ts";
 import type { BinaryWriter } from "./writer.ts";
 
 /**
- * Bumped to 2: the snapshot header gained `inputBacklog`, which the client's
- * tick-rate steering needs (see client/src/game/loop.ts). A stale tab talking
- * v1 would misparse every snapshot from the byte after the header onwards, so
- * this is exactly the case `C_HELLO`'s version check exists for.
+ * Bumped to 3 for M1: commands gained a `subtick` byte, `S_WELCOME` gained the
+ * weapon-cone seed, and `S_EVENT_BATCH` went from reserved to real. Every one
+ * of those shifts byte offsets a v2 tab would still be reading at the old
+ * positions, so this is exactly the case `C_HELLO`'s version check exists for.
+ *
+ * v2 bumped for `inputBacklog` in the snapshot header (client tick steering).
  */
-export const PROTO_VERSION = 2;
+export const PROTO_VERSION = 3;
 
 export const MsgId = {
   // client → server
@@ -93,16 +95,23 @@ export function readHello(r: BinaryReader): Hello {
 // C_INPUT — 0x02  (hot path, 30 Hz, unreliable-tolerant)
 // ---------------------------------------------------------------------------
 
-/** One command as it appears on the wire: 8 bytes, all quantised. */
+/** One command as it appears on the wire: 9 bytes, all quantised. */
 export interface WireCommand {
   buttons: number;
   qMoveX: number;
   qMoveY: number;
   qYaw: number;
   qPitch: number;
+  /**
+   * Sub-tick fire timestamp, 0–255 across the tick. One byte, and it removes a
+   * whole class of "I shot first" — see the `Command.subtick` comment and
+   * docs/architecture.md §3. Held automatic fire ignores it; the weapon step
+   * derives its own offset from the fire-rate accumulator.
+   */
+  subtick: number;
 }
 
-export const WIRE_COMMAND_BYTES = 8;
+export const WIRE_COMMAND_BYTES = 9;
 
 export interface InputPacket {
   /** Tick of the NEWEST command in the packet. */
@@ -120,7 +129,7 @@ export function writeInput(w: BinaryWriter, p: InputPacket): void {
     .u8(p.commands.length);
   for (let i = 0; i < p.commands.length; i++) {
     const c = p.commands[i]!;
-    w.u16(c.buttons).i8(c.qMoveX).i8(c.qMoveY).u16(c.qYaw).i16(c.qPitch);
+    w.u16(c.buttons).i8(c.qMoveX).i8(c.qMoveY).u16(c.qYaw).i16(c.qPitch).u8(c.subtick);
   }
 }
 
@@ -136,6 +145,7 @@ export function readInput(r: BinaryReader, out: InputPacket): InputPacket {
       qMoveY: r.i8(),
       qYaw: r.u16(),
       qPitch: r.i16(),
+      subtick: r.u8(),
     });
   }
   return out;
@@ -163,6 +173,15 @@ export interface Welcome {
   serverTick: number;
   mapId: number;
   raidEndTick: number;
+  /**
+   * Per-player, per-raid seed for the weapon's random cone.
+   *
+   * The client has to draw the tracer along the same line the server resolves
+   * the hit on, so the cone is derived rather than drawn — `hash32(seed,
+   * shotIndex)` on both sides. Issued once here instead of four bytes per shot
+   * on the wire. See `shared/sim/weapons.ts`.
+   */
+  weaponSeed: number;
 }
 
 export function writeWelcome(w: BinaryWriter, m: Welcome): void {
@@ -171,7 +190,8 @@ export function writeWelcome(w: BinaryWriter, m: Welcome): void {
     .u16(m.yourEntityId)
     .u32(m.serverTick)
     .u16(m.mapId)
-    .u32(m.raidEndTick);
+    .u32(m.raidEndTick)
+    .u32(m.weaponSeed >>> 0);
 }
 
 export function readWelcome(r: BinaryReader): Welcome {
@@ -181,6 +201,7 @@ export function readWelcome(r: BinaryReader): Welcome {
     serverTick: r.u32(),
     mapId: r.u16(),
     raidEndTick: r.u32(),
+    weaponSeed: r.u32(),
   };
 }
 

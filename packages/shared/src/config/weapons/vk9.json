@@ -1,0 +1,75 @@
+{
+  "name": "VK-9",
+  "fireMode": "auto",
+  "rpm": 680,
+  "magazine": 30,
+  "reserve": 120,
+  "rangeM": 90,
+  "damage": {
+    "base": 34,
+    "falloff": [
+      [0, 1],
+      [25, 1],
+      [55, 0.62]
+    ]
+  },
+  "reloadTicks": { "tactical": 56, "empty": 72 },
+  "adsTicks": 5,
+  "hitbox": "humanoid_std",
+  "spray": [
+    [0, 0],
+    [0.05, 0.95],
+    [-0.1, 1.85],
+    [0.15, 2.6],
+    [-0.05, 3.2],
+    [0.2, 3.65],
+    [-0.3, 3.95],
+    [-0.85, 4.1],
+    [-1.45, 4.15],
+    [-2.0, 4.1],
+    [-2.4, 4.0],
+    [-2.55, 3.9],
+    [-2.35, 3.85],
+    [-1.8, 3.85],
+    [-1.05, 3.9],
+    [-0.2, 4.0],
+    [0.7, 4.1],
+    [1.55, 4.15],
+    [2.2, 4.15],
+    [2.6, 4.1],
+    [2.7, 4.0],
+    [2.45, 3.95],
+    [1.95, 3.95],
+    [1.3, 4.0],
+    [0.55, 4.1],
+    [-0.25, 4.2],
+    [-1.0, 4.25],
+    [-1.65, 4.25],
+    [-2.1, 4.2],
+    [-2.35, 4.15]
+  ],
+  "sprayResetTicks": 12,
+  "cone": {
+    "hipBase": 2.4,
+    "adsBase": 0.15,
+    "bloomPerShot": 0.22,
+    "bloomMax": 3.2,
+    "decayPerSec": 3.1,
+    "movePerMetrePerSec": 0.22,
+    "airborneAdd": 2.6,
+    "crouchMult": 0.72
+  },
+  "recoil": {
+    "camera": { "kick": 1.4, "kickYaw": 0.22, "returnFrac": 0.7, "risePerSec": 34, "returnPerSec": 7.5 },
+    "viewmodel": {
+      "kickBack": 0.055,
+      "kickUp": 0.022,
+      "kickRotDeg": 4.2,
+      "risePerSec": 60,
+      "returnPerSec": 13
+    },
+    "traumaPerShot": 0.22
+  },
+  "audio": { "fire": "vk9_fire", "tail": "vk9_tail", "reload": "vk9_reload" },
+  "assets": { "viewmodel": "weapons/vk9/vm.glb", "world": "weapons/vk9/world.glb" }
+}

@@ -12,8 +12,10 @@
 
 import {
   BUTTON,
+  TICK_MS,
   quantizeMoveAxis,
   quantizePitch,
+  quantizeSubtick,
   quantizeYaw,
   type WireCommand,
 } from "@steel/shared";
@@ -66,9 +68,23 @@ export class InputSampler {
   pitch = 0;
   sensitivity = 1;
 
+  /** Accumulated mouse movement since the last `takeLookDelta`, radians. */
+  private lookDeltaPitch = 0;
+  private lookDeltaYaw = 0;
+
   private readonly down = new Set<string>();
   private pointerLocked = false;
   private attached = false;
+
+  /**
+   * `performance.now()` of the most recent trigger PRESS, or -1.
+   *
+   * The sub-tick byte only means anything for the moment the trigger goes down.
+   * Held automatic fire is paced by the weapon's own fire-rate accumulator, and
+   * the sim derives that shot's offset itself — see `subtickFor` in
+   * shared/sim/weapons.ts.
+   */
+  private firePressedAtMs = -1;
 
   constructor(private readonly canvasProvider: () => HTMLElement | null) {}
 
@@ -120,6 +136,7 @@ export class InputSampler {
       this.requestPointerLock();
       return;
     }
+    if (e.button === 0 && !this.down.has("Mouse0")) this.firePressedAtMs = performance.now();
     this.down.add(`Mouse${e.button}`);
   };
 
@@ -131,6 +148,23 @@ export class InputSampler {
   private onContextMenu = (e: MouseEvent): void => {
     e.preventDefault();
   };
+
+  /** Apply camera recoil to the live look angles. See feel/recoil.ts. */
+  applyRecoil(deltaPitch: number, deltaYaw: number): void {
+    this.pitch += deltaPitch;
+    if (this.pitch > HALF_PI) this.pitch = HALF_PI;
+    else if (this.pitch < -HALF_PI) this.pitch = -HALF_PI;
+    this.yaw += deltaYaw;
+    this.yaw -= Math.floor(this.yaw / TWO_PI) * TWO_PI;
+  }
+
+  /** Mouse movement since the last read, radians. Consumed by the recoil model. */
+  takeLookDelta(out: { pitch: number; yaw: number }): void {
+    out.pitch = this.lookDeltaPitch;
+    out.yaw = this.lookDeltaYaw;
+    this.lookDeltaPitch = 0;
+    this.lookDeltaYaw = 0;
+  }
 
   private onBlur = (): void => {
     // Without this, alt-tabbing mid-strafe leaves the key latched and the
@@ -146,6 +180,8 @@ export class InputSampler {
   private onMouseMove = (e: MouseEvent): void => {
     if (!this.pointerLocked) return;
     const k = BASE_SENSITIVITY * this.sensitivity;
+    this.lookDeltaYaw -= e.movementX * k;
+    this.lookDeltaPitch -= e.movementY * k;
     this.yaw -= e.movementX * k;
     this.pitch -= e.movementY * k;
     if (this.pitch > HALF_PI) this.pitch = HALF_PI;
@@ -153,8 +189,15 @@ export class InputSampler {
     this.yaw -= Math.floor(this.yaw / TWO_PI) * TWO_PI;
   };
 
-  /** Build the command for one tick, quantised exactly as it will go on the wire. */
-  sample(): WireCommand {
+  /**
+   * Build the command for one tick, quantised exactly as it will go on the wire.
+   *
+   * `tickStartMs` is when the tick being sampled nominally began, so a trigger
+   * press part-way through it lands with the right sub-tick offset instead of
+   * being rounded to the tick boundary. A 30 Hz grid is 33 ms, which at a
+   * 250–400 ms TTK is 8–13% of a kill (docs/architecture.md §3).
+   */
+  sample(tickStartMs = performance.now()): WireCommand {
     let moveX = 0;
     let moveY = 0;
     if (this.down.has("KeyW")) moveY += 1;
@@ -179,12 +222,20 @@ export class InputSampler {
     if (this.down.has("ShiftLeft")) buttons |= 1 << BUTTON.Sprint;
     if (this.down.has("KeyE")) buttons |= 1 << BUTTON.Interact;
 
+    let subtick = 0;
+    if (this.firePressedAtMs >= 0) {
+      const offset = this.firePressedAtMs - tickStartMs;
+      subtick = quantizeSubtick(offset < 0 ? 0 : offset > TICK_MS ? TICK_MS : offset);
+      this.firePressedAtMs = -1;
+    }
+
     return {
       buttons,
       qMoveX: quantizeMoveAxis(moveX),
       qMoveY: quantizeMoveAxis(moveY),
       qYaw: quantizeYaw(this.yaw),
       qPitch: quantizePitch(this.pitch),
+      subtick,
     };
   }
 }

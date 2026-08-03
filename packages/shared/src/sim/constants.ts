@@ -35,6 +35,31 @@ export const LAG_COMP_MAX_MS = 250;
 /** Ticks of hitbox history kept for lag comp: 16 ticks = 533ms vs a 250ms clamp. */
 export const LAG_COMP_HISTORY_TICKS = 16;
 
+/**
+ * Entities the lag-comp history has room for.
+ *
+ * 16 ticks × 64 entities × 3 volumes × 8 floats = 96 KB, the figure in
+ * architecture.md §4. 64 is 8 players plus 20 drones plus headroom; entities
+ * beyond it are not rewindable, so this is a hard cap on how many things can be
+ * SHOT AT in one raid, not on how many can exist.
+ */
+export const LAG_COMP_MAX_TRACKED = 64;
+
+/**
+ * Damage a player and a drone start with.
+ * `Health` is replicated as a u8, so nothing may exceed 255.
+ */
+export const PLAYER_HEALTH = 100;
+
+/**
+ * Ticks a dead player stays down before respawning.
+ *
+ * M1 respawns because M1 is a shooting range with netcode attached — you need
+ * to die repeatedly to tune a gun. M3 deletes this: an extraction shooter does
+ * not respawn you, it takes your kit and sends you to the menu.
+ */
+export const RESPAWN_TICKS = 90;
+
 /** How many commands ride in one C_INPUT packet (newest + N-1 previous). */
 export const COMMAND_REDUNDANCY = 3;
 

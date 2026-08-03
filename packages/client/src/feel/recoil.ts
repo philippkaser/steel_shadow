@@ -1,0 +1,296 @@
+/**
+ * The two recoil systems, and the trauma model.
+ *
+ * CLAUDE.md, verbatim, because both rules are violated by accident:
+ *
+ *   "Recoil is two independent systems: camera kick (returns to ~70%) and
+ *    viewmodel kick (faster, more travel)."
+ *   "Camera shake is a trauma model: shake = trauma², linear decay, sources
+ *    add. Never drive a sine directly."
+ *
+ * They live here rather than in the render layer because they are frame-rate
+ * driven state machines, not scene-graph nodes, and because a `useFrame` that
+ * owns them cannot be tested. Nothing in this file imports three or react.
+ *
+ * ── How camera kick reaches the server ───────────────────────────────────────
+ *
+ * It does not, directly. Kick is applied to the player's live look angles in
+ * `InputSampler`, and a command carries absolute yaw and pitch, so the kicked
+ * angles ARE what the server receives. There is no unpredicted state and no
+ * server→client angle push. `shared/sim/weapons.ts` documents the anti-cheat
+ * cost of that choice.
+ */
+
+import { hash32 } from "@steel/shared";
+import { feel } from "./config.ts";
+
+const DEG = 0.017453292519943295;
+
+/**
+ * Camera kick.
+ *
+ * Two accumulators, not one. `target` is where the kick wants the view to be;
+ * `applied` is how much of it has actually been handed to the look angles so
+ * far. The difference is what `risePerSec` walks across, and it is why a shot
+ * kicks over two or three frames rather than teleporting the crosshair.
+ *
+ * Recovery only pulls back `returnFrac` of what was applied. The remainder is
+ * permanent until the player pulls down — which is the entire reason a long
+ * spray is a skill rather than a button.
+ */
+export class CameraKick {
+  private targetPitch = 0;
+  private targetYaw = 0;
+  private appliedPitch = 0;
+  private appliedYaw = 0;
+  /** Where recovery pulls back TO, rather than to zero. */
+  private restPitch = 0;
+  private restYaw = 0;
+
+  /** Deltas produced this frame, to be added to the look angles. */
+  deltaPitch = 0;
+  deltaYaw = 0;
+
+  reset(): void {
+    this.targetPitch = 0;
+    this.targetYaw = 0;
+    this.appliedPitch = 0;
+    this.appliedYaw = 0;
+    this.restPitch = 0;
+    this.restYaw = 0;
+    this.deltaPitch = 0;
+    this.deltaYaw = 0;
+  }
+
+  /**
+   * Add one shot's worth of kick.
+   *
+   * The horizontal component alternates rather than being random, and it is
+   * keyed off the shot index so it matches the spray pattern's own drift
+   * instead of fighting it. A purely random yaw kick makes a pattern
+   * unlearnable, which defeats the point of having one.
+   */
+  addShot(shotIndex: number): void {
+    const v = feel.view;
+    this.targetPitch += v.camKickPitch * DEG;
+    const sign = (hash32(shotIndex, 0x9e37) & 1) === 0 ? 1 : -1;
+    // Ramp the horizontal in over the first few rounds: a first shot that
+    // jumps sideways reads as a broken gun rather than as recoil.
+    const ramp = Math.min(1, shotIndex / 4);
+    this.targetYaw += v.camKickYaw * DEG * sign * ramp;
+
+    this.restPitch = this.targetPitch * (1 - v.camReturnFrac);
+    this.restYaw = this.targetYaw * (1 - v.camReturnFrac);
+  }
+
+  /**
+   * Advance, and produce the look-angle delta for this frame.
+   *
+   * `lookDeltaPitch`/`lookDeltaYaw` are the player's own mouse movement this
+   * frame. Pulling down against recoil must actually cancel it, and the only
+   * way to make that true is to let the player's input eat into the
+   * accumulated kick rather than being added on top of it.
+   */
+  update(dt: number, lookDeltaPitch: number, lookDeltaYaw: number): void {
+    const v = feel.view;
+
+    // The player fighting the recoil reduces what is left to recover, so a
+    // perfectly-compensated spray leaves nothing to snap back when it stops.
+    if (lookDeltaPitch < 0 && this.appliedPitch > 0) {
+      const eaten = Math.min(this.appliedPitch, -lookDeltaPitch);
+      this.appliedPitch -= eaten;
+      this.targetPitch -= eaten;
+      this.restPitch = Math.max(0, this.restPitch - eaten);
+    }
+    if (this.appliedYaw !== 0 && Math.sign(lookDeltaYaw) === -Math.sign(this.appliedYaw)) {
+      const eaten = Math.min(Math.abs(this.appliedYaw), Math.abs(lookDeltaYaw));
+      const s = Math.sign(this.appliedYaw);
+      this.appliedYaw -= s * eaten;
+      this.targetYaw -= s * eaten;
+    }
+
+    // Recover towards the rest point, which is `1 - returnFrac` of the peak.
+    const back = v.camReturnPerSec * DEG * dt;
+    this.targetPitch = approach(this.targetPitch, this.restPitch, back);
+    this.targetYaw = approach(this.targetYaw, this.restYaw, back);
+
+    // Walk what has been applied towards the target.
+    const rise = v.camRisePerSec * DEG * dt;
+    const nextPitch = approach(this.appliedPitch, this.targetPitch, rise);
+    const nextYaw = approach(this.appliedYaw, this.targetYaw, rise);
+    this.deltaPitch = nextPitch - this.appliedPitch;
+    this.deltaYaw = nextYaw - this.appliedYaw;
+    this.appliedPitch = nextPitch;
+    this.appliedYaw = nextYaw;
+  }
+
+  /** Current accumulated kick, degrees, for the diagnostics HUD. */
+  get pitchDeg(): number {
+    return this.appliedPitch / DEG;
+  }
+}
+
+/**
+ * Viewmodel kick: position and rotation offsets for the weapon model.
+ *
+ * Faster and with more travel than the camera, per CLAUDE.md, and completely
+ * independent of it — a shot that barely moves the camera can still throw the
+ * gun around, and that combination is most of what "punchy" means.
+ *
+ * Sway is here rather than in the render layer because it is the same kind of
+ * state: a spring driven by how fast the player is turning.
+ */
+export class ViewmodelKick {
+  /** Offsets in view space: +x right, +y up, +z back towards the camera. */
+  offsetX = 0;
+  offsetY = 0;
+  offsetZ = 0;
+  /** Radians. */
+  rotX = 0;
+  rotY = 0;
+  rotZ = 0;
+
+  private targetZ = 0;
+  private targetY = 0;
+  private targetRotX = 0;
+  private swayX = 0;
+  private swayY = 0;
+
+  reset(): void {
+    this.offsetX = 0;
+    this.offsetY = 0;
+    this.offsetZ = 0;
+    this.rotX = 0;
+    this.rotY = 0;
+    this.rotZ = 0;
+    this.targetZ = 0;
+    this.targetY = 0;
+    this.targetRotX = 0;
+    this.swayX = 0;
+    this.swayY = 0;
+  }
+
+  addShot(): void {
+    const v = feel.view;
+    this.targetZ += v.vmKickBack;
+    this.targetY += v.vmKickUp;
+    this.targetRotX += v.vmKickRotDeg * DEG;
+  }
+
+  update(dt: number, lookDeltaPitch: number, lookDeltaYaw: number): void {
+    const v = feel.view;
+
+    const back = v.vmReturnPerSec * dt;
+    this.targetZ = approach(this.targetZ, 0, back * 0.35);
+    this.targetY = approach(this.targetY, 0, back * 0.35);
+    this.targetRotX = approach(this.targetRotX, 0, back * 0.35);
+
+    const rise = v.vmRisePerSec * dt;
+    this.offsetZ = approach(this.offsetZ, this.targetZ, rise * 0.05);
+    this.offsetY = approach(this.offsetY, this.targetY, rise * 0.05);
+    this.rotX = approach(this.rotX, this.targetRotX, rise * 0.05);
+
+    // Sway lags the turn, so the gun trails behind a fast flick and settles.
+    const rate = dt > 0 ? 1 / dt : 0;
+    const wantX = clamp(-lookDeltaYaw * rate * v.vmSwayPerRadPerSec, -v.vmSwayMax, v.vmSwayMax);
+    const wantY = clamp(-lookDeltaPitch * rate * v.vmSwayPerRadPerSec, -v.vmSwayMax, v.vmSwayMax);
+    const swayK = Math.min(1, v.vmSwayReturnPerSec * dt);
+    this.swayX += (wantX - this.swayX) * swayK;
+    this.swayY += (wantY - this.swayY) * swayK;
+    this.offsetX = this.swayX;
+    this.rotY = -this.swayX * 2.2;
+    this.rotZ = this.swayX * 1.4;
+    this.offsetY += this.swayY;
+  }
+}
+
+/**
+ * Trauma-based camera shake.
+ *
+ * `shake = trauma²` with linear decay, sources add, and the displacement comes
+ * from smoothed value noise rather than a sine — a sine is periodic, and a
+ * periodic camera shake reads as a mechanical fault in the game rather than as
+ * an impact. Noise is sampled at three different offsets so pitch, yaw and roll
+ * are uncorrelated.
+ */
+export class TraumaShake {
+  private trauma = 0;
+  private time = 0;
+  private readonly seed = 0x51ee7;
+
+  /** Output, applied on top of the look angles at render time only. */
+  pitch = 0;
+  yaw = 0;
+  roll = 0;
+  offsetX = 0;
+  offsetY = 0;
+
+  add(amount: number): void {
+    this.trauma = Math.min(1, this.trauma + amount);
+  }
+
+  reset(): void {
+    this.trauma = 0;
+    this.pitch = 0;
+    this.yaw = 0;
+    this.roll = 0;
+    this.offsetX = 0;
+    this.offsetY = 0;
+  }
+
+  get level(): number {
+    return this.trauma;
+  }
+
+  update(dt: number): void {
+    const v = feel.view;
+    this.time += dt;
+    this.trauma = Math.max(0, this.trauma - v.traumaDecayPerSec * dt);
+    if (this.trauma <= 0) {
+      this.pitch = 0;
+      this.yaw = 0;
+      this.roll = 0;
+      this.offsetX = 0;
+      this.offsetY = 0;
+      return;
+    }
+
+    // The square is the whole point: it makes a small trauma nearly invisible
+    // and a large one violent, so a single round and a grenade can share one
+    // number without one of them being wrong.
+    const shake = this.trauma * this.trauma;
+    const t = this.time * v.shakeFrequency;
+    const maxRad = v.shakeMaxDeg * DEG;
+    this.pitch = shake * maxRad * noise(this.seed, t);
+    this.yaw = shake * maxRad * noise(this.seed ^ 0x1111, t);
+    this.roll = shake * maxRad * 1.4 * noise(this.seed ^ 0x2222, t);
+    this.offsetX = shake * v.shakeMaxOffset * noise(this.seed ^ 0x3333, t);
+    this.offsetY = shake * v.shakeMaxOffset * noise(this.seed ^ 0x4444, t);
+  }
+}
+
+/** Smoothed value noise in [-1, 1], deterministic per seed. */
+function noise(seed: number, t: number): number {
+  const i = Math.floor(t);
+  const f = t - i;
+  const a = gradient(seed, i);
+  const b = gradient(seed, i + 1);
+  // Smoothstep, so the derivative is continuous and the shake has no kinks.
+  const s = f * f * (3 - 2 * f);
+  return a + (b - a) * s;
+}
+
+function gradient(seed: number, i: number): number {
+  return ((hash32(seed, i) >>> 8) / 8388608) - 1;
+}
+
+function approach(current: number, target: number, maxStep: number): number {
+  const d = target - current;
+  if (d > maxStep) return current + maxStep;
+  if (d < -maxStep) return current - maxStep;
+  return target;
+}
+
+function clamp(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
+}

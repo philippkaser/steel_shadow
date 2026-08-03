@@ -7,6 +7,8 @@
  * is arranged to prevent.
  */
 
+import type { Effects } from "./effects.ts";
+import { effects } from "./effects.ts";
 import type { RemoteRenderState } from "../net/interpolation.ts";
 
 export interface LocalRenderState {
@@ -21,6 +23,23 @@ export interface LocalRenderState {
   health: number;
   ammoMag: number;
   ammoReserve: number;
+  /**
+   * Trauma shake, applied to the camera at render time ONLY.
+   *
+   * Deliberately separate from `yaw`/`pitch` rather than folded into them: the
+   * aim the player is actually taking must not be moved by a screen effect, or
+   * every explosion becomes a small mis-click. The camera shakes; the gun does
+   * not.
+   */
+  shakePitch: number;
+  shakeYaw: number;
+  shakeRoll: number;
+  ads: boolean;
+  /** Current camera FOV, degrees, lerping between hip and ADS. */
+  fov: number;
+  reloading: boolean;
+  /** `performance.now()` of the last empty trigger pull, for the click. */
+  dryFireAt: number;
 }
 
 export interface NetStats {
@@ -38,6 +57,8 @@ export interface NetStats {
   worstErrorM: number;
   /** Snapshots received but unusable — out of order, duplicate, or stale baseline. */
   snapshotsDropped: number;
+  /** Reliable events applied since connect. */
+  eventsIn: number;
   bufferedFrames: number;
   interpDelayMs: number;
   /** Smoothed depth of our command queue on the server. Should sit near 1.5. */
@@ -45,6 +66,9 @@ export interface NetStats {
   /** Tick-rate multiplier the steering loop is applying. Should sit near 1.0. */
   tickScale: number;
   fps: number;
+  /** Rounds the local player has fired, and how many the server confirmed hit. */
+  shotsFired: number;
+  hitsConfirmed: number;
 }
 
 export const gameState = {
@@ -62,9 +86,18 @@ export const gameState = {
     health: 100,
     ammoMag: 0,
     ammoReserve: 0,
+    shakePitch: 0,
+    shakeYaw: 0,
+    shakeRoll: 0,
+    ads: false,
+    fov: 90,
+    reloading: false,
+    dryFireAt: 0,
   } as LocalRenderState,
   /** Owned by the interpolator; the render layer only reads it. */
   remotes: new Map<number, RemoteRenderState>() as ReadonlyMap<number, RemoteRenderState>,
+  /** Transient combat effects. Owned by the loop; the render layer only reads. */
+  effects: effects as Effects,
   net: {
     rttMs: 0,
     snapshotHz: 0,
@@ -78,11 +111,14 @@ export const gameState = {
     lastErrorM: 0,
     worstErrorM: 0,
     snapshotsDropped: 0,
+    eventsIn: 0,
     bufferedFrames: 0,
     interpDelayMs: 0,
     serverInputBacklog: 0,
     tickScale: 1,
     fps: 0,
+    shotsFired: 0,
+    hitsConfirmed: 0,
   } as NetStats,
 };
 

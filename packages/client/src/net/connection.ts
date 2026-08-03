@@ -13,12 +13,17 @@ import {
   PROTO_VERSION,
   SNAPSHOT_HISTORY_TICKS,
   applySnapshot,
+  createDecodedEventBatch,
   createDecodedSnapshot,
+  readEventBatch,
   readSnapshot,
   readWelcome,
+  seqNewerThan,
+  writeAckEvent,
   writeHello,
   writeInput,
   writePing,
+  type DecodedEvent,
   type DecodedSnapshot,
   type EntitySnapshot,
   type Welcome,
@@ -34,6 +39,12 @@ export interface ConnectionCallbacks {
   onSnapshot(decoded: DecodedSnapshot, absolute: ReadonlyMap<number, EntitySnapshot>): void;
   onReject(reason: number): void;
   onStateChange(state: TransportState): void;
+  /**
+   * One event, already de-duplicated and in sequence order. `reader` is
+   * positioned at the payload; the callback reads it with the type-specific
+   * reader from `shared/protocol/events.ts` or ignores it.
+   */
+  onEvent(event: DecodedEvent, reader: BinaryReader): void;
 }
 
 const emptyBaseline = new Map<number, EntitySnapshot>();
@@ -43,6 +54,16 @@ export class Connection {
   private readonly reader = new BinaryReader(new ArrayBuffer(0));
   private readonly writer = new BinaryWriter(MAX_PACKET_BYTES);
   private readonly decoded: DecodedSnapshot = createDecodedSnapshot();
+  private readonly decodedEvents = createDecodedEventBatch();
+
+  /**
+   * Highest event sequence processed.
+   *
+   * The server resends anything it has not seen acked, so duplicates are the
+   * normal case rather than the exception — acting on one twice is a doubled
+   * hitmarker or a doubled kill in the feed.
+   */
+  private lastEventSeq = -1;
 
   /** Absolute entity state per applied server tick — the delta baselines. */
   private readonly history = new Map<number, Map<number, EntitySnapshot>>();
@@ -59,6 +80,7 @@ export class Connection {
   bytesIn = 0;
   snapshotsIn = 0;
   snapshotsDropped = 0;
+  eventsIn = 0;
 
   constructor(
     url: string,
@@ -103,6 +125,14 @@ export class Connection {
     this.transport.send(this.writer.slice(), Channel.Unreliable);
   }
 
+  /** Tell the server how far we have processed. One packet, u16 payload. */
+  private ackEvents(): void {
+    if (this.lastEventSeq < 0) return;
+    this.writer.reset();
+    writeAckEvent(this.writer, this.lastEventSeq);
+    this.transport.send(this.writer.slice(), Channel.Reliable);
+  }
+
   maybePing(nowMs: number): void {
     if (nowMs - this.lastPingAt < PING_INTERVAL_MS) return;
     this.lastPingAt = nowMs;
@@ -124,6 +154,7 @@ export class Connection {
         const welcome = readWelcome(this.reader);
         this.history.clear();
         this.lastServerTick = 0;
+        this.lastEventSeq = -1;
         this.cb.onWelcome(welcome);
         return;
       }
@@ -167,6 +198,23 @@ export class Connection {
         this.ackedClientTick = this.decoded.header.ackedClientTick;
         this.snapshotsIn++;
         this.cb.onSnapshot(this.decoded, absolute);
+        return;
+      }
+
+      case MsgId.S_EVENT_BATCH: {
+        readEventBatch(this.reader, this.decodedEvents);
+        let advanced = false;
+        for (let i = 0; i < this.decodedEvents.events.length; i++) {
+          const e = this.decodedEvents.events[i]!;
+          if (this.lastEventSeq >= 0 && !seqNewerThan(e.seq, this.lastEventSeq)) continue;
+          this.reader.reset(view);
+          this.reader.skip(e.offset);
+          this.cb.onEvent(e, this.reader);
+          this.lastEventSeq = e.seq;
+          advanced = true;
+          this.eventsIn++;
+        }
+        if (advanced) this.ackEvents();
         return;
       }
 

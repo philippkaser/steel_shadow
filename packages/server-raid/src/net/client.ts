@@ -13,6 +13,7 @@ import {
   type EntitySnapshot,
   type WireCommand,
 } from "@steel/shared";
+import { EventQueue } from "./events.ts";
 
 /** A command with the client tick it belongs to. */
 export interface QueuedCommand extends WireCommand {
@@ -66,11 +67,20 @@ export type StepKind = (typeof StepKind)[keyof typeof StepKind];
 
 export class ClientConn {
   readonly writer = new BinaryWriter(MAX_PACKET_BYTES);
+  /**
+   * A second writer, because a snapshot and an event batch are two packets and
+   * both are built in the same tick. Sharing one writer would have the batch
+   * overwrite the snapshot between `slice()` and `send()`.
+   */
+  readonly eventWriter = new BinaryWriter(MAX_PACKET_BYTES);
+  readonly events = new EventQueue();
 
   eid = 0;
   name = "";
   team = 0;
   authed = false;
+  /** Per-raid cone seed, sent in S_WELCOME. See shared/sim/weapons.ts. */
+  weaponSeed = 0;
 
   /** Unconsumed commands, ascending by client tick. */
   private readonly queue: QueuedCommand[] = [];
@@ -132,6 +142,7 @@ export class ClientConn {
         qMoveY: c.qMoveY,
         qYaw: c.qYaw,
         qPitch: c.qPitch,
+        subtick: c.subtick,
       });
       this.highestSeenTick = tick;
     }

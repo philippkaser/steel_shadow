@@ -138,6 +138,7 @@ async function walk(session: Session, ticks: number, buttons = 0): Promise<void>
       qMoveY: quantizeMoveAxis(1),
       qYaw: quantizeYaw(0),
       qPitch: quantizePitch(0),
+      subtick: 0,
     };
     const last = session.snapshots.at(-1)?.header.serverTick ?? 0;
     session.send(inputPacket(t, cmd, last));

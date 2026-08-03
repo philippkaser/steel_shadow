@@ -6,6 +6,12 @@
  * display refreshes, and it must keep doing so when the renderer is throttled.
  * Keeping the two separate is what makes "React is a view layer" structural
  * rather than a habit.
+ *
+ * M1 added the combat half: the weapon is predicted alongside movement, the
+ * muzzle event plays on the same frame the trigger is pulled, and the server's
+ * events (hit confirms, other people's gunfire, impacts) arrive on the reliable
+ * channel and are turned into effects here. Nothing in this file imports three
+ * or react — the render layer reads the plain objects this produces.
  */
 
 import {
@@ -13,28 +19,64 @@ import {
   COMMAND_REDUNDANCY,
   CompositeWorld,
   DynamicBoxWorld,
+  EventId,
   GREYBOX_M0_WORLD,
+  HIT_FLAG,
+  M1_WEAPON,
   PROP,
   PROP_STATE,
+  RELOAD_PHASE,
+  STATE,
   TICK_DT,
+  TICK_MS,
   dequantizePosXZ,
   dequantizePosY,
   dequantizeQuat,
   eyeHeight,
+  raycastWorld,
+  readDamageTaken,
+  readHitConfirm,
+  readImpact,
+  readShotFired,
+  type BinaryReader,
+  type DecodedEvent,
   type DecodedSnapshot,
   type EntitySnapshot,
+  type FiredShot,
   type Welcome,
+  type WeaponStepResult,
   type WireCommand,
 } from "@steel/shared";
+import { feel } from "../feel/config.ts";
+import { CameraKick, TraumaShake, ViewmodelKick } from "../feel/recoil.ts";
 import { Connection } from "../net/connection.ts";
 import { Interpolator } from "../net/interpolation.ts";
 import { Prediction } from "../net/prediction.ts";
 import { TickSteering } from "../net/tickSteering.ts";
 import { TransportState } from "../net/transport.ts";
+import { effects } from "./effects.ts";
 import { InputSampler } from "./input.ts";
 import { gameState } from "./state.ts";
 
 const quatScratch = { x: 0, y: 0, z: 0, w: 1 };
+const lookDelta = { pitch: 0, yaw: 0 };
+
+/** Reused event payload structs — decoding one must not allocate. */
+const shotFiredEvent = {
+  shooter: 0,
+  weaponId: 0,
+  shotIndex: 0,
+  x: 0,
+  y: 0,
+  z: 0,
+  dirX: 0,
+  dirY: 0,
+  dirZ: 0,
+  subtick: 0,
+};
+const impactEvent = { x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, material: 0, flags: 0 };
+const hitConfirmEvent = { victim: 0, damage: 0, zone: 0, flags: 0 };
+const damageTakenEvent = { attacker: 0, damage: 0, dirYaw: 0 };
 
 /** Guard against a monster dt after a tab has been backgrounded. */
 const MAX_FRAME_DT = 0.25;
@@ -51,6 +93,11 @@ export interface GameClientOptions {
 export class GameClient {
   readonly input: InputSampler;
 
+  /** Feel systems. Two independent recoil models plus the trauma shake. */
+  readonly cameraKick = new CameraKick();
+  readonly viewmodelKick = new ViewmodelKick();
+  readonly shake = new TraumaShake();
+
   /**
    * Crate bounds, rebuilt from the newest snapshot.
    *
@@ -64,8 +111,11 @@ export class GameClient {
    * almost all of the time.
    */
   private readonly propBounds = new DynamicBoxWorld();
+  private readonly collision = new CompositeWorld(GREYBOX_M0_WORLD, this.propBounds);
   private readonly prediction = new Prediction(
-    new CompositeWorld(GREYBOX_M0_WORLD, this.propBounds),
+    this.collision,
+    (shot, tick) => this.onLocalShot(shot, tick),
+    (result, tick) => this.onLocalWeaponEvent(result, tick),
   );
   private readonly interpolator = new Interpolator();
   private readonly steering = new TickSteering();
@@ -100,10 +150,12 @@ export class GameClient {
         onSnapshot: (d, abs) => this.onSnapshot(d, abs),
         onReject: (reason) => this.opts.onStatus?.(`rejected (${reason})`),
         onStateChange: (s) => this.onTransportState(s),
+        onEvent: (e, r) => this.onEvent(e, r),
       },
       opts.inputLossRate ?? 0,
     );
     gameState.remotes = this.interpolator.remotes;
+    gameState.effects = effects;
   }
 
   start(): void {
@@ -133,6 +185,10 @@ export class GameClient {
     if (s !== TransportState.Open) {
       this.interpolator.reset();
       this.steering.reset();
+      this.cameraKick.reset();
+      this.viewmodelKick.reset();
+      this.shake.reset();
+      effects.reset();
       this.spawned = false;
     }
   }
@@ -144,7 +200,148 @@ export class GameClient {
     this.accumulator = 0;
     this.recent.length = 0;
     this.spawned = false;
+    // The cone seed makes the client's predicted tracer land on the same line
+    // the server resolved the hit along. See shared/sim/weapons.ts.
+    this.prediction.equip(M1_WEAPON, w.weaponSeed);
     this.opts.onStatus?.("in raid");
+  }
+
+  // --- locally predicted combat ---------------------------------------------
+
+  /**
+   * A round the local player just fired, one frame after they clicked.
+   *
+   * The muzzle flash, the recoil, the viewmodel kick and the tracer are all
+   * produced HERE and not on a server event, because waiting costs a full round
+   * trip and a gun that answers in 80 ms feels broken no matter how good the
+   * netcode underneath it is.
+   *
+   * The impact is predicted against the static world only. The client cannot
+   * know whether it hit a PLAYER — that needs the server's rewind — and the
+   * answer comes back as `HIT_CONFIRM`, which is what the hitmarker waits for.
+   */
+  private onLocalShot(shot: FiredShot, _tick: number): void {
+    effects.shotsFired++;
+    this.cameraKick.addShot(shot.shotIndex);
+    this.viewmodelKick.addShot();
+    this.shake.add(feel.view.traumaPerShot);
+
+    effects.muzzleFlash(
+      shot.originX,
+      shot.originY,
+      shot.originZ,
+      shot.dirX,
+      shot.dirY,
+      shot.dirZ,
+      true,
+    );
+
+    const t = raycastWorld(
+      this.collision,
+      shot.originX,
+      shot.originY,
+      shot.originZ,
+      shot.dirX,
+      shot.dirY,
+      shot.dirZ,
+      M1_WEAPON.rangeM,
+      worldHit,
+    );
+    const distance = t >= 0 ? t : M1_WEAPON.rangeM;
+    effects.tracer(
+      shot.originX,
+      shot.originY,
+      shot.originZ,
+      shot.dirX,
+      shot.dirY,
+      shot.dirZ,
+      distance,
+      shot.shotIndex,
+    );
+    if (t >= 0) {
+      effects.impact(
+        shot.originX + shot.dirX * t,
+        shot.originY + shot.dirY * t,
+        shot.originZ + shot.dirZ * t,
+        worldHit.nx,
+        worldHit.ny,
+        worldHit.nz,
+        worldHit.id === 0 ? 0 : 1,
+      );
+    }
+  }
+
+  private onLocalWeaponEvent(result: WeaponStepResult, _tick: number): void {
+    if (result.reloadPhase === RELOAD_PHASE.Start) gameState.local.reloading = true;
+    if (result.reloadPhase === RELOAD_PHASE.Finish) gameState.local.reloading = false;
+    if (result.dryFire) gameState.local.dryFireAt = performance.now();
+  }
+
+  // --- server events --------------------------------------------------------
+
+  private onEvent(event: DecodedEvent, reader: BinaryReader): void {
+    switch (event.type) {
+      case EventId.SHOT_FIRED: {
+        // Somebody else fired. The shooter never receives its own SHOT_FIRED —
+        // it already played the muzzle event locally.
+        readShotFired(reader, shotFiredEvent);
+        const e = shotFiredEvent;
+        effects.muzzleFlash(e.x, e.y, e.z, e.dirX, e.dirY, e.dirZ, false);
+        const t = raycastWorld(
+          this.collision,
+          e.x,
+          e.y,
+          e.z,
+          e.dirX,
+          e.dirY,
+          e.dirZ,
+          M1_WEAPON.rangeM,
+        );
+        effects.tracer(
+          e.x,
+          e.y,
+          e.z,
+          e.dirX,
+          e.dirY,
+          e.dirZ,
+          t >= 0 ? t : M1_WEAPON.rangeM,
+          e.shotIndex,
+        );
+        return;
+      }
+
+      case EventId.IMPACT: {
+        readImpact(reader, impactEvent);
+        const e = impactEvent;
+        effects.impact(e.x, e.y, e.z, e.nx, e.ny, e.nz, e.material);
+        return;
+      }
+
+      case EventId.HIT_CONFIRM: {
+        // Shooter only. This is the one piece of combat feedback that CANNOT be
+        // predicted, because only the server knows where the victim was when
+        // the shot was rewound.
+        readHitConfirm(reader, hitConfirmEvent);
+        const e = hitConfirmEvent;
+        effects.confirmHit(
+          (e.flags & HIT_FLAG.Headshot) !== 0,
+          (e.flags & HIT_FLAG.Killed) !== 0,
+        );
+        return;
+      }
+
+      case EventId.DAMAGE_TAKEN: {
+        // Victim only.
+        readDamageTaken(reader, damageTakenEvent);
+        const e = damageTakenEvent;
+        effects.tookDamage(e.dirYaw);
+        this.shake.add(feel.view.traumaPerHitTaken);
+        return;
+      }
+
+      default:
+        return;
+    }
   }
 
   private onSnapshot(
@@ -171,9 +368,18 @@ export class GameClient {
     // Close the loop on our own tick rate — see net/tickSteering.ts.
     this.steering.observe(decoded.header.inputBacklog);
 
-    gameState.local.health = block.health;
-    gameState.local.ammoMag = block.ammoMag;
-    gameState.local.ammoReserve = block.ammoReserve;
+    const local = gameState.local;
+    if (block.health === 0 && local.health > 0) {
+      // Died. Clear the recoil accumulators so the respawn does not inherit
+      // half a magazine of climb.
+      this.cameraKick.reset();
+      this.viewmodelKick.reset();
+      this.shake.add(0.6);
+    }
+    local.health = block.health;
+    local.ammoMag = block.ammoMag;
+    local.ammoReserve = block.ammoReserve;
+    local.reloading = (block.stateFlags & STATE.Reloading) !== 0;
     gameState.net.serverTick = decoded.header.serverTick;
     gameState.net.ackedClientTick = decoded.header.ackedClientTick;
     this.statsSnapshots++;
@@ -213,6 +419,19 @@ export class GameClient {
     if (dt < 0) dt = 0;
     this.statsFrames++;
 
+    // --- feel, at frame rate ----------------------------------------------
+    // Recoil and shake run on the display's clock, not the sim's: a 30 Hz kick
+    // on a 144 Hz screen is a staircase. The camera kick FEEDS BACK into the
+    // look angles, so by the time a command is sampled below it already carries
+    // the kicked aim — which is how the server sees recoil without a single
+    // byte of angle push. See feel/recoil.ts.
+    this.input.takeLookDelta(lookDelta);
+    this.cameraKick.update(dt, lookDelta.pitch, lookDelta.yaw);
+    this.viewmodelKick.update(dt, lookDelta.pitch, lookDelta.yaw);
+    this.shake.update(dt);
+    this.input.applyRecoil(this.cameraKick.deltaPitch, this.cameraKick.deltaYaw);
+    effects.update(dt);
+
     // --- fixed-step simulation -------------------------------------------
     // The scale is the control loop holding the server's input queue at a
     // small positive depth. It is never far from 1; the sim step itself is
@@ -224,13 +443,17 @@ export class GameClient {
       steps++;
       this.clientTick++;
 
-      const cmd = this.input.sample();
+      // When this tick nominally began, in the same clock the trigger press was
+      // stamped in — so a click part-way through a tick keeps its sub-tick
+      // offset instead of being rounded to the boundary.
+      const tickStartMs = nowMs - this.accumulator * 1000 - TICK_MS;
+      const cmd = this.input.sample(tickStartMs);
       this.prediction.predict(this.clientTick, cmd);
 
       this.recent.push(cmd);
       while (this.recent.length > COMMAND_REDUNDANCY) this.recent.shift();
       this.connection.sendInput(this.clientTick, this.recent);
-      this.statsBytesOut += 8 + this.recent.length * 8;
+      this.statsBytesOut += 8 + this.recent.length * 9;
     }
     if (steps === 5) this.accumulator = 0; // we are far behind; do not spiral
 
@@ -250,9 +473,21 @@ export class GameClient {
     local.flags = b.flags;
     local.eye = eyeHeight(b.flags);
     // Look angles come from the live sampler, not the simulated state: aiming
-    // should be as responsive as the display, not as the tick.
+    // should be as responsive as the display, not as the tick. Shake is added
+    // on top and is deliberately NOT fed back into the sampler — a shaken
+    // camera that moved your aim would make every impact a small mis-click.
     local.yaw = this.input.yaw;
     local.pitch = this.input.pitch;
+    local.shakePitch = this.shake.pitch;
+    local.shakeYaw = this.shake.yaw;
+    local.shakeRoll = this.shake.roll;
+    local.ads = (b.flags & STATE.Ads) !== 0;
+
+    const wantFov = local.ads ? feel.view.fovAds : feel.view.fovHip;
+    const fovStep = feel.view.fovLerpPerSec * dt;
+    const fovDelta = wantFov - local.fov;
+    local.fov +=
+      fovDelta > fovStep ? fovStep : fovDelta < -fovStep ? -fovStep : fovDelta;
 
     this.connection.maybePing(nowMs);
     this.updateStats(nowMs);
@@ -275,10 +510,13 @@ export class GameClient {
     net.lastErrorM = this.prediction.stats.lastErrorM;
     net.worstErrorM = this.prediction.stats.worstErrorM;
     net.snapshotsDropped = this.connection.snapshotsDropped;
+    net.eventsIn = this.connection.eventsIn;
     net.bufferedFrames = this.interpolator.bufferedFrames;
     net.interpDelayMs = this.interpolator.interpDelayTicks * (1000 / 30);
     net.serverInputBacklog = this.steering.backlog;
     net.tickScale = this.steering.scale;
+    net.shotsFired = effects.shotsFired;
+    net.hitsConfirmed = effects.hitsConfirmed;
 
     this.statsSnapshots = 0;
     this.statsBytesIn = this.connection.bytesIn;
@@ -286,3 +524,5 @@ export class GameClient {
     this.statsFrames = 0;
   }
 }
+
+const worldHit = { t: 0, nx: 0, ny: 0, nz: 0, id: 0, zone: 0 };

@@ -30,12 +30,15 @@ const PORT = Number(process.env.PORT ?? 8080);
 const SEED = Number(process.env.STEEL_SEED ?? 1);
 /** Sandbox crates. Set to 0 for a bare room. */
 const PROP_COUNT = Number(process.env.STEEL_PROPS ?? 24);
+/** M1 target practice. Set to 0 for an empty room. */
+const DRONE_COUNT = Number(process.env.STEEL_DRONES ?? 3);
 
 // Rapier is wasm: it has to be initialised before the room can build its
 // static geometry. This is the only await on the server's startup path.
 const physics = await PhysicsWorld.create();
 const room = new Room(SEED, physics);
 room.spawnProps(PROP_COUNT);
+room.spawnDrones(DRONE_COUNT);
 let nextClientId = 1;
 
 interface SocketData {
@@ -56,6 +59,9 @@ const server = Bun.serve<SocketData>({
         tick: room.world.tick,
         players: room.playerCount,
         props: room.propEids.length,
+        drones: room.droneEids.length,
+        shotsResolved: room.shotsResolved,
+        hitsRegistered: room.hitsRegistered,
         lastTickMs: Number(room.lastTickMs.toFixed(3)),
         peakTickMs: Number(room.peakTickMs.toFixed(3)),
       });
@@ -120,6 +126,7 @@ const server = Bun.serve<SocketData>({
             serverTick: room.world.tick,
             mapId: room.map.id,
             raidEndTick: room.raidEndTick,
+            weaponSeed: conn.weaponSeed,
           });
           ws.sendBinary(outWriter.slice());
           console.log(`[raid] ${name} joined as eid ${conn.eid} (${room.playerCount} in room)`);
@@ -131,6 +138,12 @@ const server = Bun.serve<SocketData>({
           readInput(reader, inputScratch);
           conn.ackServerTick(inputScratch.lastServerTick, room.world.tick);
           conn.enqueueInput(inputScratch.commands, inputScratch.clientTick);
+          return;
+        }
+
+        case MsgId.C_ACK_EVENT: {
+          if (!conn.authed) return;
+          conn.events.ack(reader.u16());
           return;
         }
 
@@ -153,5 +166,6 @@ startTickLoop(() => room.tick());
 
 console.log(
   `[raid] listening on :${server.port} — ws://localhost:${server.port}/ws — ${TICK_HZ}Hz, ` +
-    `map "${room.map.name}", seed ${SEED}, ${room.propEids.length} physics props`,
+    `map "${room.map.name}", seed ${SEED}, ${room.propEids.length} physics props, ` +
+    `${room.droneEids.length} drones`,
 );

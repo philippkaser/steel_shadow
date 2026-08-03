@@ -9,16 +9,27 @@
  */
 
 import {
+  applyWeaponFlags,
   copyCharacterState,
+  copyWeaponState,
   createCharacterState,
+  createFiredShot,
+  createWeaponState,
+  createWeaponStepResult,
   dequantizeMoveAxis,
   dequantizePitch,
   dequantizeYaw,
+  eyeHeight,
   stepCharacter,
+  stepWeapon,
   type CharacterState,
   type CollisionWorld,
   type Command,
+  type FiredShot,
   type LocalBlock,
+  type WeaponConfig,
+  type WeaponState,
+  type WeaponStepResult,
   type WireCommand,
 } from "@steel/shared";
 import {
@@ -44,6 +55,8 @@ interface HistoryEntry {
   cmd: WireCommand;
   /** Predicted state AFTER this command was applied. */
   state: CharacterState;
+  /** Weapon state after the same command, so a replay reproduces the burst. */
+  weapon: WeaponState;
 }
 
 export interface ReconcileStats {
@@ -60,7 +73,32 @@ export interface ReconcileStats {
   adoptions: number;
 }
 
-const scratchCmd: Command = { tick: 0, buttons: 0, moveX: 0, moveY: 0, yaw: 0, pitch: 0 };
+const scratchCmd: Command = {
+  tick: 0,
+  buttons: 0,
+  moveX: 0,
+  moveY: 0,
+  yaw: 0,
+  pitch: 0,
+  subtick: 0,
+};
+
+/** Shots one predicted tick may produce. Matches MAX_SHOTS_PER_TICK in the sim. */
+const shotBuffer: FiredShot[] = Array.from({ length: 4 }, createFiredShot);
+const weaponResult: WeaponStepResult = createWeaponStepResult();
+
+/**
+ * What the client does with a locally-predicted shot.
+ *
+ * Fired ONLY from `predict`, never from a reconciliation replay: the flash and
+ * the tracer already played when the command was first simulated, and playing
+ * them again because a correction re-ran the tick would double every muzzle
+ * event on a lossy connection.
+ */
+export type ShotSink = (shot: FiredShot, tick: number) => void;
+
+/** Reload starts and finishes, so the HUD and audio can react without polling. */
+export type WeaponEventSink = (result: WeaponStepResult, tick: number) => void;
 
 function wireToCommand(tick: number, c: WireCommand, out: Command): Command {
   out.tick = tick;
@@ -69,6 +107,7 @@ function wireToCommand(tick: number, c: WireCommand, out: Command): Command {
   out.moveY = dequantizeMoveAxis(c.qMoveY);
   out.yaw = dequantizeYaw(c.qYaw);
   out.pitch = dequantizePitch(c.qPitch);
+  out.subtick = c.subtick;
   return out;
 }
 
@@ -77,6 +116,19 @@ export class Prediction {
   readonly state = createCharacterState();
   /** State at the previous tick, for render-time interpolation between ticks. */
   readonly prevState = createCharacterState();
+  /**
+   * Predicted weapon state.
+   *
+   * Predicted for the same reason movement is: waiting for the server to say
+   * "yes, you fired" costs a full round trip, and a gun that responds in 80 ms
+   * is a gun that feels broken. Everything in `WeaponState` is derived from the
+   * command stream, so a replay reproduces it exactly — ammo included, which is
+   * why a correction never invents or loses a round.
+   */
+  readonly weapon = createWeaponState();
+
+  /** Set once the server has told us what we are holding. */
+  weaponConfig: WeaponConfig | null = null;
 
   /**
    * Residual visual offset left over from a correction, decayed to zero over a
@@ -104,7 +156,25 @@ export class Prediction {
    */
   private lastAckedTick = -1;
 
-  constructor(private readonly world: CollisionWorld) {}
+  constructor(
+    private readonly world: CollisionWorld,
+    private readonly onShot: ShotSink | null = null,
+    private readonly onWeaponEvent: WeaponEventSink | null = null,
+  ) {}
+
+  /** Equip, and seed the deterministic cone. Called from S_WELCOME. */
+  equip(cfg: WeaponConfig, seed: number): void {
+    this.weaponConfig = cfg;
+    this.weapon.configId = cfg.id;
+    this.weapon.seed = seed;
+    this.weapon.ammoMag = cfg.magazine;
+    this.weapon.ammoReserve = cfg.reserve;
+    this.weapon.fireCreditQ8 = cfg.fireIntervalQ8;
+    this.weapon.shotIndex = 0;
+    this.weapon.bloom = 0;
+    this.weapon.lastButtons = 0;
+    this.weapon.reloadEndTick = 0;
+  }
 
   reset(x: number, y: number, z: number, yaw: number): void {
     this.history.length = 0;
@@ -128,14 +198,40 @@ export class Prediction {
   /** Apply one locally-generated command immediately. */
   predict(tick: number, cmd: WireCommand): void {
     copyCharacterState(this.state, this.prevState);
-    stepCharacter(this.state, wireToCommand(tick, cmd, scratchCmd), this.world);
+    const command = wireToCommand(tick, cmd, scratchCmd);
+    stepCharacter(this.state, command, this.world);
+    this.stepWeaponFor(command, tick, true);
 
     this.history.push({
       tick,
       cmd,
       state: copyCharacterState(this.state, createCharacterState()),
+      weapon: copyWeaponState(this.weapon, createWeaponState()),
     });
     if (this.history.length > MAX_HISTORY) this.history.shift();
+  }
+
+  private stepWeaponFor(command: Command, tick: number, emit: boolean): void {
+    const cfg = this.weaponConfig;
+    if (cfg === null) return;
+    stepWeapon(
+      this.weapon,
+      command,
+      cfg,
+      this.state,
+      eyeHeight(this.state.flags),
+      tick,
+      shotBuffer,
+      weaponResult,
+    );
+    applyWeaponFlags(this.state, this.weapon, tick);
+    if (!emit) return;
+    if (this.onShot !== null) {
+      for (let i = 0; i < weaponResult.shotCount; i++) this.onShot(shotBuffer[i]!, tick);
+    }
+    if (this.onWeaponEvent !== null && (weaponResult.reloadPhase >= 0 || weaponResult.dryFire)) {
+      this.onWeaponEvent(weaponResult, tick);
+    }
   }
 
   /**
@@ -155,6 +251,7 @@ export class Prediction {
     // stutter, and `test/netcode-loop.test.ts` exists to keep it fixed.
     if (ackedTick <= this.lastAckedTick) return;
     this.lastAckedTick = ackedTick;
+    this.adoptAmmo(block);
 
     const sx = dequantizePosXZ(block.qx);
     const sy = dequantizePosY(block.qy);
@@ -204,11 +301,17 @@ export class Prediction {
 
     this.adoptServerState(block, sx, sy, sz);
 
-    // Replay every command the server has not consumed yet.
+    // Replay every command the server has not consumed yet. The weapon replays
+    // with it: a burst that spanned the correction must come out with the same
+    // ammo count and the same spray index, or the next shot goes somewhere the
+    // server did not put it.
     for (let i = 0; i < this.history.length; i++) {
       const h = this.history[i]!;
-      stepCharacter(this.state, wireToCommand(h.tick, h.cmd, scratchCmd), this.world);
+      const command = wireToCommand(h.tick, h.cmd, scratchCmd);
+      stepCharacter(this.state, command, this.world);
+      this.stepWeaponFor(command, h.tick, false);
       copyCharacterState(this.state, h.state);
+      copyWeaponState(this.weapon, h.weapon);
       this.stats.replayedCommands++;
     }
     copyCharacterState(this.state, this.prevState);
@@ -240,6 +343,23 @@ export class Prediction {
     // an assignment from the block.
     this.state.flags = block.stateFlags;
     copyCharacterState(this.state, this.prevState);
+  }
+
+  /**
+   * Take the server's word on ammo.
+   *
+   * Ammo is the one part of weapon state that CAN legitimately diverge: the
+   * server refuses a shot the client predicted (fired while the server had us
+   * dead, or a command it never received), and after that the two magazines
+   * disagree forever. Everything else — fire credit, spray index, bloom — is a
+   * pure function of the command stream and needs no correction. Adopting on
+   * every fresh ack costs two assignments and removes a class of "I had three
+   * rounds left" complaint.
+   */
+  private adoptAmmo(block: LocalBlock): void {
+    if (this.weaponConfig === null) return;
+    this.weapon.ammoMag = block.ammoMag;
+    this.weapon.ammoReserve = block.ammoReserve;
   }
 
   /** Decay the visual correction offset. Called once per rendered frame. */
