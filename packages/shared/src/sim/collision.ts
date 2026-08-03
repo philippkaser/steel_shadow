@@ -293,6 +293,7 @@ function depenetrate(
   hull: Hull,
   world: CollisionWorld,
   out: { x: number; y: number; z: number },
+  ignoreId = 0,
 ): void {
   out.x = px;
   out.y = py;
@@ -320,6 +321,7 @@ function depenetrate(
     let bz = 0;
     for (let i = 0; i < scratchBoxes.length; i++) {
       const b = scratchBoxes[i]!;
+      if (ignoreId !== 0 && b.id === ignoreId) continue;
       const dxPos = b.maxX - (out.x - hull.radius);
       const dxNeg = out.x + hull.radius - b.minX;
       const dyPos = b.maxY - out.y;
@@ -393,8 +395,10 @@ export function moveAndSlide(
   dt: number,
   hull: Hull,
   world: CollisionWorld,
+  /** Dynamic body to pass through this step. See PROP.yieldTicks. */
+  ignoreId = 0,
 ): MoveResult {
-  depenetrate(px, py, pz, hull, world, depenOut);
+  depenetrate(px, py, pz, hull, world, depenOut, ignoreId);
   let x = depenOut.x;
   let y = depenOut.y;
   let z = depenOut.z;
@@ -422,6 +426,7 @@ export function moveAndSlide(
     let hit = false;
     scratchBest.t = 1;
     for (let i = 0; i < scratchBoxes.length; i++) {
+      if (ignoreId !== 0 && scratchBoxes[i]!.id === ignoreId) continue;
       if (sweepBox(x, y, z, dx, dy, dz, hull, scratchBoxes[i]!, scratchHit)) {
         if (!hit || scratchHit.t < scratchBest.t) {
           hit = true;
@@ -496,6 +501,7 @@ export function probeGround(
   distance: number,
   hull: Hull,
   world: CollisionWorld,
+  ignoreId = 0,
 ): boolean {
   scratchBoxes.length = 0;
   world.query(
@@ -508,6 +514,7 @@ export function probeGround(
     scratchBoxes,
   );
   for (let i = 0; i < scratchBoxes.length; i++) {
+    if (ignoreId !== 0 && scratchBoxes[i]!.id === ignoreId) continue;
     if (sweepBox(px, py, pz, 0, -distance, 0, hull, scratchBoxes[i]!, scratchHit)) {
       if (scratchHit.ny > 0) return true;
     }
@@ -578,37 +585,8 @@ export class DynamicBoxWorld implements CollisionWorld {
     qz: number,
     qw: number,
   ): void {
-    // Rows of the rotation matrix; the AABB half-extent along an axis is the
-    // box half-extent times the L1 norm of that row.
-    const xx = qx * qx;
-    const yy = qy * qy;
-    const zz = qz * qz;
-    const xy = qx * qy;
-    const xz = qx * qz;
-    const yz = qy * qz;
-    const wx = qw * qx;
-    const wy = qw * qy;
-    const wz = qw * qz;
-
-    const m00 = 1 - 2 * (yy + zz);
-    const m01 = 2 * (xy - wz);
-    const m02 = 2 * (xz + wy);
-    const m10 = 2 * (xy + wz);
-    const m11 = 1 - 2 * (xx + zz);
-    const m12 = 2 * (yz - wx);
-    const m20 = 2 * (xz - wy);
-    const m21 = 2 * (yz + wx);
-    const m22 = 1 - 2 * (xx + yy);
-
-    this.addBox(
-      id,
-      cx,
-      cy,
-      cz,
-      half * (Math.abs(m00) + Math.abs(m01) + Math.abs(m02)),
-      half * (Math.abs(m10) + Math.abs(m11) + Math.abs(m12)),
-      half * (Math.abs(m20) + Math.abs(m21) + Math.abs(m22)),
-    );
+    orientedCubeExtents(half, qx, qy, qz, qw, extentScratch);
+    this.addBox(id, cx, cy, cz, extentScratch.x, extentScratch.y, extentScratch.z);
   }
 
   query(
@@ -634,6 +612,93 @@ export class DynamicBoxWorld implements CollisionWorld {
       }
     }
   }
+}
+
+export interface Extents {
+  x: number;
+  y: number;
+  z: number;
+}
+
+const extentScratch: Extents = { x: 0, y: 0, z: 0 };
+
+/**
+ * Axis-aligned half-extents of a cube of half-size `half` rotated by a unit
+ * quaternion.
+ *
+ * Exported because anything asking "is the player inside this crate?" has to
+ * use the SAME bounds the movement solver collides against. Testing occupancy
+ * against the un-rotated half-extent while colliding against the oriented one
+ * lets a tilted crate be declared solid on top of a player — and the player is
+ * then shoved out of it, which is exactly the bump this is here to prevent.
+ */
+export function orientedCubeExtents(
+  half: number,
+  qx: number,
+  qy: number,
+  qz: number,
+  qw: number,
+  out: Extents,
+): Extents {
+  // Rows of the rotation matrix; the AABB half-extent along an axis is the box
+  // half-extent times the L1 norm of that row.
+  const xx = qx * qx;
+  const yy = qy * qy;
+  const zz = qz * qz;
+  const xy = qx * qy;
+  const xz = qx * qz;
+  const yz = qy * qz;
+  const wx = qw * qx;
+  const wy = qw * qy;
+  const wz = qw * qz;
+
+  const m00 = 1 - 2 * (yy + zz);
+  const m01 = 2 * (xy - wz);
+  const m02 = 2 * (xz + wy);
+  const m10 = 2 * (xy + wz);
+  const m11 = 1 - 2 * (xx + zz);
+  const m12 = 2 * (yz - wx);
+  const m20 = 2 * (xz - wy);
+  const m21 = 2 * (yz + wx);
+  const m22 = 1 - 2 * (xx + yy);
+
+  out.x = half * (Math.abs(m00) + Math.abs(m01) + Math.abs(m02));
+  out.y = half * (Math.abs(m10) + Math.abs(m11) + Math.abs(m12));
+  out.z = half * (Math.abs(m20) + Math.abs(m21) + Math.abs(m22));
+  return out;
+}
+
+/**
+ * Does the hull currently overlap the dynamic body with this id?
+ *
+ * Used to hold a yield open for as long as the player is actually inside a
+ * crate. Both sides compute it from the same geometry, so the moment collision
+ * resumes is the same moment on both — which is what stops the server and the
+ * client disagreeing about whether the player should be shoved out.
+ */
+export function overlapsId(
+  px: number,
+  py: number,
+  pz: number,
+  hull: Hull,
+  world: CollisionWorld,
+  id: number,
+): boolean {
+  if (id === 0) return false;
+  scratchBoxes.length = 0;
+  world.query(
+    px - hull.radius,
+    py,
+    pz - hull.radius,
+    px + hull.radius,
+    py + hull.height,
+    pz + hull.radius,
+    scratchBoxes,
+  );
+  for (let i = 0; i < scratchBoxes.length; i++) {
+    if (scratchBoxes[i]!.id === id) return true;
+  }
+  return false;
 }
 
 /**

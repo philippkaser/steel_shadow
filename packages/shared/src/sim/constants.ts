@@ -105,6 +105,19 @@ export const PROP = {
   pushResponse: 0.6,
   /** Contacts flatter than this are "walked into"; steeper is "stood on". */
   maxPushNormalY: 0.5,
+  /**
+   * How long a crate stays out of the way after you lean on it, in ticks.
+   *
+   * Without this the client stays blocked until a snapshot tells it the crate
+   * moved — a full round trip of standing still against something that has
+   * already been shoved on the server. The client cannot predict where the
+   * crate goes, but it CAN predict that contact makes it yield, because that is
+   * a function of the command stream both sides run. So it does, and pushing
+   * costs one tick instead of one RTT.
+   */
+  yieldTicks: 8,
+  /** Below this impact speed a touch is a graze, not a push. */
+  minPushSpeed: 0.35,
 } as const;
 
 /**

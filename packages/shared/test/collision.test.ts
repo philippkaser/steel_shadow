@@ -1,5 +1,12 @@
 import { describe, expect, test } from "bun:test";
-import { StaticAabbWorld, moveAndSlide, probeGround, type Aabb, type Hull } from "../src/sim/collision.ts";
+import {
+  StaticAabbWorld,
+  moveAndSlide,
+  orientedCubeExtents,
+  probeGround,
+  type Aabb,
+  type Hull,
+} from "../src/sim/collision.ts";
 
 const hull: Hull = { radius: 0.36, height: 1.8 };
 
@@ -95,6 +102,53 @@ describe("swept collision", () => {
       expect(b.vx).toBe(first.vx);
       expect(b.vy).toBe(first.vy);
       expect(b.vz).toBe(first.vz);
+    }
+  });
+});
+
+describe("oriented cube bounds", () => {
+  const out = { x: 0, y: 0, z: 0 };
+
+  test("an unrotated cube keeps its half-extent", () => {
+    orientedCubeExtents(0.28, 0, 0, 0, 1, out);
+    expect(out.x).toBeCloseTo(0.28, 6);
+    expect(out.y).toBeCloseTo(0.28, 6);
+    expect(out.z).toBeCloseTo(0.28, 6);
+  });
+
+  test("a quarter turn maps a cube onto itself", () => {
+    // Worth stating: this is why 90° is a useless test case for the occupancy
+    // bug — the bounds are unchanged.
+    orientedCubeExtents(0.28, 0, Math.SQRT1_2, 0, Math.SQRT1_2, out);
+    expect(out.x).toBeCloseTo(0.28, 6);
+    expect(out.z).toBeCloseTo(0.28, 6);
+  });
+
+  test("45° about Y widens X and Z by √2 and leaves Y alone", () => {
+    const h = Math.PI / 8;
+    orientedCubeExtents(0.28, 0, Math.sin(h), 0, Math.cos(h), out);
+    expect(out.x).toBeCloseTo(0.28 * Math.SQRT2, 5);
+    expect(out.z).toBeCloseTo(0.28 * Math.SQRT2, 5);
+    expect(out.y).toBeCloseTo(0.28, 6);
+  });
+
+  test("never reports bounds smaller than the cube itself", () => {
+    // Anything asking "is the player inside this crate?" relies on these being
+    // conservative; an under-estimate lets a crate go solid on top of someone.
+    for (let i = 0; i < 200; i++) {
+      const a = i * 0.7548776662466927;
+      const b = i * 0.5698402909980532;
+      let x = Math.sin(a) * Math.cos(b);
+      let y = Math.sin(a) * Math.sin(b);
+      let z = Math.cos(a);
+      let w = Math.cos(a * 0.5);
+      const len = Math.hypot(x, y, z, w) || 1;
+      x /= len; y /= len; z /= len; w /= len;
+      orientedCubeExtents(0.28, x, y, z, w, out);
+      expect(out.x).toBeGreaterThanOrEqual(0.28 - 1e-9);
+      expect(out.y).toBeGreaterThanOrEqual(0.28 - 1e-9);
+      expect(out.z).toBeGreaterThanOrEqual(0.28 - 1e-9);
+      expect(out.x).toBeLessThanOrEqual(0.28 * Math.sqrt(3) + 1e-9);
     }
   });
 });

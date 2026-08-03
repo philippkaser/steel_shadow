@@ -40,9 +40,11 @@ import {
   dequantizePitch,
   dequantizeYaw,
   hullFor,
+  orientedCubeExtents,
   readCharacter,
   stepCharacter,
   writeCharacter,
+  type CharacterState,
   type Command,
   type GameWorld,
   type MoveResult,
@@ -61,6 +63,7 @@ const PROP_HALF = PROP.half;
 const SHOVE_IMPULSE = 26;
 const SHOVE_RANGE = 3.2;
 
+const propExtents = { x: 0, y: 0, z: 0 };
 const scratchChar = createCharacterState();
 const scratchCmd: Command = { tick: 0, buttons: 0, moveX: 0, moveY: 0, yaw: 0, pitch: 0 };
 
@@ -279,6 +282,7 @@ export class Room {
 
         if (this.physics !== null) {
           this.pushContactedProps(move);
+          this.pushYieldedProp(scratchChar);
           // Edge-triggered, so holding the key does not fire an impulse a tick.
           const pressed = (scratchCmd.buttons & (1 << BUTTON.Interact)) !== 0;
           const wasPressed = (client.lastButtons & (1 << BUTTON.Interact)) !== 0;
@@ -328,18 +332,31 @@ export class Room {
 
     // A crate that settled around a player must not become a wall they are
     // stuck inside. It goes solid again as soon as they step clear.
+    //
+    // The bounds here MUST be the same oriented ones `rebuildPropBounds` uses.
+    // Testing against the un-rotated half-extent lets a tilted crate be called
+    // solid while its real box overlaps the player, and depenetration then
+    // shoves them out of it.
     const cx = Position.x[eid]!;
     const cy = Position.y[eid]!;
     const cz = Position.z[eid]!;
+    orientedCubeExtents(
+      PROP_HALF,
+      Orientation.x[eid]!,
+      Orientation.y[eid]!,
+      Orientation.z[eid]!,
+      Orientation.w[eid]!,
+      propExtents,
+    );
     for (const client of this.clients.values()) {
       if (!client.authed) continue;
       const e = client.eid;
       const hull = hullFor(MoveState.flags[e]!);
       if (
-        Math.abs(Position.x[e]! - cx) < hull.radius + PROP_HALF &&
-        Math.abs(Position.z[e]! - cz) < hull.radius + PROP_HALF &&
-        Position.y[e]! < cy + PROP_HALF &&
-        Position.y[e]! + hull.height > cy - PROP_HALF
+        Math.abs(Position.x[e]! - cx) < hull.radius + propExtents.x &&
+        Math.abs(Position.z[e]! - cz) < hull.radius + propExtents.z &&
+        Position.y[e]! < cy + propExtents.y &&
+        Position.y[e]! + hull.height > cy - propExtents.y
       ) {
         return false;
       }
@@ -407,6 +424,42 @@ export class Room {
         c.z - c.nz * MOVE.hullRadius,
       );
     }
+  }
+
+  /**
+   * Keep shoving the crate the player is currently leaning on.
+   *
+   * Once a crate yields (see PROP.yieldTicks) the movement step passes straight
+   * through it, so there are no more contacts to drive the push from. Without
+   * this the crate would get exactly one nudge and then coast to a stop while
+   * the player walked through where it used to be. Driving it from the player's
+   * own velocity instead is also what makes a pushed crate keep pace rather
+   * than being launched.
+   */
+  private pushYieldedProp(s: CharacterState): void {
+    const physics = this.physics;
+    if (physics === null) return;
+    if (s.yieldPropEid === 0 || s.yieldTicks === 0) return;
+
+    const speed = Math.sqrt(s.vx * s.vx + s.vz * s.vz);
+    if (speed < PROP.minPushSpeed) return;
+    const dx = s.vx / speed;
+    const dz = s.vz / speed;
+
+    const eid = s.yieldPropEid;
+    physics.pushTowardsSpeed(
+      eid,
+      dx,
+      0,
+      dz,
+      Math.min(speed, PROP.maxPushSpeed),
+      PROP.pushResponse,
+      // At chest height on the near face, so a stack topples rather than
+      // sliding as one block.
+      Position.x[eid]! - dx * PROP_HALF,
+      Math.min(s.y + MOVE.hullHeight * 0.55, Position.y[eid]! + PROP_HALF),
+      Position.z[eid]! - dz * PROP_HALF,
+    );
   }
 
   /**

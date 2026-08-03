@@ -48,7 +48,9 @@ cross-engine determinism that player movement does — which is exactly why play
 movement stays on the swept-AABB solver in `shared/sim/collision.ts`.
 
 Crates are **solid**: they stop you, you can stand on them, and walking into one
-shoves it along at the speed you are pushing. Press `E` to shove the one you are
+shoves it along at the speed you are pushing. Pushing responds in one simulation
+tick (33ms) no matter what your latency is — the client cannot predict where a
+crate ends up, but it predicts that contact makes it yield, which is enough. Press `E` to shove the one you are
 looking at — the impulse lands off-centre, so crates topple rather than slide.
 
 The rule that makes this work over a network is that **a crate is solid only

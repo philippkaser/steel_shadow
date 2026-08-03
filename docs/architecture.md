@@ -933,6 +933,45 @@ link: **zero backwards motion, zero penetration of a solid crate, and client and
 server agreeing to within wire quantisation (3mm)** while walking into crates,
 standing on them and pushing them. `test/netcode-loop.test.ts` holds it there.
 
+### Pushing must be predicted, or it costs a round trip
+
+Making crates solid introduced a second problem, and it is worth stating the
+shape of it because it recurs for every movable thing.
+
+The client cannot predict *where* a shoved crate ends up — that is Rapier
+running on the server. So if the client waits to be told, it stays blocked
+against a crate that has already moved, for a full round trip, and then lurches
+forward. Measured: **167ms of standstill at 66ms RTT, 300ms at 198ms, 533ms at
+396ms** — the stall scales with latency, which is exactly what "laggy" feels
+like.
+
+The fix is to notice that the client cannot predict the *result* but can predict
+the *rule*. "Contact above a threshold makes this crate yield" is a function of
+the command stream, which both sides run. So `stepCharacter` sets a
+`yieldPropEid` on contact and passes through that body for a few ticks, on both
+sides, deriving it identically and sending nothing. The stall becomes **one
+simulation tick, 33ms, at every latency**.
+
+Two details that matter:
+
+- The yield is held open while the hull still overlaps the yielded body, so a
+  crate that stops around a player never re-solidifies and ejects them.
+- The server keeps pushing the yielded crate from the player's own velocity.
+  Once a crate yields there are no more contacts to drive a push from, so
+  without this it would get one nudge and coast to a stop.
+
+This generalises: **predict the rule, not the result.** It is how a client can
+interact with server-owned physics without simulating it.
+
+### One bug worth remembering
+
+`isPropSolid` tested occupancy against the *un-rotated* half-extent while the
+collision bounds used the *oriented* one, which is up to √3 larger. A tilted
+crate could therefore be declared solid while its real box overlapped the
+player, and depenetration then shoved them out of it — the "bumps the player
+back" report. Both now go through `orientedCubeExtents`. If two pieces of code
+answer "where is this thing" differently, one of them is a bug waiting.
+
 **Known artifact, not yet addressed.** Props are snapshot-interpolated at the
 brief's fixed 100ms like every other remote entity, but collision uses the
 newest snapshot. So for the fraction of a second in which a crate settles, the
@@ -941,3 +980,50 @@ of visual overlap, decaying as interpolation catches up. It causes no
 correction, no desync and no snap. Fixing it means either a shorter
 interpolation delay for props specifically, or the adaptive buffer proposed in
 §11.5 — which is still an open question, so neither has been done.
+
+---
+
+## 15. Physics-driven enemies — what will and will not transfer
+
+Asked during M0, worth answering before M3 builds on the wrong assumption.
+
+**Drones are not dynamic rigid bodies.** §3 already settles this: drones use a
+kinematic controller driven by AI, like players. Genuinely dynamic-body enemies
+— ragdolls, a drone tumbling from an explosion — are death and gib animation,
+and the brief puts those in tier-2 client-side cosmetic particles: never
+networked, never authoritative. That part is easy and unchanged.
+
+**The crate trick does not transfer.** Crates are collidable because
+`PROP_STATE.Solid` means "asleep", and asleep means the position cannot change,
+so every client holds it identically however stale their snapshot. A drone is
+never asleep. There is no equivalent flag, so player-vs-drone collision needs a
+different answer. Three options:
+
+1. **Drones are not solid to movement**, only to hitscan (which is already
+   lag-compensated, §4). Cheapest and correct by construction — but you can walk
+   through a drone, which is bad in a game whose fights happen in corridors.
+2. **Server-side rewind for player-vs-drone**, the same tool §4 specifies for
+   hitboxes: resolve a player's movement against the drone's position at the
+   tick that client acknowledged. Both sides then use the same geometry by
+   construction, so prediction stays exact. The cost is the one already accepted
+   for shooting — you can be blocked by where a drone *was*.
+3. **Soft separation**: never block, have the server push players apart. Every
+   push is unpredicted, so every push is a correction. Not recommended.
+
+**Recommendation: (2), with a prerequisite.** I built the rewind for crates and
+measured it before replacing it with the sleep rule — it cut disagreement 4× but
+could not close it, because the client's *reconciliation replay* re-ran old
+commands against current geometry. For drones that gap has to be closed: the
+client must keep per-command collision bounds and replay command K against the
+bounds it was originally predicted with. It already retains 32 snapshots of
+absolute state, so this is an indexing change, not new storage. That work is the
+real cost of solid drones, and it should be scoped into M3 rather than
+discovered there.
+
+**The yield generalises, and is also a design lever.** A drone you walk into can
+yield exactly as a crate does — and unlike a crate, a drone can be *told* to
+step aside, which is AI behaviour rather than netcode. "Enemies give ground when
+shoved" may be the cheapest correct answer of all.
+
+**Open decision:** whether drones are solid to player movement at all. It
+changes the M3 budget and it is a design call, not a technical one.

@@ -176,6 +176,56 @@ describe("the physics playground", () => {
     expect(r.worstSnapBackM).toBe(0);
   }, 30000);
 
+  /**
+   * Pushing has to feel immediate. The client cannot know where a shoved crate
+   * ends up until a snapshot arrives, so if it waits to be told, the player
+   * stands still for a whole round trip and then lurches. Predicting that
+   * contact makes a crate yield — which is a function of the command stream, so
+   * both sides derive it identically — turns that into one simulation tick.
+   *
+   * Measured before the fix: 167ms at 66ms rtt, 300ms at 198ms, 533ms at 396ms.
+   */
+  test("pushing a crate costs one tick, not one round trip", async () => {
+    const physicsWorld = await physics();
+    const cruise = 6.2 / 30; // metres per tick at walking speed
+
+    for (const latency of [1, 3, 6]) {
+      const r = runLoop({
+        ticks: 200,
+        latency,
+        jitter: 2,
+        lossOneIn: 0,
+        clientRateScale: 1,
+        physics: physicsWorld,
+        props: 8,
+        settleTicks: 240,
+        spawn: { x: -5.86, y: 0.05, z: 2.4, yaw: 0 },
+        trace: true,
+      });
+
+      const step: number[] = [];
+      for (let i = 1; i < r.trace.length; i++) {
+        step.push(r.trace[i - 1]!.renderZ - r.trace[i]!.renderZ);
+      }
+      // First tick near the crate where forward progress collapses.
+      let first = -1;
+      for (let i = 5; i < step.length; i++) {
+        if (r.trace[i]!.renderZ < -2.2 && step[i]! < cruise * 0.25) {
+          first = i;
+          break;
+        }
+      }
+      expect(first).toBeGreaterThan(0); // it really did get blocked
+
+      let stall = 0;
+      while (first + stall < step.length && step[first + stall]! < cruise * 0.25) stall++;
+
+      // One tick, and — the point — the same at every latency.
+      expect(stall).toBeLessThanOrEqual(2);
+      expect(r.worstSnapBackM).toBe(0);
+    }
+  }, 40000);
+
   test("a crate can be stood on, at the same height on both sides", async () => {
     const r = runLoop({
       ticks: 150,

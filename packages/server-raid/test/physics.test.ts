@@ -10,6 +10,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { ARCHETYPE, Orientation, Position, computeChangeMask, createEntitySnapshot, quantizePosXZ, quantizePosY, quantizeQuat } from "@steel/shared";
+import { ClientConn } from "../src/net/client.ts";
 import { PhysicsWorld } from "../src/physics.ts";
 import { Room } from "../src/room.ts";
 
@@ -133,4 +134,42 @@ describe("physics props", () => {
     // The budget is ≤5ms at 8 players; the props alone must be well under it.
     expect(r.peakTickMs).toBeLessThan(5);
   }, 30000);
+});
+
+describe("solidity", () => {
+  /**
+   * The occupancy test and the collision bounds must use the SAME extents.
+   * They did not: occupancy used the un-rotated half-extent while collision
+   * used the oriented one, which is up to √3 larger. A tilted crate could
+   * therefore be declared solid while its real box overlapped the player — and
+   * the player was then shoved out of it. That was the "bumps the player back".
+   */
+  test("a tilted crate overlapping the player is not called solid", async () => {
+    const r = await room(1);
+    for (let i = 0; i < 240; i++) r.tick();
+    const eid = r.propEids[0]!;
+
+    // 45° about Y — the worst case for an axis-aligned test. (90° would map the
+    // cube onto itself and prove nothing.) The real bounds reach 0.396 on X/Z;
+    // the un-rotated ones only 0.28.
+    const half = Math.PI / 8; // half of 45°
+    Orientation.x[eid] = 0;
+    Orientation.y[eid] = Math.sin(half);
+    Orientation.z[eid] = 0;
+    Orientation.w[eid] = Math.cos(half);
+
+    // Park a player in the gap between the two bounds: clear of the un-rotated
+    // box (0.36 + 0.28 = 0.64) but inside the oriented one (0.36 + 0.396).
+    const conn = new ClientConn(99, () => {});
+    r.addClient(conn, "occupant");
+    Position.x[conn.eid] = Position.x[eid]! + 0.70;
+    Position.y[conn.eid] = Position.y[eid]!;
+    Position.z[conn.eid] = Position.z[eid]!;
+
+    expect(r.isPropSolid(eid)).toBe(false);
+
+    // Step well clear and it becomes solid again.
+    Position.x[conn.eid] = Position.x[eid]! + 3;
+    expect(r.isPropSolid(eid)).toBe(true);
+  }, 20000);
 });

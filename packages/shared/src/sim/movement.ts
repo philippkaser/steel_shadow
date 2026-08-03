@@ -12,9 +12,20 @@
  *  - iteration order over world geometry is stable (see sim/collision.ts)
  */
 
-import { BUTTON, MOVE, STATE, TICK_DT, WORLD_MAX_XZ, WORLD_MAX_Y, WORLD_MIN_XZ, WORLD_MIN_Y } from "./constants.ts";
+import {
+  BUTTON,
+  MOVE,
+  PROP,
+  STATE,
+  TICK_DT,
+  WORLD_MAX_XZ,
+  WORLD_MAX_Y,
+  WORLD_MIN_XZ,
+  WORLD_MIN_Y,
+} from "./constants.ts";
 import {
   moveAndSlide,
+  overlapsId,
   probeGround,
   type Aabb,
   type CollisionWorld,
@@ -56,10 +67,32 @@ export interface CharacterState {
   flags: number;
   /** Ticks since leaving the ground, for coyote-time jumps. */
   coyoteTicks: number;
+  /**
+   * The one dynamic body currently being pushed out of the way, or 0.
+   *
+   * This is simulation state, not a rendering nicety: it is derived from the
+   * command stream, so replaying commands reproduces it exactly and both sides
+   * arrive at the same answer. See PROP.yieldTicks.
+   */
+  yieldPropEid: number;
+  yieldTicks: number;
 }
 
 export function createCharacterState(x = 0, y = 0, z = 0): CharacterState {
-  return { x, y, z, vx: 0, vy: 0, vz: 0, yaw: 0, pitch: 0, flags: 0, coyoteTicks: 0 };
+  return {
+    x,
+    y,
+    z,
+    vx: 0,
+    vy: 0,
+    vz: 0,
+    yaw: 0,
+    pitch: 0,
+    flags: 0,
+    coyoteTicks: 0,
+    yieldPropEid: 0,
+    yieldTicks: 0,
+  };
 }
 
 export function copyCharacterState(src: CharacterState, dst: CharacterState): CharacterState {
@@ -73,6 +106,8 @@ export function copyCharacterState(src: CharacterState, dst: CharacterState): Ch
   dst.pitch = src.pitch;
   dst.flags = src.flags;
   dst.coyoteTicks = src.coyoteTicks;
+  dst.yieldPropEid = src.yieldPropEid;
+  dst.yieldTicks = src.yieldTicks;
   return dst;
 }
 
@@ -237,7 +272,15 @@ export function stepCharacter(
   }
 
   const hull = hullFor(s.flags);
-  const r = moveAndSlide(s.x, s.y, s.z, s.vx, s.vy, s.vz, dt, hull, world);
+
+  // A crate we are already leaning on is passed through. The client cannot
+  // predict WHERE the crate goes, but it can predict THAT it gets out of the
+  // way, because contact is a function of the command stream both sides run.
+  // Without this the client stays blocked for a full round trip while the
+  // server has already shoved the crate — felt as a stick, then a lurch.
+  const ignoreId = s.yieldTicks > 0 ? s.yieldPropEid : 0;
+
+  const r = moveAndSlide(s.x, s.y, s.z, s.vx, s.vy, s.vz, dt, hull, world, ignoreId);
   s.x = r.x;
   s.y = r.y;
   s.z = r.z;
@@ -249,7 +292,7 @@ export function stepCharacter(
   // happened to touch — otherwise brushing a wall while falling reads as ground.
   const onGround =
     (r.grounded && s.vy <= 0) ||
-    (s.vy <= 0 && probeGround(s.x, s.y, s.z, MOVE.groundProbe, hull, world));
+    (s.vy <= 0 && probeGround(s.x, s.y, s.z, MOVE.groundProbe, hull, world, ignoreId));
   if (onGround) {
     s.flags |= STATE.Grounded;
     s.coyoteTicks = 0;
@@ -260,5 +303,41 @@ export function stepCharacter(
   }
 
   clampToWorld(s);
+  updateYield(s, r, hull, world);
   return r;
+}
+
+/**
+ * Decide which dynamic body, if any, is being pushed out of the way next tick.
+ *
+ * Pure function of the state and this step's contacts, so prediction and
+ * authority agree without anything crossing the wire. Two ways to hold a yield
+ * open: running into the thing, and still being inside it — the second matters
+ * because a crate that has stopped around the player must not suddenly become
+ * a wall and eject them.
+ */
+function updateYield(
+  s: CharacterState,
+  r: MoveResult,
+  hull: Hull,
+  world: CollisionWorld,
+): void {
+  if (s.yieldTicks > 0) s.yieldTicks--;
+
+  for (let i = 0; i < r.contactCount; i++) {
+    const c = r.contacts[i]!;
+    if (c.id === 0) continue; // immovable world geometry
+    if (c.ny > PROP.maxPushNormalY) continue; // stood on, not walked into
+    if (c.impactSpeed < PROP.minPushSpeed) continue; // a graze
+    s.yieldPropEid = c.id;
+    s.yieldTicks = PROP.yieldTicks;
+  }
+
+  // Still overlapping what we yielded? Keep passing through it until we are
+  // clear, or the next step would shove us out of it.
+  if (s.yieldPropEid !== 0 && overlapsId(s.x, s.y, s.z, hull, world, s.yieldPropEid)) {
+    if (s.yieldTicks < 1) s.yieldTicks = 1;
+  }
+
+  if (s.yieldTicks === 0) s.yieldPropEid = 0;
 }

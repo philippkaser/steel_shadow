@@ -139,6 +139,13 @@ These are the ones that get violated by accident. Several should be CI checks
 - **Anything the player collides against must be identical on both sides.** If a
   thing's position can differ between client and server, it cannot be solid.
   Replicate a flag saying when it is safe rather than inferring it locally.
+- **Predict the rule, not the result.** The client cannot know where a shoved
+  crate ends up, but it can know that contact makes it yield — that is a
+  function of the command stream, so both sides derive it and nothing goes on
+  the wire. Waiting to be told costs a full round trip of standing still.
+- **Two pieces of code answering "where is this thing" differently is a bug.**
+  Occupancy tested un-rotated bounds while collision used oriented ones, so a
+  tilted crate went solid on top of the player and ejected them.
 
 ---
 
