@@ -38,6 +38,15 @@ export interface LocalRenderState {
   /** Current camera FOV, degrees, lerping between hip and ADS. */
   fov: number;
   reloading: boolean;
+  /**
+   * The weapon's current random-cone half-angle, degrees.
+   *
+   * Published by the loop from the predicted weapon so the crosshair can open
+   * with it. The HUD must never recompute this: `currentCone` is a sim rule,
+   * and a second copy of a sim rule in the view layer is how the crosshair ends
+   * up lying about where the bullet goes.
+   */
+  coneDeg: number;
   /** `performance.now()` of the last empty trigger pull, for the click. */
   dryFireAt: number;
 }
@@ -92,12 +101,26 @@ export const gameState = {
     ads: false,
     fov: 90,
     reloading: false,
+    coneDeg: 0,
     dryFireAt: 0,
   } as LocalRenderState,
   /** Owned by the interpolator; the render layer only reads it. */
   remotes: new Map<number, RemoteRenderState>() as ReadonlyMap<number, RemoteRenderState>,
   /** Transient combat effects. Owned by the loop; the render layer only reads. */
   effects: effects as Effects,
+  /**
+   * Viewmodel kick, in view space. Written by the loop from `feel/recoil.ts`,
+   * read by the render layer. Plain numbers rather than the `ViewmodelKick`
+   * object so the render layer never reaches into a feel system's internals.
+   */
+  viewmodel: {
+    offsetX: 0,
+    offsetY: 0,
+    offsetZ: 0,
+    rotX: 0,
+    rotY: 0,
+    rotZ: 0,
+  },
   net: {
     rttMs: 0,
     snapshotHz: 0,

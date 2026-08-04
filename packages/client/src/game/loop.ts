@@ -27,6 +27,7 @@ import {
   PROP_STATE,
   RELOAD_PHASE,
   STATE,
+  currentCone,
   TICK_DT,
   TICK_MS,
   dequantizePosXZ,
@@ -58,6 +59,7 @@ import { effects } from "./effects.ts";
 import { InputSampler } from "./input.ts";
 import { gameState } from "./state.ts";
 
+const RAD_TO_DEG = 57.29577951308232;
 const quatScratch = { x: 0, y: 0, z: 0, w: 1 };
 const lookDelta = { pitch: 0, yaw: 0 };
 
@@ -482,6 +484,21 @@ export class GameClient {
     local.shakeYaw = this.shake.yaw;
     local.shakeRoll = this.shake.roll;
     local.ads = (b.flags & STATE.Ads) !== 0;
+    local.coneDeg =
+      currentCone(
+        M1_WEAPON,
+        this.prediction.weapon,
+        b.flags,
+        Math.sqrt(b.vx * b.vx + b.vz * b.vz),
+      ) * RAD_TO_DEG;
+
+    const vm = gameState.viewmodel;
+    vm.offsetX = this.viewmodelKick.offsetX;
+    vm.offsetY = this.viewmodelKick.offsetY;
+    vm.offsetZ = this.viewmodelKick.offsetZ;
+    vm.rotX = this.viewmodelKick.rotX;
+    vm.rotY = this.viewmodelKick.rotY;
+    vm.rotZ = this.viewmodelKick.rotZ;
 
     const wantFov = local.ads ? feel.view.fovAds : feel.view.fovHip;
     const fovStep = feel.view.fovLerpPerSec * dt;

@@ -15,11 +15,13 @@ import {
   RejectReason,
   TICK_HZ,
   readHello,
+  overrideWeapon,
   readInput,
   writePong,
   writeReject,
   writeWelcome,
   type InputPacket,
+  type WeaponOverrides,
 } from "@steel/shared";
 import { ClientConn } from "./net/client.ts";
 import { PhysicsWorld } from "./physics.ts";
@@ -32,6 +34,22 @@ const SEED = Number(process.env.STEEL_SEED ?? 1);
 const PROP_COUNT = Number(process.env.STEEL_PROPS ?? 24);
 /** M1 target practice. Set to 0 for an empty room. */
 const DRONE_COUNT = Number(process.env.STEEL_DRONES ?? 3);
+/**
+ * Feel-lab endpoint.
+ *
+ * The lab has to move the AUTHORITATIVE weapon numbers, not just the ones the
+ * client predicts with — otherwise every slider produces reconciliation
+ * corrections and the lab measures its own desync instead of the gun. This is
+ * the only write path into sim config and it is off unless asked for.
+ */
+const FEEL_LAB = process.env.STEEL_FEEL_LAB === "1";
+
+/** Dev-only, and only reachable when FEEL_LAB is on. See the /dev/feel route. */
+const CORS = {
+  "access-control-allow-origin": "*",
+  "access-control-allow-methods": "POST, OPTIONS",
+  "access-control-allow-headers": "content-type",
+} as const;
 
 // Rapier is wasm: it has to be initialised before the room can build its
 // static geometry. This is the only await on the server's startup path.
@@ -65,6 +83,25 @@ const server = Bun.serve<SocketData>({
         lastTickMs: Number(room.lastTickMs.toFixed(3)),
         peakTickMs: Number(room.peakTickMs.toFixed(3)),
       });
+    }
+    if (url.pathname === "/dev/feel") {
+      if (!FEEL_LAB) return new Response("feel lab disabled", { status: 404 });
+      // The client dev server is on :3000 and this is on :8080, so the lab's
+      // push is a cross-origin request and the browser preflights it. Wide-open
+      // CORS is fine here and nowhere else: the endpoint only exists when
+      // STEEL_FEEL_LAB=1, which is never true in a deployed build.
+      if (req.method === "OPTIONS") return new Response(null, { status: 204, headers: CORS });
+      if (req.method !== "POST") return new Response("POST only", { status: 405, headers: CORS });
+      return req
+        .json()
+        .then((patch) => {
+          const cfg = overrideWeapon("vk9", patch as WeaponOverrides);
+          console.log(`[raid] feel lab: vk9 now ${cfg.rpm} RPM, ${cfg.damage} dmg`);
+          return Response.json({ ok: true, rpm: cfg.rpm, damage: cfg.damage }, { headers: CORS });
+        })
+        .catch((e: unknown) =>
+          Response.json({ ok: false, error: String(e) }, { status: 400, headers: CORS }),
+        );
     }
     if (url.pathname === "/ws") {
       const clientId = nextClientId++;

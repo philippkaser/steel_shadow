@@ -10,11 +10,21 @@
  *
  * The worst case modelled here is the brief's raid: 8 players, 20 drones, every
  * one of them moving, no AoI culling saving us anything.
+ *
+ * M1 added a SECOND traffic source that the §5.3 projection did not model:
+ * `S_EVENT_BATCH`. Gunfire is not state, it is an event, and it is broadcast —
+ * every round anyone fires costs every other client a SHOT_FIRED and an IMPACT.
+ * At 680 RPM that is 11.3 rounds per second per shooter, and with eight people
+ * holding the trigger it is the difference between 2.2× headroom and 1.8×. It
+ * is measured here rather than assumed, because "events are small" is exactly
+ * the kind of thing that is true until eight people are in a corridor.
  */
 
 import {
   CHANGE,
+  EVENT_BATCH_HEADER_BYTES,
   LOCAL_BLOCK_BYTES,
+  M1_WEAPON,
   SNAPSHOT_HEADER_BYTES,
   TICK_HZ,
   entityRecordBytes,
@@ -38,10 +48,37 @@ interface Scenario {
   droneRateHz: number;
   /** Physics props simultaneously awake. A sleeping prop costs nothing. */
   activeProps?: number;
+  /** How many of the remote players are firing continuously. */
+  shooters?: number;
+}
+
+/**
+ * Event payload sizes, from the layouts in shared/protocol/events.ts, plus the
+ * 2-byte `{type, len}` prefix each one carries inside a batch.
+ */
+const SHOT_FIRED_BYTES = 17 + 2;
+const IMPACT_BYTES = 12 + 2;
+
+/** Bytes per second of event traffic a client receives from `shooters` others. */
+function eventBytesPerSec(shooters: number): number {
+  if (shooters <= 0) return 0;
+  const roundsPerSec = M1_WEAPON.rpm / 60;
+  // One SHOT_FIRED and one IMPACT per round, from every shooter but yourself.
+  const perShooter = roundsPerSec * (SHOT_FIRED_BYTES + IMPACT_BYTES);
+  // Batches are coalesced: at most one per tick, so the header is paid per tick
+  // rather than per event. That coalescing is worth 240 B/s on its own.
+  return shooters * perShooter + EVENT_BATCH_HEADER_BYTES * TICK_HZ + PER_PACKET_OVERHEAD_BYTES * TICK_HZ;
 }
 
 const scenarios: Scenario[] = [
   { name: "brief worst case (8p, 20 drones, all near)", remotePlayers: 7, drones: 20, droneRateHz: 30 },
+  {
+    name: "M1: everyone firing (8p, 20 drones, 7 shooters)",
+    remotePlayers: 7,
+    drones: 20,
+    droneRateHz: 30,
+    shooters: 7,
+  },
   { name: "with drone rate limiting (far drones @10Hz)", remotePlayers: 7, drones: 20, droneRateHz: 10 },
   { name: "stress: 40 drones, no rate limit", remotePlayers: 7, drones: 40, droneRateHz: 30 },
   {
@@ -89,15 +126,18 @@ for (const s of scenarios) {
     s.drones * MOVING_BYTES * droneShare +
     (s.activeProps ?? 0) * PROP_BYTES;
 
-  const kbPerSec = ((perTick + PER_PACKET_OVERHEAD_BYTES) * TICK_HZ) / 1024;
+  const snapshotKb = ((perTick + PER_PACKET_OVERHEAD_BYTES) * TICK_HZ) / 1024;
+  const eventKb = eventBytesPerSec(s.shooters ?? 0) / 1024;
+  const kbPerSec = snapshotKb + eventKb;
   const headroom = BUDGET_KB_PER_SEC / kbPerSec;
   const ok = kbPerSec <= BUDGET_KB_PER_SEC;
   if (!ok) failed = true;
 
   console.log(`  ${ok ? "✓" : "✗"} ${s.name}`);
   console.log(
-    `      ${perTick.toFixed(0)} B/tick → ${kbPerSec.toFixed(1)} KB/s ` +
-      `(budget ${BUDGET_KB_PER_SEC}, headroom ${headroom.toFixed(2)}×)`,
+    `      ${perTick.toFixed(0)} B/tick → ${snapshotKb.toFixed(1)} KB/s snapshots` +
+      (eventKb > 0 ? ` + ${eventKb.toFixed(1)} KB/s events` : "") +
+      ` = ${kbPerSec.toFixed(1)} KB/s (budget ${BUDGET_KB_PER_SEC}, headroom ${headroom.toFixed(2)}×)`,
   );
 }
 

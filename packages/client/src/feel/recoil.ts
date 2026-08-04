@@ -177,18 +177,30 @@ export class ViewmodelKick {
     this.targetRotX += v.vmKickRotDeg * DEG;
   }
 
+  /**
+   * `vmRisePerSec` and `vmReturnPerSec` are APPROACH RATES (1/s), not
+   * velocities.
+   *
+   * The camera's equivalents are absolute degrees per second, because "the
+   * crosshair climbs at N deg/s" is how recoil is reasoned about. A viewmodel
+   * offset is 5 cm, so an absolute rate would have to be a number nobody can
+   * picture — and picking one turns into a magic multiplier bolted onto the
+   * config value, which is exactly what CLAUDE.md forbids. A fractional rate
+   * makes both halves of the spring dimensionless and leaves the config
+   * numbers meaning one thing each.
+   */
   update(dt: number, lookDeltaPitch: number, lookDeltaYaw: number): void {
     const v = feel.view;
 
-    const back = v.vmReturnPerSec * dt;
-    this.targetZ = approach(this.targetZ, 0, back * 0.35);
-    this.targetY = approach(this.targetY, 0, back * 0.35);
-    this.targetRotX = approach(this.targetRotX, 0, back * 0.35);
+    const back = Math.min(1, v.vmReturnPerSec * dt);
+    this.targetZ += (0 - this.targetZ) * back;
+    this.targetY += (0 - this.targetY) * back;
+    this.targetRotX += (0 - this.targetRotX) * back;
 
-    const rise = v.vmRisePerSec * dt;
-    this.offsetZ = approach(this.offsetZ, this.targetZ, rise * 0.05);
-    this.offsetY = approach(this.offsetY, this.targetY, rise * 0.05);
-    this.rotX = approach(this.rotX, this.targetRotX, rise * 0.05);
+    const rise = Math.min(1, v.vmRisePerSec * dt);
+    this.offsetZ += (this.targetZ - this.offsetZ) * rise;
+    this.offsetY += (this.targetY - this.offsetY) * rise;
+    this.rotX += (this.targetRotX - this.rotX) * rise;
 
     // Sway lags the turn, so the gun trails behind a fast flick and settles.
     const rate = dt > 0 ? 1 / dt : 0;

@@ -190,7 +190,15 @@ function parseFireMode(what: string, v: unknown): FireMode {
   return fail(what, `unknown fireMode "${s}" — adding one is a sim change, see architecture §8`);
 }
 
-function parseWeapon(key: string, raw: unknown): WeaponConfig {
+/**
+ * Parse one weapon JSON into a validated config.
+ *
+ * Exported because it is the mechanism architecture §8's promise rests on, and
+ * `content.test.ts` proves the promise by putting a weapon object the code has
+ * never seen through this function and firing it. A claim about modularity that
+ * cannot be executed is not a claim.
+ */
+export function parseWeaponConfig(key: string, raw: unknown): WeaponConfig {
   const w = obj(key, raw, "root");
   const damage = obj(key, w.damage, "damage");
   const reload = obj(key, w.reloadTicks, "reloadTicks");
@@ -321,7 +329,7 @@ function build<T extends { id: number; key: string }>(
   return { byKey, byId, all };
 }
 
-const weapons = build(RAW_WEAPONS, parseWeapon);
+const weapons = build(RAW_WEAPONS, parseWeaponConfig);
 const enemies = build(RAW_ENEMIES, parseEnemy);
 
 export const ALL_WEAPONS: readonly WeaponConfig[] = weapons.all;
@@ -379,4 +387,60 @@ export function reloadTicks(cfg: WeaponConfig, ammoInMag: number): number {
 /** Milliseconds, for anything that reports in time rather than ticks. */
 export function ticksToMs(ticks: number): number {
   return ticks * TICK_MS;
+}
+
+/**
+ * Overwrite a weapon's tunable numbers in place. **Dev only.**
+ *
+ * The feel lab needs to move rate of fire, cone and recoil and see the result
+ * without a restart, and it has to move them on the SERVER too — a sim number
+ * changed on the client alone does not change the game, it changes what the
+ * client PREDICTS, which shows up as reconciliation corrections and makes the
+ * lab measure its own desync instead of the gun.
+ *
+ * So this exists, it mutates the shared config through a cast, and the raid
+ * server exposes it behind `STEEL_FEEL_LAB=1` and nowhere else.
+ *
+ * Derived values are recomputed here rather than by the caller: `fireIntervalQ8`
+ * is a function of `rpm`, and a lab that set one without the other would
+ * produce a weapon whose displayed rate of fire and actual rate of fire
+ * disagree — which is the single most confusing thing a tuning tool can do.
+ */
+export interface WeaponOverrides {
+  rpm?: number;
+  damage?: number;
+  magazine?: number;
+  reloadTacticalTicks?: number;
+  reloadEmptyTicks?: number;
+  adsTicks?: number;
+  sprayResetTicks?: number;
+  coneHipDeg?: number;
+  coneAdsDeg?: number;
+  bloomPerShotDeg?: number;
+  bloomDecayDegPerSec?: number;
+}
+
+export function overrideWeapon(key: string, patch: WeaponOverrides): WeaponConfig {
+  const cfg = weaponByKey(key) as {
+    -readonly [K in keyof WeaponConfig]: WeaponConfig[K];
+  };
+  if (patch.rpm !== undefined && patch.rpm > 0) {
+    cfg.rpm = patch.rpm;
+    cfg.fireIntervalQ8 = Math.max(1, Math.round(((TICK_HZ * 60) / patch.rpm) * 256));
+  }
+  if (patch.damage !== undefined) cfg.damage = patch.damage;
+  if (patch.magazine !== undefined) cfg.magazine = patch.magazine;
+  if (patch.reloadTacticalTicks !== undefined) cfg.reloadTacticalTicks = patch.reloadTacticalTicks;
+  if (patch.reloadEmptyTicks !== undefined) cfg.reloadEmptyTicks = patch.reloadEmptyTicks;
+  if (patch.adsTicks !== undefined) cfg.adsTicks = patch.adsTicks;
+  if (patch.sprayResetTicks !== undefined) cfg.sprayResetTicks = patch.sprayResetTicks;
+
+  const cone = cfg.cone as { -readonly [K in keyof ConeConfig]: ConeConfig[K] };
+  if (patch.coneHipDeg !== undefined) cone.hipBase = patch.coneHipDeg * DEG_TO_RAD;
+  if (patch.coneAdsDeg !== undefined) cone.adsBase = patch.coneAdsDeg * DEG_TO_RAD;
+  if (patch.bloomPerShotDeg !== undefined) cone.bloomPerShot = patch.bloomPerShotDeg * DEG_TO_RAD;
+  if (patch.bloomDecayDegPerSec !== undefined) {
+    cone.decayPerSec = patch.bloomDecayDegPerSec * DEG_TO_RAD;
+  }
+  return cfg as WeaponConfig;
 }

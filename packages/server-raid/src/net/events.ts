@@ -58,7 +58,14 @@ export class EventQueue {
   private nextSeq = 0;
   private readonly pending: PendingEvent[] = [];
   private readonly pool: PendingEvent[] = [];
-  private readonly scratch = new BinaryWriter(MAX_EVENT_PAYLOAD);
+  /**
+   * Deliberately larger than `MAX_EVENT_PAYLOAD`.
+   *
+   * An over-long payload must fail in `commit`, which names the event type,
+   * rather than as a bare `RangeError` from the DataView halfway through
+   * encoding. The check is the point; the headroom just makes it reachable.
+   */
+  private readonly scratch = new BinaryWriter(MAX_EVENT_PAYLOAD * 2);
 
   /** Highest contiguous sequence the client has confirmed. */
   private ackedSeq = -1;
@@ -155,8 +162,7 @@ export class EventQueue {
     });
     for (let i = 0; i < count; i++) {
       const e = this.pending[first + i]!;
-      w.u8(e.type).u8(e.length);
-      for (let b = 0; b < e.length; b++) w.u8(e.bytes[b]!);
+      w.u8(e.type).u8(e.length).raw(e.bytes.subarray(0, e.length));
       e.lastSentTick = serverTick;
     }
     return true;

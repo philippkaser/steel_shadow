@@ -65,6 +65,13 @@ export interface ReconcileStats {
   worstErrorM: number;
   replayedCommands: number;
   /**
+   * Times the server's magazine disagreed with what we predicted for that tick.
+   *
+   * Should be 0 on a healthy connection. Anything sustained means commands are
+   * being lost on the way up, and it is felt as rounds that do not come out.
+   */
+  ammoCorrections: number;
+  /**
    * Times we threw our prediction away and took the server's state wholesale,
    * because the acked tick was not in our history. Should be 1 (the join) for a
    * whole session. Anything more means the input pipeline is broken somewhere,
@@ -86,6 +93,8 @@ const scratchCmd: Command = {
 /** Shots one predicted tick may produce. Matches MAX_SHOTS_PER_TICK in the sim. */
 const shotBuffer: FiredShot[] = Array.from({ length: 4 }, createFiredShot);
 const weaponResult: WeaponStepResult = createWeaponStepResult();
+/** Holds the acked tick's weapon state across the history trim. */
+const weaponAtAckScratch: WeaponState = createWeaponState();
 
 /**
  * What the client does with a locally-predicted shot.
@@ -144,6 +153,7 @@ export class Prediction {
     lastErrorM: 0,
     worstErrorM: 0,
     replayedCommands: 0,
+    ammoCorrections: 0,
     adoptions: 0,
   };
 
@@ -251,7 +261,6 @@ export class Prediction {
     // stutter, and `test/netcode-loop.test.ts` exists to keep it fixed.
     if (ackedTick <= this.lastAckedTick) return;
     this.lastAckedTick = ackedTick;
-    this.adoptAmmo(block);
 
     const sx = dequantizePosXZ(block.qx);
     const sy = dequantizePosY(block.qy);
@@ -267,6 +276,7 @@ export class Prediction {
     }
 
     let error = Number.POSITIVE_INFINITY;
+    let ammoDiverged = false;
     if (idx !== -1) {
       const predicted = this.history[idx]!.state;
       const dx = sx - predicted.x;
@@ -275,11 +285,32 @@ export class Prediction {
       error = Math.sqrt(dx * dx + dy * dy + dz * dz);
       this.stats.lastErrorM = error;
       if (error > this.stats.worstErrorM) this.stats.worstErrorM = error;
+
+      // Ammo is compared against what we predicted FOR THAT TICK, not against
+      // what we hold now. The two are different by every round fired since,
+      // and treating the ack's magazine as current hands the player those
+      // rounds back — a burst that should have run dry keeps going, and the
+      // divergence compounds for the rest of the raid.
+      // Only when a weapon is actually equipped. A client that has not been
+      // told what it is holding has no opinion about ammo, and comparing its
+      // zeroed magazine against the server's would force a correction — and
+      // therefore a position adopt — on every single tick.
+      if (this.weaponConfig !== null) {
+        const predictedWeapon = this.history[idx]!.weapon;
+        ammoDiverged =
+          predictedWeapon.ammoMag !== block.ammoMag ||
+          predictedWeapon.ammoReserve !== block.ammoReserve;
+        if (ammoDiverged) this.stats.ammoCorrections++;
+      }
     } else {
       // Nothing to compare against — we just joined, or a stall left the server
       // acking a tick we no longer hold. Take the server's word for it.
       this.stats.adoptions++;
     }
+
+    // Snapshot the acked tick's weapon before the history is trimmed — the
+    // replay needs somewhere to start from.
+    const weaponAtAck = idx !== -1 ? copyWeaponState(this.history[idx]!.weapon, weaponAtAckScratch) : null;
 
     // Retire only what the server has actually consumed. Commands NEWER than
     // the ack are still in flight and must survive: dropping them means the
@@ -290,8 +321,8 @@ export class Prediction {
     while (retire < this.history.length && this.history[retire]!.tick <= ackedTick) retire++;
     this.history.splice(0, retire);
 
-    if (idx !== -1 && error <= CORRECTION_THRESHOLD_M) return;
-    if (idx !== -1) this.stats.corrections++;
+    if (idx !== -1 && error <= CORRECTION_THRESHOLD_M && !ammoDiverged) return;
+    if (idx !== -1 && error > CORRECTION_THRESHOLD_M) this.stats.corrections++;
 
     // Remember where we were rendering, so the correction can be absorbed
     // visually instead of teleporting the camera.
@@ -299,7 +330,10 @@ export class Prediction {
     const beforeY = this.state.y;
     const beforeZ = this.state.z;
 
+    // The weapon rewinds with the position. `idx` has already been retired
+    // from the history above, so the snapshot of it is taken before the splice.
     this.adoptServerState(block, sx, sy, sz);
+    this.adoptWeapon(block, weaponAtAck);
 
     // Replay every command the server has not consumed yet. The weapon replays
     // with it: a burst that spanned the correction must come out with the same
@@ -346,18 +380,22 @@ export class Prediction {
   }
 
   /**
-   * Take the server's word on ammo.
+   * Take the server's word on ammo, at the acked tick.
    *
    * Ammo is the one part of weapon state that CAN legitimately diverge: the
-   * server refuses a shot the client predicted (fired while the server had us
-   * dead, or a command it never received), and after that the two magazines
-   * disagree forever. Everything else — fire credit, spray index, bloom — is a
-   * pure function of the command stream and needs no correction. Adopting on
-   * every fresh ack costs two assignments and removes a class of "I had three
-   * rounds left" complaint.
+   * server refuses a shot the client predicted, because a command never
+   * arrived or because it had us dead at the time. Everything else — fire
+   * credit, spray index, bloom — is a pure function of the command stream and
+   * needs no correction.
+   *
+   * Crucially this rewinds the whole weapon to the acked tick and lets the
+   * replay below carry it forward again, exactly as it does for position.
+   * Assigning the server's magazine to the CURRENT state instead would credit
+   * the player with every round fired in the intervening latency.
    */
-  private adoptAmmo(block: LocalBlock): void {
+  private adoptWeapon(block: LocalBlock, atTick: WeaponState | null): void {
     if (this.weaponConfig === null) return;
+    if (atTick !== null) copyWeaponState(atTick, this.weapon);
     this.weapon.ammoMag = block.ammoMag;
     this.weapon.ammoReserve = block.ammoReserve;
   }

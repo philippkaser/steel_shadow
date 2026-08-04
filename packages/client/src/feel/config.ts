@@ -55,6 +55,14 @@ export interface ViewFeel {
   vmKickBack: number;
   vmKickUp: number;
   vmKickRotDeg: number;
+  /**
+   * Approach rates, 1/s — NOT velocities, unlike the camera's deg/s above.
+   *
+   * A viewmodel offset is a few centimetres, so an absolute rate would be a
+   * number with no intuition attached, and supplying one means multiplying it
+   * by a constant somewhere in the spring. That constant would be a hardcoded
+   * feel number, which is the thing this file exists to prevent.
+   */
   vmRisePerSec: number;
   vmReturnPerSec: number;
   /** Positional sway from look movement, metres per rad/s. */

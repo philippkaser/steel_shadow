@@ -70,16 +70,35 @@ export interface HitboxConfig {
 }
 
 /**
- * Standing humanoid. Numbers are metres from the feet, against `MOVE.hullHeight`
- * of 1.8: legs to mid-thigh, torso to the collarbone, head a sphere on top.
+ * Standing humanoid. Metres from the feet, against `MOVE.hullHeight` of 1.8.
+ *
+ * ── The capsule-cap trap ─────────────────────────────────────────────────────
+ *
+ * A capsule is a segment SWEPT by its radius, so it extends `radius` beyond
+ * each endpoint as a hemisphere. The first version of this table put the torso
+ * segment at y0.86–1.50 with radius 0.26 and the head sphere at 1.62 with
+ * radius 0.135 — which reads correctly and is completely broken: the torso's
+ * upper cap reaches y=1.76, entirely swallowing a head that only reaches 1.755,
+ * and it is twice as wide. A horizontal shot at head height enters the torso
+ * cap 10 cm nearer than the head sphere, so the head was UNHITTABLE from the
+ * front and every headshot silently registered as a body shot.
+ *
+ * Nothing about that is visible by reading the numbers; it needed a ray. The
+ * torso segment therefore stops at the sternum, not the collarbone, and
+ * `hitbox.test.ts` asserts by construction that each zone is reachable.
  */
 export const HUMANOID_STD: HitboxConfig = {
   name: "humanoid_std",
   referenceHeight: MOVE.hullHeight,
   zones: [
-    { y0: 1.62, y1: 1.62, radius: 0.135, damageMult: 2.1, present: true },
-    { y0: 0.86, y1: 1.5, radius: 0.26, damageMult: 1.0, present: true },
-    { y0: 0.1, y1: 0.86, radius: 0.2, damageMult: 0.75, present: true },
+    // Head: 1.53–1.80, clear of the torso cap above y=1.555.
+    { y0: 1.665, y1: 1.665, radius: 0.135, damageMult: 2.1, present: true },
+    // Torso: segment to the sternum; the cap does the collarbone.
+    { y0: 0.84, y1: 1.3, radius: 0.255, damageMult: 1.0, present: true },
+    // y0 is 0.20, not 0.10: the entity origin is at the FEET, and a capsule
+    // reaches `radius` below its start, so 0.10 would put the volume 9 cm
+    // underground.
+    { y0: 0.2, y1: 0.84, radius: 0.19, damageMult: 0.75, present: true },
   ],
 };
 
@@ -91,10 +110,13 @@ export const HUMANOID_STD: HitboxConfig = {
  */
 export const DRONE_STD: HitboxConfig = {
   name: "drone_std",
-  referenceHeight: 0.8,
+  referenceHeight: 0.9,
   zones: [
-    { y0: 0.44, y1: 0.44, radius: 0.11, damageMult: 3.0, present: true },
-    { y0: 0.24, y1: 0.6, radius: 0.3, damageMult: 1.0, present: true },
+    // Core: 0.61–0.87, sitting proud of the chassis cap at 0.66. Same trap as
+    // the humanoid head, and it bites harder here because the whole design of
+    // the enemy is that the crit zone is small and exposed.
+    { y0: 0.74, y1: 0.74, radius: 0.13, damageMult: 3.0, present: true },
+    { y0: 0.26, y1: 0.42, radius: 0.24, damageMult: 1.0, present: true },
     { y0: 0, y1: 0, radius: 0, damageMult: 0, present: false },
   ],
 };

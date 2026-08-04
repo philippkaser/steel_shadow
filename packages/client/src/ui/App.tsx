@@ -3,6 +3,8 @@ import { useEffect, useRef, useState } from "react";
 import { GameClient } from "../game/loop.ts";
 import { gameState } from "../game/state.ts";
 import { Scene } from "../render/Scene.tsx";
+import { FeelLab } from "./FeelLab.tsx";
+import { CombatHud } from "./hud/CombatHud.tsx";
 import { NetHud } from "./hud/NetHud.tsx";
 
 const RAID_URL =
@@ -11,6 +13,12 @@ const RAID_URL =
 
 /** Dev-only outgoing input loss, so packet loss is a routine case, not a surprise. */
 const INPUT_LOSS = Number(new URLSearchParams(location.search).get("loss") ?? "0.02");
+
+/** `?lab=1` opens the feel lab. See ui/FeelLab.tsx. */
+const FEEL_LAB = new URLSearchParams(location.search).get("lab") === "1";
+
+/** The raid server's HTTP origin, for /health and the feel-lab endpoint. */
+const RAID_HTTP = RAID_URL.replace(/^ws/, "http").replace(/\/ws$/, "");
 
 function randomName(): string {
   const saved = localStorage.getItem("steel.name");
@@ -63,6 +71,8 @@ export function App() {
         // No TAA, no antialias: this is pixel art's frame budget, and the
         // dithered low-res composite arrives in M2.
         gl={{ antialias: false, powerPreference: "high-performance" }}
+        // FOV is driven per frame by the ADS lerp in useGameFrame; this is only
+        // the value the camera is constructed with.
         camera={{ fov: 90, near: 0.05, far: 200 }}
         dpr={1}
       >
@@ -70,21 +80,8 @@ export function App() {
       </Canvas>
 
       <NetHud />
-
-      {/* Crosshair. A dot, because the palette can afford exactly nothing. */}
-      <div
-        style={{
-          position: "absolute",
-          left: "50%",
-          top: "50%",
-          width: 3,
-          height: 3,
-          marginLeft: -1.5,
-          marginTop: -1.5,
-          background: "#e6e6e0",
-          pointerEvents: "none",
-        }}
-      />
+      <CombatHud />
+      {FEEL_LAB && <FeelLab raidHttpUrl={RAID_HTTP} />}
 
       {!locked && (
         <div
@@ -100,13 +97,16 @@ export function App() {
             letterSpacing: "0.08em",
           }}
         >
-          <div style={{ fontSize: 22, marginBottom: 10 }}>STEEL SHADOW — M0</div>
+          <div style={{ fontSize: 22, marginBottom: 10 }}>STEEL SHADOW — M1</div>
           <div style={{ color: "#6f6f74", fontSize: 12, lineHeight: 2 }}>
             click to capture mouse
             <br />
-            WASD move · SPACE jump · CTRL crouch · SHIFT sprint · ESC release
+            WASD move · SPACE jump · CTRL crouch · SHIFT sprint · E shove
+            <br />
+            LMB fire · RMB aim · R reload · ESC release
             <br />
             <span style={{ color: "#8d8d88" }}>{status}</span>
+            {FEEL_LAB && <span style={{ color: "#8d8d88" }}> · feel lab</span>}
           </div>
         </div>
       )}

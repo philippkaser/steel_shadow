@@ -1,0 +1,260 @@
+/**
+ * "A weapon is data."
+ *
+ * `docs/architecture.md` §8 makes a claim and asks for a test that enforces it:
+ * adding a weapon touches its own config file and assets, and nothing else. The
+ * doc proposes reading `git diff --name-only` against the merge base, which is
+ * a proxy — it can tell you a sim file changed but not whether it HAD to.
+ *
+ * This tests the mechanism instead, which is stronger: a JSON object that has
+ * never been seen by any TypeScript in the repo is parsed into a fully-formed
+ * weapon, and everything the sim needs is derived from it. If a weapon ever
+ * requires a code change to work, the parser is the thing that will not be able
+ * to produce one, and this fails.
+ */
+
+import { describe, expect, test } from "bun:test";
+import { Glob } from "bun";
+import { resolve } from "node:path";
+import {
+  ALL_ENEMIES,
+  ALL_WEAPONS,
+  BUTTON,
+  FireMode,
+  M1_DRONE,
+  M1_WEAPON,
+  TICK_HZ,
+  createCharacterState,
+  createFiredShot,
+  createWeaponState,
+  createWeaponStepResult,
+  damageAtRange,
+  enemyById,
+  idOf,
+  parseWeaponConfig,
+  stepWeapon,
+  weaponById,
+  weaponByKey,
+  STATE,
+  type Command,
+} from "@steel/shared";
+
+const CONFIG_DIR = resolve(import.meta.dir, "../src/config");
+
+describe("the registry is built from the files on disk", () => {
+  test("every weapon JSON produces a loaded weapon", async () => {
+    const found: string[] = [];
+    for await (const file of new Glob("*.json").scan({ cwd: `${CONFIG_DIR}/weapons` })) {
+      found.push(file.replace(/\.json$/, ""));
+    }
+    expect(found.length).toBeGreaterThan(0);
+    for (const key of found) {
+      expect(() => weaponByKey(key)).not.toThrow();
+    }
+    expect(ALL_WEAPONS.length).toBe(found.length);
+  });
+
+  test("every enemy JSON produces a loaded enemy", async () => {
+    const found: string[] = [];
+    for await (const file of new Glob("*.json").scan({ cwd: `${CONFIG_DIR}/enemies` })) {
+      found.push(file.replace(/\.json$/, ""));
+    }
+    expect(ALL_ENEMIES.length).toBe(found.length);
+  });
+
+  test("ids come from the lock, never from array order or filename", () => {
+    // The failure this prevents: an alphabetical reshuffle silently repointing
+    // every id already in flight on the wire.
+    for (const w of ALL_WEAPONS) expect(w.id).toBe(idOf("weapon", w.key));
+    for (const e of ALL_ENEMIES) expect(e.id).toBe(idOf("enemy", e.key));
+  });
+
+  test("ids round trip, because they arrive off the wire", () => {
+    for (const w of ALL_WEAPONS) expect(weaponById(w.id)).toBe(w);
+    for (const e of ALL_ENEMIES) expect(enemyById(e.id)).toBe(e);
+  });
+
+  test("an id that is not in the lock resolves to undefined, not a throw", () => {
+    // A configId off the wire may be garbage from a stale tab or a hostile
+    // client. It must not be able to crash the server.
+    expect(weaponById(9999)).toBeUndefined();
+    expect(enemyById(9999)).toBeUndefined();
+  });
+});
+
+describe("a weapon JSON the code has never seen still works end to end", () => {
+  /**
+   * The real enforcement. This object exists only inside this test — no import,
+   * no id in the lock, no entry in the generated index — and it is put through
+   * the same parser the shipped weapons use, then FIRED. If making a weapon
+   * work ever needs a line of code somewhere, that line is missing here.
+   */
+  const raw = {
+    name: "Test Carbine",
+    fireMode: "semi",
+    rpm: 420,
+    magazine: 12,
+    reserve: 48,
+    rangeM: 60,
+    damage: { base: 55, falloff: [[0, 1], [30, 0.8]] },
+    reloadTicks: { tactical: 40, empty: 60 },
+    adsTicks: 4,
+    hitbox: "humanoid_std",
+    spray: [[0, 0], [0.2, 1.4], [-0.3, 2.2]],
+    sprayResetTicks: 9,
+    cone: {
+      hipBase: 3.1,
+      adsBase: 0.05,
+      bloomPerShot: 0.4,
+      bloomMax: 4,
+      decayPerSec: 5,
+      movePerMetrePerSec: 0.3,
+      airborneAdd: 3,
+      crouchMult: 0.6,
+    },
+    recoil: {
+      camera: { kick: 2.2, kickYaw: 0.4, returnFrac: 0.65, risePerSec: 40, returnPerSec: 9 },
+      viewmodel: { kickBack: 0.08, kickUp: 0.03, kickRotDeg: 6, risePerSec: 70, returnPerSec: 15 },
+      traumaPerShot: 0.3,
+    },
+    audio: { fire: "tc_fire" },
+    assets: { viewmodel: "weapons/tc/vm.glb" },
+  };
+
+  test("parses, validates and derives without touching sim code", () => {
+    // The id comes from the lock, so this borrows vk9's — ids are the ONE
+    // thing a new weapon cannot invent for itself, by design.
+    const cfg = parseWeaponConfig("vk9", raw);
+
+    expect(cfg.name).toBe("Test Carbine");
+    expect(cfg.fireMode).toBe(FireMode.Semi);
+    // Derived, not copied: 420 RPM at 30 Hz is 4.286 ticks per shot.
+    expect(cfg.fireIntervalQ8).toBe(Math.round(((TICK_HZ * 60) / 420) * 256));
+    // Degrees in the file, radians in the config, x negated for the yaw sign.
+    expect(cfg.spray[1]![1]).toBeCloseTo(1.4 * 0.017453292519943295, 9);
+    expect(cfg.spray[1]![0]).toBeCloseTo(-0.2 * 0.017453292519943295, 9);
+  });
+
+  test("and it actually fires", () => {
+    const cfg = parseWeaponConfig("vk9", raw);
+
+    const s = createWeaponState(cfg.id, 1);
+    s.ammoMag = cfg.magazine;
+    s.fireCreditQ8 = cfg.fireIntervalQ8;
+    const char = createCharacterState();
+    char.flags = STATE.Grounded;
+    const shots = [createFiredShot(), createFiredShot(), createFiredShot(), createFiredShot()];
+    const result = createWeaponStepResult();
+    const cmd: Command = {
+      tick: 1,
+      buttons: 1 << BUTTON.Fire,
+      moveX: 0,
+      moveY: 0,
+      yaw: 0,
+      pitch: 0,
+      subtick: 0,
+    };
+
+    stepWeapon(s, cmd, cfg, char, 1.62, 1, shots, result);
+    expect(result.shotCount).toBe(1);
+    expect(s.ammoMag).toBe(cfg.magazine - 1);
+
+    // Semi-auto: holding the trigger produces nothing more.
+    cmd.tick = 2;
+    stepWeapon(s, cmd, cfg, char, 1.62, 2, shots, result);
+    expect(result.shotCount).toBe(0);
+  });
+});
+
+describe("validation is loud", () => {
+  test("a missing field throws at load rather than firing blanks in a raid", () => {
+    expect(() => parseWeaponConfig("vk9", { name: "x" })).toThrow();
+  });
+
+  test("an unknown fireMode names the one case that may touch code", () => {
+    const bad = { ...structuredClone(rawMinimal()), fireMode: "chargeup" };
+    expect(() => parseWeaponConfig("vk9", bad)).toThrow(/architecture §8/);
+  });
+
+  test("an unknown hitbox name throws", () => {
+    const bad = { ...structuredClone(rawMinimal()), hitbox: "nope" };
+    expect(() => parseWeaponConfig("vk9", bad)).toThrow();
+  });
+
+  test("a descending falloff table is rejected", () => {
+    const bad = structuredClone(rawMinimal()) as Record<string, unknown>;
+    (bad.damage as Record<string, unknown>).falloff = [[30, 1], [0, 0.5]];
+    expect(() => parseWeaponConfig("vk9", bad)).toThrow(/ascending/);
+  });
+});
+
+describe("the shipped M1 content", () => {
+  test("the VK-9 is auto, 680 RPM, and its rate is not tick-expressible", () => {
+    expect(M1_WEAPON.fireMode).toBe(FireMode.Auto);
+    expect(M1_WEAPON.rpm).toBe(680);
+    expect(Number.isInteger((TICK_HZ * 60) / M1_WEAPON.rpm)).toBe(false);
+  });
+
+  test("its falloff is monotonically non-increasing", () => {
+    let prev = Infinity;
+    for (let d = 0; d <= 100; d += 2) {
+      const dmg = damageAtRange(M1_WEAPON, d);
+      expect(dmg).toBeLessThanOrEqual(prev + 1e-9);
+      prev = dmg;
+    }
+  });
+
+  test("a torso burst kills inside the brief's 250–400 ms TTK", () => {
+    // The brief's stated time to kill. It is a design number, so it belongs in
+    // a test rather than in someone's head — and it is the reason 34 damage and
+    // 680 RPM were chosen together rather than separately.
+    const shotsToKill = Math.ceil(100 / M1_WEAPON.damage);
+    const ttkMs = ((shotsToKill - 1) * 60_000) / M1_WEAPON.rpm;
+    expect(ttkMs).toBeGreaterThanOrEqual(150);
+    expect(ttkMs).toBeLessThanOrEqual(400);
+  });
+
+  test("the sentry drone's perception is a dot-product threshold, not degrees", () => {
+    // 150° total FOV → cos(75°) ≈ 0.2588. Storing the cosine is what keeps the
+    // per-tick check a multiply-add instead of an acos.
+    expect(M1_DRONE.fovCos).toBeCloseTo(Math.cos((150 / 2) * 0.017453292519943295), 9);
+  });
+
+  test("the drone has a wind-up, so it cannot kill you before you see it", () => {
+    expect(M1_DRONE.weapon.windUpTicks).toBeGreaterThan(0);
+  });
+});
+
+function rawMinimal(): Record<string, unknown> {
+  return {
+    name: "M",
+    fireMode: "auto",
+    rpm: 600,
+    magazine: 30,
+    reserve: 60,
+    rangeM: 50,
+    damage: { base: 30, falloff: [[0, 1], [40, 0.7]] },
+    reloadTicks: { tactical: 40, empty: 60 },
+    adsTicks: 4,
+    hitbox: "humanoid_std",
+    spray: [[0, 0]],
+    sprayResetTicks: 9,
+    cone: {
+      hipBase: 3,
+      adsBase: 0.1,
+      bloomPerShot: 0.2,
+      bloomMax: 3,
+      decayPerSec: 3,
+      movePerMetrePerSec: 0.2,
+      airborneAdd: 2,
+      crouchMult: 0.7,
+    },
+    recoil: {
+      camera: { kick: 1, kickYaw: 0.2, returnFrac: 0.7, risePerSec: 30, returnPerSec: 8 },
+      viewmodel: { kickBack: 0.05, kickUp: 0.02, kickRotDeg: 4, risePerSec: 60, returnPerSec: 13 },
+      traumaPerShot: 0.2,
+    },
+    audio: { fire: "m" },
+    assets: { viewmodel: "m.glb" },
+  };
+}

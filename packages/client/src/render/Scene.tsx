@@ -11,9 +11,17 @@
 
 import { GREYBOX_M0, MOVE } from "@steel/shared";
 import { useMemo, useRef } from "react";
-import type { InstancedMesh } from "three";
+import type { Group, InstancedMesh } from "three";
 import { Color } from "three";
-import { MAX_PROPS, MAX_REMOTES, PROP_HALF, useGameFrame } from "./useGameFrame.ts";
+import { Combat } from "./Combat.tsx";
+import {
+  DRONE_HEIGHT,
+  MAX_DRONES,
+  MAX_PROPS,
+  MAX_REMOTES,
+  PROP_HALF,
+  useGameFrame,
+} from "./useGameFrame.ts";
 
 function GreyboxRoom() {
   // Built once, from the same box list the sim collides against — so what you
@@ -59,7 +67,10 @@ function RemotesAndProps() {
   const capsules = useRef<InstancedMesh>(null);
   const facings = useRef<InstancedMesh>(null);
   const props = useRef<InstancedMesh>(null);
-  useGameFrame(capsules, facings, props);
+  const drones = useRef<InstancedMesh>(null);
+  const droneCores = useRef<InstancedMesh>(null);
+  const viewmodel = useRef<Group>(null);
+  useGameFrame(capsules, facings, props, drones, droneCores, viewmodel);
 
   return (
     <group>
@@ -80,6 +91,45 @@ function RemotesAndProps() {
         <boxGeometry args={[PROP_HALF * 2, PROP_HALF * 2, PROP_HALF * 2]} />
         <meshStandardMaterial color="#9a968c" roughness={0.75} metalness={0.08} />
       </instancedMesh>
+
+      {/* Sentry drones: a chassis and a distinctly smaller core. The core is
+          the ×3 crit zone in the hitbox config, and it is a separate mesh so
+          that aiming for it is a choice the player can see rather than a number
+          in a config file. Both are luminance-only — art-direction §4 spends
+          the five colours elsewhere. */}
+      <instancedMesh ref={drones} args={[undefined, undefined, MAX_DRONES]} frustumCulled={false}>
+        <capsuleGeometry args={[0.3, DRONE_HEIGHT * 0.45, 4, 10]} />
+        <meshStandardMaterial color="#7c7c80" roughness={0.55} metalness={0.35} />
+      </instancedMesh>
+      <instancedMesh
+        ref={droneCores}
+        args={[undefined, undefined, MAX_DRONES]}
+        frustumCulled={false}
+      >
+        <sphereGeometry args={[0.11, 10, 8]} />
+        <meshStandardMaterial
+          color="#d6d4cc"
+          emissive={new Color("#3a3a3e")}
+          roughness={0.3}
+          metalness={0.1}
+        />
+      </instancedMesh>
+
+      {/* PLACEHOLDER VIEWMODEL — one of M1's two blocked assets.
+          architecture §12.5 asks for a viewmodel .glb and a hand rig; neither
+          can be generated here and "a viewmodel that feels good is art". This
+          box is driven by the real kick and sway systems, so the timing work is
+          tunable now and dropping in the model is a useGLTF call. */}
+      <group ref={viewmodel}>
+        <mesh position={[0, 0, -0.16]}>
+          <boxGeometry args={[0.07, 0.09, 0.42]} />
+          <meshStandardMaterial color="#5d5d61" roughness={0.5} metalness={0.4} />
+        </mesh>
+        <mesh position={[0, -0.07, -0.02]}>
+          <boxGeometry args={[0.055, 0.13, 0.08]} />
+          <meshStandardMaterial color="#4a4a4e" roughness={0.6} metalness={0.3} />
+        </mesh>
+      </group>
     </group>
   );
 }
@@ -98,6 +148,7 @@ export function Scene() {
       <directionalLight position={[-14, 6, -10]} intensity={0.7} color="#9fb4c4" />
       <GreyboxRoom />
       <RemotesAndProps />
+      <Combat />
     </>
   );
 }
