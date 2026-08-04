@@ -84,6 +84,8 @@ export const gameState = {
   connected: false,
   yourEid: 0,
   mapId: 0,
+  /** `WELCOME_FLAG` bits: what this server is willing to do. 0 until welcomed. */
+  serverFlags: 0,
   local: {
     x: 0,
     y: 0,

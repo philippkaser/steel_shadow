@@ -21,7 +21,6 @@ import {
   readInput,
   writePong,
   writeReject,
-  writeWelcome,
   type DevCommand,
   type InputPacket,
   type WeaponOverrides,
@@ -37,25 +36,34 @@ const SEED = Number(process.env.STEEL_SEED ?? 1);
 const PROP_COUNT = Number(process.env.STEEL_PROPS ?? 24);
 /** M1 target practice. Set to 0 for an empty room. */
 const DRONE_COUNT = Number(process.env.STEEL_DRONES ?? 3);
+
+/**
+ * Dev mode. `bun run dev` sets it; `bun run start` does not.
+ *
+ * It is one switch with three effects — dev commands accepted, the dev room as
+ * the starting map, the feel lab's write endpoint open — because in practice
+ * you always want all three at once and remembering three variables is how you
+ * end up debugging a dev panel whose buttons silently do nothing.
+ *
+ * It stays **opt-in**. Not "on unless production": a deployment that forgets to
+ * set NODE_ENV must fail closed, and the failure mode here is a public server
+ * where any client can fly. Each of the three is still individually
+ * overridable below, so `STEEL_MAP=m0_room bun run dev` is a dev server that
+ * starts in the greybox.
+ */
+const DEV = process.env.STEEL_DEV === "1";
+
 /**
  * Feel-lab endpoint.
  *
  * The lab has to move the AUTHORITATIVE weapon numbers, not just the ones the
  * client predicts with — otherwise every slider produces reconciliation
  * corrections and the lab measures its own desync instead of the gun. This is
- * the only write path into sim config and it is off unless asked for.
+ * the only write path into sim config, and it is open in dev and nowhere else.
  */
-const FEEL_LAB = process.env.STEEL_FEEL_LAB === "1";
-/**
- * Dev commands: map switching, noclip, god, freeze, teleport.
- *
- * Off unless asked for, and the whole `C_DEV` message is dropped when it is
- * off — so none of it is reachable in a deployed build even from a modified
- * client.
- */
-const DEV = process.env.STEEL_DEV === "1";
-/** Which map to start on. `m0_room` or `dev_room`. */
-const MAP = process.env.STEEL_MAP ?? "m0_room";
+const FEEL_LAB = (process.env.STEEL_FEEL_LAB ?? (DEV ? "1" : "0")) === "1";
+/** Which map to start on. `m0_room` or `dev_room`. Dev starts in the dev room. */
+const MAP = process.env.STEEL_MAP ?? (DEV ? "dev_room" : "m0_room");
 
 /** Dev-only, and only reachable when FEEL_LAB is on. See the /dev/feel route. */
 const CORS = {
@@ -224,6 +232,11 @@ startTickLoop(() => room.tick());
 console.log(
   `[raid] listening on :${server.port} — ws://localhost:${server.port}/ws — ${TICK_HZ}Hz, ` +
     `map "${room.map.name}", seed ${SEED}, ${room.propEids.length} physics props, ` +
-    `${room.droneEids.length} drones, ${room.targets_.length} targets` +
-    (DEV ? ", dev commands ON" : ""),
+    `${room.droneEids.length} drones, ${room.targets_.length} targets`,
+);
+console.log(
+  DEV
+    ? "[raid] DEV MODE — dev commands accepted, feel lab endpoint open. The client " +
+        "shows its dev panel automatically. Never run this on a public port."
+    : "[raid] production mode — no dev commands, no feel lab endpoint.",
 );

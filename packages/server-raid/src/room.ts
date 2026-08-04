@@ -17,6 +17,7 @@ import {
   MAX_PACKET_BYTES,
   PROTO_VERSION,
   TargetTag,
+  WELCOME_FLAG,
   HIT_FLAG,
   HITZONE,
   Health,
@@ -463,6 +464,10 @@ export class Room {
       mapId: this.map.id,
       raidEndTick: this.raidEndTick,
       weaponSeed: conn.weaponSeed,
+      // What this server will actually honour. The client used to guess from a
+      // query parameter, which is how `?dev=1` against a production server
+      // produced a panel whose every button was silently dropped.
+      flags: this.devEnabled ? WELCOME_FLAG.Dev : 0,
     });
     conn.send(w.slice());
   }

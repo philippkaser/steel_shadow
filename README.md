@@ -18,16 +18,32 @@ cannot be signed off without them, because gun feel is half audio.
 
 ## Running it
 
-Two processes. Bun runs the TypeScript directly; there is no build step.
+Bun runs the TypeScript directly; there is no build step.
 
 ```bash
 bun install
-
-bun run dev:raid      # raid server  → ws://localhost:8080/ws
-bun run dev:client    # client       → http://localhost:3000
+bun run dev           # both processes → http://localhost:3000
 ```
 
-Open `http://localhost:3000` in two tabs and click to capture the mouse.
+Open `http://localhost:3000` in two tabs and click to capture the mouse. No
+query parameters needed.
+
+`bun run dev` is **dev mode**: it starts in the dev room, accepts dev commands,
+and opens the feel lab's write endpoint. The client learns all of that from the
+server at the handshake and shows the dev panel by itself, so from there you can
+switch to the real map with `M` and play a normal game — everything is reachable
+without restarting anything.
+
+A plain server is the other half of that switch:
+
+```bash
+bun run --cwd packages/server-raid start    # m0_room, no dev commands, no lab
+```
+
+Dev mode is **opt-in**, not "on unless production" — a deployment that forgets
+to set an environment variable has to fail closed, because the failure here is a
+public server where any client can fly. The two processes separately, if you
+want them in separate terminals, are `bun run dev:raid` and `bun run dev:client`.
 
 | Key | |
 |---|---|
@@ -47,19 +63,31 @@ not cancelable from script; nothing on the web can intercept those.
 
 Query parameters on the client: `?raid=ws://host:port/ws` to point at another
 raid server, `?loss=0.1` to raise the dev input-loss rate, `?lab=1` to open the
-feel lab, `?dev=1` to open the dev panel, `?debug=1` to expose `window.__steel`.
+feel lab, `?debug=1` to expose `window.__steel`, `?dev=0` to hide the dev panel
+on a dev server (and `?dev=1` to force it onto a plain one, where it will say it
+is inert).
 
-Environment variables on the raid server: `PORT` (default 8080), `STEEL_SEED`,
-`STEEL_PROPS` (sandbox crates, default 24), `STEEL_DRONES` (default 3),
-`STEEL_SNAPSHOT_LOSS` (default 0.02 outside production — see below),
-`STEEL_MAP` (which map to start on, default `m0_room`), `STEEL_DEV=1` to accept
-dev commands, and `STEEL_FEEL_LAB=1` to enable the feel lab's write endpoint.
+Environment variables on the raid server:
+
+| | |
+|---|---|
+| `STEEL_DEV=1` | Dev mode. Set by `bun run dev`. Accepts `C_DEV`, starts in the dev room, opens the feel-lab endpoint — each still individually overridable below. |
+| `STEEL_MAP` | Which map to start on. Defaults to `dev_room` in dev mode and `m0_room` otherwise, so `STEEL_MAP=m0_room bun run dev` is a dev server that starts in the greybox. |
+| `STEEL_FEEL_LAB` | The lab's write endpoint. Follows `STEEL_DEV` unless set. |
+| `PORT` | Default 8080. |
+| `STEEL_SEED` | Default 1. |
+| `STEEL_PROPS` | Sandbox crates, default 24. |
+| `STEEL_DRONES` | Default 3. |
+| `STEEL_SNAPSHOT_LOSS` | Default 0.02 outside production — see below. |
+
+**The client does not guess what the server will do.** `S_WELCOME` carries a
+capability byte, and the dev panel appears if and only if the server said it
+accepts dev commands. `?dev=1` against a production server used to produce a
+panel whose every button was silently dropped.
 
 ## The dev room
 
-```bash
-STEEL_DEV=1 STEEL_MAP=dev_room bun run dev:raid    # then open ?dev=1
-```
+`bun run dev` starts here.
 
 A second map whose only job is to make every part of the game measurable in one
 place. Four stations off a central hall, plus the hall itself:
@@ -86,10 +114,10 @@ the server agreed.
 
 ### The dev panel
 
-`?dev=1` opens it. Every button sends a `C_DEV` and changes nothing locally —
-the server owns all of it, and the panel is inert against a server that was not
-started with `STEEL_DEV=1`, which it says on itself rather than leaving you to
-wonder.
+It opens by itself on a dev server, because the server said so at the handshake.
+Every button sends a `C_DEV` and changes nothing locally — the server owns all
+of it, and a client that toggled its own noclip would simply be corrected back
+into the floor.
 
 | Key | |
 |---|---|

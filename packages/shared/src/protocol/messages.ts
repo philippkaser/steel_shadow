@@ -18,7 +18,14 @@ import type { BinaryReader } from "./reader.ts";
 import type { BinaryWriter } from "./writer.ts";
 
 /**
- * Bumped to 5: `C_DEV` and a `devFlags` byte in the local block. Both are dev
+ * Bumped to 6: a capability byte in `S_WELCOME`.
+ *
+ * The client used to be told what the server can do by a query parameter, which
+ * is the client guessing. `?dev=1` against a production server produced a panel
+ * whose every button was silently dropped. The server knows the answer, so it
+ * says so once at the handshake.
+ *
+ * v5: `C_DEV` and a `devFlags` byte in the local block. Both are dev
  * facilities and both shift byte offsets, so a stale tab has to be turned away
  * rather than allowed to misparse every snapshot.
  *
@@ -35,7 +42,7 @@ import type { BinaryWriter } from "./writer.ts";
  * v3: sub-tick fire stamps, the cone seed in S_WELCOME, S_EVENT_BATCH.
  * v2: `inputBacklog` in the snapshot header (client tick steering).
  */
-export const PROTO_VERSION = 5;
+export const PROTO_VERSION = 6;
 
 export const MsgId = {
   // client → server
@@ -179,12 +186,26 @@ export function writePong(w: BinaryWriter, clientTimeMs: number, serverTimeMs: n
 // S_WELCOME — 0x80 / S_REJECT — 0x81
 // ---------------------------------------------------------------------------
 
+/**
+ * What this server is willing to do, sent once in `S_WELCOME`.
+ *
+ * A capability the client asks for with a query parameter is the client
+ * guessing. The server is the only thing that knows, and it knows at the
+ * handshake, so it says so there. Append-only, like every other wire constant.
+ */
+export const WELCOME_FLAG = {
+  /** `C_DEV` is accepted: dev panel, map switching, the powers. */
+  Dev: 1 << 0,
+} as const;
+
 export interface Welcome {
   protoVersion: number;
   yourEntityId: number;
   serverTick: number;
   mapId: number;
   raidEndTick: number;
+  /** `WELCOME_FLAG` bits. Zero on any server that was not started for dev. */
+  flags: number;
   /**
    * Per-player, per-raid seed for the weapon's random cone.
    *
@@ -203,7 +224,8 @@ export function writeWelcome(w: BinaryWriter, m: Welcome): void {
     .u32(m.serverTick)
     .u16(m.mapId)
     .u32(m.raidEndTick)
-    .u32(m.weaponSeed >>> 0);
+    .u32(m.weaponSeed >>> 0)
+    .u8(m.flags);
 }
 
 export function readWelcome(r: BinaryReader): Welcome {
@@ -214,6 +236,7 @@ export function readWelcome(r: BinaryReader): Welcome {
     mapId: r.u16(),
     raidEndTick: r.u32(),
     weaponSeed: r.u32(),
+    flags: r.u8(),
   };
 }
 

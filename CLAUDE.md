@@ -13,7 +13,8 @@ reliable event channel, damage, death, respawn, a sentry drone, the muzzle
 event, hit feedback, and a `leva` feel lab that writes authoritative numbers
 through to the server. Plus a **dev room** — a second map with a 90 m range, a
 spray wall, a movement gym, a crate bay and a netcode bay, hot-swappable in
-place from an in-game dev panel. 337 tests. No art — that is M2.
+place from an in-game dev panel that `bun run dev` turns on by itself.
+339 tests. No art — that is M2.
 
 **M1 is not finished.** The brief says "don't leave it until I say the gun feels
 right", and the gun cannot be judged without **audio** and a **viewmodel**,
@@ -206,6 +207,10 @@ These are the ones that get violated by accident. Several should be CI checks
   holding `highestSeenTick` from the old map rejects every command as a
   duplicate. Nothing errors — the player simply cannot move, forever.
   `ClientConn.resetForReinsert()`.
+- **The client never guesses what the server can do.** `S_WELCOME` carries a
+  `WELCOME_FLAG` capability byte and the dev overlays follow it. A query
+  parameter asking for a facility the server refuses draws a control surface
+  connected to nothing.
 - **Nothing may hardcode which map it is on.** `S_WELCOME.mapId` is the only way
   either side learns the geometry, and `shared/map/registry.ts` is the only
   place that turns an id into a `CollisionWorld`. The client hardcoding one map
@@ -254,19 +259,28 @@ Bun runs the TypeScript directly. There is no build step and no bundler config.
 
 ```bash
 bun install
-bun run dev:raid     # raid server → ws://localhost:8080/ws  (+ /health)
-bun run dev:client   # client      → http://localhost:3000
+bun run dev          # BOTH, in dev mode → http://localhost:3000
+bun run dev:raid     # raid server alone → ws://localhost:8080/ws  (+ /health)
+bun run dev:client   # client alone      → http://localhost:3000
 bun test             # unit + integration + end-to-end
 bun run check        # types, module boundaries, config ids, bandwidth budget
 bun run ids:sync     # append ids for new config files
 ```
 
+`bun run dev` sets `STEEL_DEV=1`, which is one switch with three effects: dev
+commands accepted, the dev room as the starting map, the feel lab's write
+endpoint open. From there `M` switches to `m0_room` and a normal game, without
+restarting anything. `bun run --cwd packages/server-raid start` is the plain
+server: `m0_room`, no dev, no lab. Dev mode is **opt-in, never "on unless
+production"** — a deployment that forgets an env var has to fail closed.
+
 Raid server env: `PORT`, `STEEL_SEED`, `STEEL_PROPS` (sandbox crate count,
 default 24), `STEEL_DRONES` (default 3), `STEEL_SNAPSHOT_LOSS` (default 0.02
-outside production), `STEEL_MAP` (default `m0_room`; the other is `dev_room`),
-`STEEL_DEV=1` (accept `C_DEV`), `STEEL_FEEL_LAB=1` (enables the feel lab's write
-endpoint). Client query params: `?raid=ws://…`, `?loss=`, `?lab=1` (feel lab),
-`?dev=1` (dev panel), `?debug=1` (exposes `window.__steel`).
+outside production), `STEEL_DEV=1` (dev mode), `STEEL_MAP` (defaults to
+`dev_room` in dev mode and `m0_room` otherwise), `STEEL_FEEL_LAB` (follows
+`STEEL_DEV` unless set). Client query params: `?raid=ws://…`, `?loss=`,
+`?lab=1` (feel lab), `?dev=0`/`?dev=1` (override the dev panel, which otherwise
+follows the server), `?debug=1` (exposes `window.__steel`).
 
 `bun run check` is CI. It enforces the hard rules above mechanically:
 `check:boundaries` fails a build where `shared` imports an engine or where

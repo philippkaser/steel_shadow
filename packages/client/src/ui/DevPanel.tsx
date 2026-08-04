@@ -22,6 +22,15 @@ import type { GameClient } from "../game/loop.ts";
 export interface DevPanelProps {
   client: GameClient | null;
   mapId: number;
+  /**
+   * Whether the server advertised `WELCOME_FLAG.Dev`.
+   *
+   * Normally true, because that flag is what put this panel on screen. False
+   * only when it was forced open with `?dev=1` against a server that will drop
+   * every one of these messages — in which case the panel says so, rather than
+   * leaving you to wonder why nothing happens.
+   */
+  honoured: boolean;
 }
 
 /** Keys that are not already the game's. `R` is reload, `C` is crouch. */
@@ -31,7 +40,7 @@ const TOGGLE_KEYS: Record<string, number> = {
   KeyP: DEV_STATE.Frozen,
 };
 
-export function DevPanel({ client, mapId }: DevPanelProps) {
+export function DevPanel({ client, mapId, honoured }: DevPanelProps) {
   const map = mapById(mapId);
   const [flags, setFlags] = useState(0);
   const clientRef = useRef(client);
@@ -165,9 +174,20 @@ export function DevPanel({ client, mapId }: DevPanelProps) {
       </div>
 
       <div style={footnote}>
-        The server drops all of this unless it was started with{" "}
-        <code style={{ color: "#c8c8c4" }}>STEEL_DEV=1</code>. Noclip and pause are
-        replicated and predicted, so neither costs a correction.
+        {honoured ? (
+          <>
+            Noclip and pause are replicated and predicted, so neither costs a
+            correction. Everything here is server-authoritative — the buttons send,
+            they do not set.
+          </>
+        ) : (
+          <>
+            <strong style={{ color: "#c8c8c4" }}>Inert.</strong> This server was not
+            started with <code style={{ color: "#c8c8c4" }}>STEEL_DEV=1</code>, so it
+            drops every one of these messages. Run{" "}
+            <code style={{ color: "#c8c8c4" }}>bun run dev</code>.
+          </>
+        )}
       </div>
     </div>
   );

@@ -100,6 +100,14 @@ export interface GameClientOptions {
    * geometry — and it happens a handful of times per session, not per frame.
    */
   onMapChange?: (mapId: number) => void;
+  /**
+   * Called on the first welcome with the server's `WELCOME_FLAG` bits.
+   *
+   * What the server is willing to do is the server's answer, not a query
+   * parameter's. `?dev=1` against a production server used to produce a dev
+   * panel whose every button was silently dropped.
+   */
+  onCapabilities?: (flags: number) => void;
 }
 
 export class GameClient {
@@ -217,6 +225,10 @@ export class GameClient {
 
   private onWelcome(w: Welcome): void {
     gameState.yourEid = w.yourEntityId;
+    if (gameState.serverFlags !== w.flags) {
+      gameState.serverFlags = w.flags;
+      this.opts.onCapabilities?.(w.flags);
+    }
 
     // A welcome is an insertion, and a map change sends another one. Swap the
     // geometry BEFORE anything predicts against it: the composite is held by

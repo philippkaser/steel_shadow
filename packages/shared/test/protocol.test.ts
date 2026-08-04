@@ -26,6 +26,7 @@ import {
   writeLocalBlock,
   writeSnapshotHeader,
   writeWelcome,
+  WELCOME_FLAG,
   type EntitySnapshot,
   type InputPacket,
 } from "../src/protocol/messages.ts";
@@ -71,6 +72,7 @@ describe("C_HELLO / S_WELCOME", () => {
       mapId: 1,
       raidEndTick: 21600,
       weaponSeed: 0xdeadbeef,
+      flags: WELCOME_FLAG.Dev,
     });
     const r = new BinaryReader(w.slice());
     expect(r.u8()).toBe(MsgId.S_WELCOME);
@@ -79,6 +81,26 @@ describe("C_HELLO / S_WELCOME", () => {
     expect(m.serverTick).toBe(1234);
     expect(m.raidEndTick).toBe(21600);
     expect(m.weaponSeed).toBe(0xdeadbeef);
+    expect(m.mapId).toBe(1);
+    expect(m.flags).toBe(WELCOME_FLAG.Dev);
+  });
+
+  test("a plain server advertises no capabilities at all", () => {
+    // The zero case matters more than the set one: it is what a deployed server
+    // sends, and it is what keeps the client's dev overlays off screen.
+    const w = writer();
+    writeWelcome(w, {
+      protoVersion: PROTO_VERSION,
+      yourEntityId: 1,
+      serverTick: 0,
+      mapId: 1,
+      raidEndTick: 21600,
+      weaponSeed: 0,
+      flags: 0,
+    });
+    const r = new BinaryReader(w.slice());
+    r.u8();
+    expect(readWelcome(r).flags).toBe(0);
   });
 });
 

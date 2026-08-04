@@ -40,7 +40,9 @@ import {
   quantizePitch,
   quantizeYaw,
   readWelcome,
+  WELCOME_FLAG,
   type Aabb,
+  type Welcome,
   type WireCommand,
 } from "@steel/shared";
 import { ClientConn } from "../src/net/client.ts";
@@ -48,19 +50,23 @@ import { PhysicsWorld } from "../src/physics.ts";
 import { Room } from "../src/room.ts";
 import { TARGET_RESPAWN_TICKS } from "../src/dev/targets.ts";
 
-/** Records the map ids this client has been welcomed into, in order. */
+/** Records every welcome this client has been sent, in order. */
 class Joiner {
   readonly conn: ClientConn;
-  readonly welcomedMaps: number[] = [];
+  readonly welcomes: Welcome[] = [];
 
   constructor(id: number) {
     this.conn = new ClientConn(id, (bytes) => this.receive(bytes));
   }
 
+  get welcomedMaps(): number[] {
+    return this.welcomes.map((w) => w.mapId);
+  }
+
   private receive(bytes: Uint8Array): void {
     const r = new BinaryReader(bytes);
     if (r.u8() !== MsgId.S_WELCOME) return;
-    this.welcomedMaps.push(readWelcome(r).mapId);
+    this.welcomes.push(readWelcome(r));
   }
 }
 
@@ -119,6 +125,30 @@ describe("dev commands are off unless the server asked for them", () => {
     expect(j.welcomedMaps).toEqual([GREYBOX_M0.id]);
     expect(Position.x[j.conn.eid]!).toBeCloseTo(startedAt.x, 6);
     expect(Position.z[j.conn.eid]!).toBeCloseTo(startedAt.z, 6);
+  });
+
+  test("the welcome says what this server will honour, so the client never guesses", () => {
+    // `?dev=1` against a production server used to produce a dev panel whose
+    // every button was silently dropped. The server is the only thing that
+    // knows the answer and it knows it at the handshake.
+    const plain = new Room(1234, null, GREYBOX_M0.id);
+    const a = new Joiner(1);
+    plain.addClient(a.conn, "player");
+    plain.sendWelcome(a.conn);
+    expect(a.welcomes[0]!.flags).toBe(0);
+
+    const dev = new Room(1234, null, DEV_ROOM.id);
+    dev.devEnabled = true;
+    const b = new Joiner(2);
+    dev.addClient(b.conn, "player");
+    dev.sendWelcome(b.conn);
+    expect(b.welcomes[0]!.flags).toBe(WELCOME_FLAG.Dev);
+
+    // And a map change re-states it, because a re-insertion sends the same
+    // message — a client that learned its capabilities once must not have them
+    // silently revoked or granted by a switch.
+    dev.runDevCommand(b.conn, DevCmd.SetMap, GREYBOX_M0.id);
+    expect(b.welcomes[1]!.flags).toBe(WELCOME_FLAG.Dev);
   });
 
   test("a god flag set behind the command's back protects nobody", () => {

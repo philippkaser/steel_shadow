@@ -1,5 +1,5 @@
 import { Canvas } from "@react-three/fiber";
-import { ALL_MAPS } from "@steel/shared";
+import { ALL_MAPS, WELCOME_FLAG } from "@steel/shared";
 import { useEffect, useRef, useState } from "react";
 import { GameClient } from "../game/loop.ts";
 import { gameState } from "../game/state.ts";
@@ -16,11 +16,30 @@ const RAID_URL =
 /** Dev-only outgoing input loss, so packet loss is a routine case, not a surprise. */
 const INPUT_LOSS = Number(new URLSearchParams(location.search).get("loss") ?? "0.02");
 
-/** `?lab=1` opens the feel lab. See ui/FeelLab.tsx. */
+/**
+ * `?lab=1` opens the feel lab. See ui/FeelLab.tsx.
+ *
+ * Deliberately NOT driven by the server the way the dev panel is: the lab's
+ * view half — camera kick, viewmodel, shake, tracers — is client-only and
+ * works against any server at all, so hiding it where the authoritative half
+ * is unavailable would hide something that works. The lab probes for the
+ * endpoint itself and says which mode it is in.
+ */
 const FEEL_LAB = new URLSearchParams(location.search).get("lab") === "1";
 
-/** `?dev=1` opens the dev panel. Inert unless the server ran with STEEL_DEV=1. */
-const DEV_PANEL = new URLSearchParams(location.search).get("dev") === "1";
+/**
+ * `?dev=` forces the dev panel on or off.
+ *
+ * Normally it is neither: the server says in `S_WELCOME` whether it accepts
+ * `C_DEV`, and the panel appears if and only if it will do anything. A query
+ * parameter was the client GUESSING — `?dev=1` against a production server
+ * produced a panel whose every button was silently dropped. The override
+ * remains so a dev server can be made to look like a plain one without
+ * restarting it, which is how you check the real HUD.
+ */
+const DEV_OVERRIDE = ((v) => (v === null ? undefined : v === "1"))(
+  new URLSearchParams(location.search).get("dev"),
+);
 
 /** The raid server's HTTP origin, for /health and the feel-lab endpoint. */
 const RAID_HTTP = RAID_URL.replace(/^ws/, "http").replace(/\/ws$/, "");
@@ -45,8 +64,14 @@ export function App() {
   // Held in state as well as a ref so the dev panel gets one render after the
   // client exists. Nothing per-frame reads either of these.
   const [client, setClient] = useState<GameClient | null>(null);
+  // What the server said it will honour. Zero until the handshake lands, so
+  // the dev panel is never on screen against a server that would ignore it.
+  const [serverFlags, setServerFlags] = useState(0);
   const clientRef = useRef<GameClient | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
+
+  const serverHonoursDev = (serverFlags & WELCOME_FLAG.Dev) !== 0;
+  const showDev = DEV_OVERRIDE ?? serverHonoursDev;
 
   useEffect(() => {
     const client = new GameClient(
@@ -56,6 +81,7 @@ export function App() {
         inputLossRate: INPUT_LOSS,
         onStatus: setStatus,
         onMapChange: setMapId,
+        onCapabilities: setServerFlags,
       },
       () => rootRef.current?.querySelector("canvas") ?? null,
     );
@@ -97,7 +123,9 @@ export function App() {
       <NetHud />
       <CombatHud />
       {FEEL_LAB && <FeelLab raidHttpUrl={RAID_HTTP} />}
-      {DEV_PANEL && <DevPanel client={client} mapId={mapId} />}
+      {showDev && (
+        <DevPanel client={client} mapId={mapId} honoured={serverHonoursDev} />
+      )}
 
       {!locked && (
         <div
@@ -123,7 +151,7 @@ export function App() {
             <br />
             <span style={{ color: "#8d8d88" }}>{status}</span>
             {FEEL_LAB && <span style={{ color: "#8d8d88" }}> · feel lab</span>}
-            {DEV_PANEL && <span style={{ color: "#8d8d88" }}> · dev</span>}
+            {showDev && <span style={{ color: "#8d8d88" }}> · dev</span>}
           </div>
         </div>
       )}

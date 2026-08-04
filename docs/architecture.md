@@ -435,7 +435,7 @@ victim**. Broadcasting either is a free ESP feed.
 | `0x04` | `C_PING` | `u32 clientTimeMs` |
 | `0x05` | `C_ACK_EVENT` | `u16 eventSeq` |
 | `0x06` | `C_DEV` | `u8 cmd`, `i32 arg` — dev room only; **dropped entirely unless the server was started with `STEEL_DEV=1`** |
-| `0x80` | `S_WELCOME` | `u8 protoVer`, `u16 yourEntityId`, `u32 serverTick`, `u16 mapId`, `u32 raidEndTick`, `u32 weaponSeed` |
+| `0x80` | `S_WELCOME` | `u8 protoVer`, `u16 yourEntityId`, `u32 serverTick`, `u16 mapId`, `u32 raidEndTick`, `u32 weaponSeed`, `u8 flags` (`WELCOME_FLAG` — what this server will honour) |
 | `0x81` | `S_REJECT` | `u8 reason` (bad ticket, version mismatch, room full) |
 | `0x84` | `S_PONG` | echo + `u32 serverTimeMs` |
 | `0x85` | `S_INVENTORY` | full inventory state, reliable, **only on change** — not per tick |
@@ -1394,3 +1394,38 @@ collides against, so what you see and what you hit cannot drift apart.
 - The dev room is not lit and not art-directed. It is greybox by intent; M2's
   post stack will make parts of it unreadable and that is fine — it is a
   measuring instrument, not a level.
+
+### 18.8 The client stopped guessing what the server can do
+
+Follow-up to the above, and a small protocol bump (v6).
+
+The dev panel was opened by `?dev=1` and the feel lab by `?lab=1`. Both are the
+client asserting something only the server knows. `?dev=1` against a server
+started without `STEEL_DEV=1` produced a fully drawn panel every one of whose
+buttons was silently dropped on arrival — no error, no feedback, just a control
+surface connected to nothing.
+
+`S_WELCOME` now carries a capability byte (`WELCOME_FLAG`), and the dev panel
+appears if and only if the server said it accepts `C_DEV`. `?dev=` survives as
+an explicit override in both directions, because making a dev server look like a
+plain one without restarting it is how you check the real HUD.
+
+The feel lab is deliberately **not** gated on a flag, and the asymmetry is the
+interesting part. Its view half — camera kick, viewmodel, trauma shake, tracers,
+hitmarker timings — is client-only and works against any server at all. Hiding
+it where the authoritative half is unavailable would hide something that works.
+The lab already probes the endpoint itself and says which of its four modes it
+is in, so a second signal would have added a flag and no information. That is
+also why `WELCOME_FLAG` has one bit rather than the two it briefly had: an
+unused capability bit is speculative abstraction with a wire cost.
+
+`STEEL_DEV=1` became one switch with three effects — dev commands, the dev room
+as the starting map, and the feel lab's endpoint — because in practice you want
+all three together, and remembering three variables is how you end up debugging
+a dev panel that was never enabled. Each remains individually overridable, so
+`STEEL_MAP=m0_room bun run dev` is a dev server that starts in the greybox.
+
+It stays **opt-in**. The tempting shape is "dev unless NODE_ENV=production",
+which fails open: a deployment that forgets to set the variable becomes a public
+server where any client can fly, noclip, and freeze the world. Failing closed
+costs one word in one npm script.
