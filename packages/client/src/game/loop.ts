@@ -16,6 +16,7 @@
 
 import {
   ARCHETYPE,
+  BUTTON,
   COMMAND_REDUNDANCY,
   CompositeWorld,
   DynamicBoxWorld,
@@ -428,7 +429,10 @@ export class GameClient {
     // the kicked aim — which is how the server sees recoil without a single
     // byte of angle push. See feel/recoil.ts.
     this.input.takeLookDelta(lookDelta);
-    this.cameraKick.update(dt, lookDelta.pitch, lookDelta.yaw);
+    // The trigger state comes from the predicted weapon rather than from the
+    // raw input set, so it is the same "am I firing" the sim used.
+    const firing = (this.prediction.weapon.lastButtons & (1 << BUTTON.Fire)) !== 0;
+    this.cameraKick.update(dt, lookDelta.pitch, lookDelta.yaw, firing);
     this.viewmodelKick.update(dt, lookDelta.pitch, lookDelta.yaw);
     this.shake.update(dt);
     this.input.applyRecoil(this.cameraKick.deltaPitch, this.cameraKick.deltaYaw);

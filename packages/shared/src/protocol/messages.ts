@@ -18,14 +18,20 @@ import type { BinaryReader } from "./reader.ts";
 import type { BinaryWriter } from "./writer.ts";
 
 /**
- * Bumped to 3 for M1: commands gained a `subtick` byte, `S_WELCOME` gained the
- * weapon-cone seed, and `S_EVENT_BATCH` went from reserved to real. Every one
- * of those shifts byte offsets a v2 tab would still be reading at the old
- * positions, so this is exactly the case `C_HELLO`'s version check exists for.
+ * Bumped to 4: the local block carries the weapon's fire credit and spray index.
  *
- * v2 bumped for `inputBacklog` in the snapshot header (client tick steering).
+ * They were left off on the grounds that both are pure functions of the command
+ * stream and therefore cannot diverge. That is true right up until the server
+ * runs a step the client did not — a join, a starved connection, a dropped
+ * command — after which the two fire on different ticks forever and nothing in
+ * the protocol can resolve it. The local block exists precisely to be "an
+ * unambiguous authoritative state every tick"; omitting part of that state to
+ * save four bytes cost a reconciliation loop instead.
+ *
+ * v3: sub-tick fire stamps, the cone seed in S_WELCOME, S_EVENT_BATCH.
+ * v2: `inputBacklog` in the snapshot header (client tick steering).
  */
-export const PROTO_VERSION = 3;
+export const PROTO_VERSION = 4;
 
 export const MsgId = {
   // client → server
@@ -232,9 +238,18 @@ export interface LocalBlock {
   weaponSlot: number;
   ammoMag: number;
   ammoReserve: number;
+  /**
+   * Fire-rate accumulator and spray index.
+   *
+   * Both are derived from the command stream, so in the healthy case the client
+   * already has them — and in the unhealthy case they are the only way it can
+   * ever get back in step. See the PROTO_VERSION note.
+   */
+  fireCreditQ8: number;
+  shotIndex: number;
 }
 
-export const LOCAL_BLOCK_BYTES = 23;
+export const LOCAL_BLOCK_BYTES = 27;
 export const SNAPSHOT_HEADER_BYTES = 13;
 
 export function createLocalBlock(): LocalBlock {
@@ -252,6 +267,8 @@ export function createLocalBlock(): LocalBlock {
     weaponSlot: 0,
     ammoMag: 0,
     ammoReserve: 0,
+    fireCreditQ8: 0,
+    shotIndex: 0,
   };
 }
 
@@ -391,7 +408,9 @@ export function writeLocalBlock(w: BinaryWriter, b: LocalBlock): void {
     .u8(b.stateFlags)
     .u8(b.weaponSlot)
     .u16(b.ammoMag)
-    .u16(b.ammoReserve);
+    .u16(b.ammoReserve)
+    .u16(b.fireCreditQ8)
+    .u16(b.shotIndex);
 }
 
 export function writeEntityRecord(w: BinaryWriter, e: EntitySnapshot, mask: number): void {
@@ -467,6 +486,8 @@ export function readSnapshot(r: BinaryReader, out: DecodedSnapshot): DecodedSnap
   b.weaponSlot = r.u8();
   b.ammoMag = r.u16();
   b.ammoReserve = r.u16();
+  b.fireCreditQ8 = r.u16();
+  b.shotIndex = r.u16();
 
   out.removed.length = 0;
   const removedCount = r.u8();

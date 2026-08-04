@@ -152,7 +152,7 @@ describe("S_SNAPSHOT", () => {
     const before = w.length;
     writeLocalBlock(w, createLocalBlock());
     expect(w.length - before).toBe(LOCAL_BLOCK_BYTES);
-    expect(LOCAL_BLOCK_BYTES).toBe(23);
+    expect(LOCAL_BLOCK_BYTES).toBe(27);
   });
 
   test("entityRecordBytes agrees with what writeEntityRecord actually writes", () => {

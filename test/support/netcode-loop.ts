@@ -29,6 +29,7 @@ import {
   PROP,
   PROP_STATE,
   Rng,
+  STATE,
   SNAPSHOT_HISTORY_TICKS,
   TICK_DT,
   applySnapshot,
@@ -44,7 +45,7 @@ import {
   type WireCommand,
 } from "@steel/shared";
 import type { PhysicsWorld } from "../../packages/server-raid/src/physics.ts";
-import { MoveState, Position, Rotation, hullFor } from "@steel/shared";
+import { Health, M1_WEAPON, MoveState, Position, Rotation, WeaponSlot, hullFor } from "@steel/shared";
 import { ClientConn } from "../../packages/server-raid/src/net/client.ts";
 import { Room } from "../../packages/server-raid/src/room.ts";
 import { Prediction } from "../../packages/client/src/net/prediction.ts";
@@ -84,6 +85,23 @@ export interface LoopOptions {
   spawn?: { x: number; y: number; z: number; yaw: number };
   /** Capture a per-tick trace of the client's rendered position. */
   trace?: boolean;
+  /**
+   * Equip the client's predicted weapon, as `GameClient` does on S_WELCOME.
+   *
+   * Off by default so the M0 movement tests stay a movement measurement. On,
+   * the loop exercises predicted firing — which is the half of the pipeline
+   * that can put a player in a permanent correction loop without moving them
+   * a single millimetre.
+   */
+  weapon?: boolean;
+  /**
+   * Kill the player on this server tick, by zeroing their health directly.
+   *
+   * Death is the state that broke worst in M1: the server used to consume and
+   * ACK a command for a dead player and then not simulate it, which is the one
+   * thing the whole architecture says never to do.
+   */
+  killAtTick?: number;
 }
 
 export interface TraceRow {
@@ -119,6 +137,13 @@ export interface LoopResult {
    * the server has now.
    */
   worstPenetrationM: number;
+  /** Corrections caused by the weapon disagreeing rather than the position. */
+  ammoCorrections: number;
+  /** Did the CLIENT's predicted state ever carry STATE.Downed? */
+  clientDowned: boolean;
+  /** Client and server magazine at the end of the run. Must be equal. */
+  clientAmmo: number;
+  serverAmmo: number;
   trace: TraceRow[];
   adoptions: number;
   finalClientZ: number;
@@ -176,6 +201,7 @@ export function runLoop(opts: LoopOptions): LoopResult {
   // in the same place on both sides, or prediction corrects every tick.
   const propBounds = new DynamicBoxWorld();
   const prediction = new Prediction(new CompositeWorld(GREYBOX_M0_WORLD, propBounds));
+  if (opts.weapon === true) prediction.equip(M1_WEAPON, conn.weaponSeed);
   const clientHistory = new Map<number, Map<number, EntitySnapshot>>();
   const emptyBaseline = new Map<number, EntitySnapshot>();
   const quat = { x: 0, y: 0, z: 0, w: 1 };
@@ -195,6 +221,7 @@ export function runLoop(opts: LoopOptions): LoopResult {
   let snapBacks = 0;
   let worstSnapBack = 0;
   let starvedTicks = 0;
+  let clientDowned = false;
   let worstPenetration = 0;
   let worstPenetrationSleeping = 0;
   const trace: TraceRow[] = [];
@@ -205,6 +232,9 @@ export function runLoop(opts: LoopOptions): LoopResult {
     // (a settle phase, a warm-up) — the packets are then scheduled in a future
     // the loop never reaches, and every test quietly becomes "client alone".
     const serverTick = room.world.tick;
+    if (opts.killAtTick !== undefined && serverTick === opts.killAtTick) {
+      Health.current[conn.eid] = 0;
+    }
     // --- client frames for this slice of wall-clock time -------------------
     // The client runs on rAF, the server on its own deadline clock. They agree
     // on rate only on average, which is exactly the source of the trouble.
@@ -230,6 +260,8 @@ export function runLoop(opts: LoopOptions): LoopResult {
         } as LinkPacket);
       }
     }
+
+    if ((prediction.state.flags & STATE.Downed) !== 0) clientDowned = true;
 
     // --- deliver input -----------------------------------------------------
     // Ascending, so a burst of packets enqueues in the order they were sent.
@@ -360,6 +392,10 @@ export function runLoop(opts: LoopOptions): LoopResult {
     serverY: Position.y[conn.eid]!,
     serverZ: Position.z[conn.eid]!,
     room,
+    ammoCorrections: prediction.stats.ammoCorrections,
+    clientDowned,
+    clientAmmo: prediction.weapon.ammoMag,
+    serverAmmo: WeaponSlot.ammoMag[conn.eid]!,
     corrections: prediction.stats.corrections,
     worstErrorM: prediction.stats.worstErrorM,
     worstSnapBackM: worstSnapBack,

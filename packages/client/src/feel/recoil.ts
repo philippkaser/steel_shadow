@@ -91,8 +91,30 @@ export class CameraKick {
    * way to make that true is to let the player's input eat into the
    * accumulated kick rather than being added on top of it.
    */
-  update(dt: number, lookDeltaPitch: number, lookDeltaYaw: number): void {
+  /**
+   * `firing` is not decoration — it decides where recovery pulls back TO.
+   *
+   * `returnFrac` is the brief's "returns to ~70% of origin", and it describes
+   * behaviour WITHIN a spray: 30% of the climb is left standing so a long burst
+   * has to be pulled down. Left as the permanent rest point it is a slow
+   * disaster — every burst adds another 30%, nothing ever gives it back, and
+   * after half a magazine of trigger discipline the player is aiming at the
+   * ceiling and has no idea why. It reads as the view spontaneously turning.
+   *
+   * So while the trigger is down, recovery pulls to `(1 − returnFrac)` of the
+   * peak. The moment it is released, the rest point decays to zero and the view
+   * recentres completely.
+   */
+  update(dt: number, lookDeltaPitch: number, lookDeltaYaw: number, firing = false): void {
     const v = feel.view;
+
+    // Two rates, because they have opposite jobs. See `recentrePerSec`.
+    const recoverPerSec = firing ? v.camReturnPerSec : v.camRecentrePerSec;
+    if (!firing) {
+      const settle = v.camRecentrePerSec * DEG * dt;
+      this.restPitch = approach(this.restPitch, 0, settle);
+      this.restYaw = approach(this.restYaw, 0, settle);
+    }
 
     // The player fighting the recoil reduces what is left to recover, so a
     // perfectly-compensated spray leaves nothing to snap back when it stops.
@@ -109,8 +131,9 @@ export class CameraKick {
       this.targetYaw -= s * eaten;
     }
 
-    // Recover towards the rest point, which is `1 - returnFrac` of the peak.
-    const back = v.camReturnPerSec * DEG * dt;
+    // Recover towards the rest point, which is `1 - returnFrac` of the peak
+    // while firing and zero once the trigger is up.
+    const back = recoverPerSec * DEG * dt;
     this.targetPitch = approach(this.targetPitch, this.restPitch, back);
     this.targetYaw = approach(this.targetYaw, this.restYaw, back);
 

@@ -44,8 +44,12 @@ export interface ViewFeel {
   camReturnFrac: number;
   /** Degrees/sec the kick is applied at. High = snappy, low = a shove. */
   camRisePerSec: number;
-  /** Degrees/sec the kick recovers at. */
+  /** Degrees/sec the kick recovers at while the trigger is DOWN. Must lose to
+   *  the climb, or the spray has no vertical pattern. */
   camReturnPerSec: number;
+  /** Degrees/sec the view recentres at once the trigger is RELEASED. Must beat
+   *  the climb, or the view creeps upward across a session. */
+  camRecentrePerSec: number;
 
   // --- viewmodel kick ------------------------------------------------------
   // Deliberately a SECOND, independent system. CLAUDE.md: "Recoil is two
@@ -149,6 +153,7 @@ function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
     camReturnFrac: cam.returnFrac,
     camRisePerSec: cam.risePerSec / DEG,
     camReturnPerSec: cam.returnPerSec / DEG,
+    camRecentrePerSec: cam.recentrePerSec / DEG,
 
     vmKickBack: vm.kickBack,
     vmKickUp: vm.kickUp,
@@ -249,6 +254,7 @@ export function exportFeelJson(): string {
           returnFrac: round(v.camReturnFrac),
           risePerSec: round(v.camRisePerSec),
           returnPerSec: round(v.camReturnPerSec),
+          recentrePerSec: round(v.camRecentrePerSec),
         },
         viewmodel: {
           kickBack: round(v.vmKickBack),

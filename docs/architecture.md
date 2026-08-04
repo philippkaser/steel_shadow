@@ -1133,3 +1133,138 @@ than a bug.
 - **Is 250 ms the right lag-comp clamp?** §11.4 proposes 200 ms and is still
   unaccepted, so it is still 250. One constant.
 - **The gun is not signed off.** It cannot be, without audio and a viewmodel.
+
+
+---
+
+## 17. The M1 desync, and the five faults behind it
+
+M1 shipped and played terribly: being stuck on nothing, the view drifting off
+target, hits not registering, and the player teleporting. Five separate faults,
+all in code that reviewed cleanly and all invisible to a 280-test suite. They
+are recorded together because the pattern behind them is more useful than any
+one of them.
+
+**The pattern: every fault was a place where the two sides did the same thing
+from different starting points, or one side did something the other never saw.**
+M0 learned this about movement and wrote it into CLAUDE.md as "one client
+command is one simulation step, always". M1 broke it four more ways without
+touching movement at all.
+
+### 17.1 Two equip paths, one integer apart
+
+`Room.equipM1Weapon` and `Prediction.equip` each built a fresh `WeaponState`.
+They agreed on everything except `fireCreditQ8`: the client started a weapon
+fully credited so the first trigger pull fires immediately, the server started
+it at zero. The client therefore fired its first round three ticks before the
+server did, and the magazines were one apart from that moment on.
+
+That alone was survivable. What made it catastrophic is 17.3.
+
+Fixed by `equipWeapon` in `shared/sim/weapons.ts` — one implementation, called
+by both. This is exactly the "any gameplay rule implemented twice will diverge"
+rule, and it cost a single integer to prove.
+
+### 17.2 A dead player's command was acked but not simulated
+
+```
+client.advance();                        // consumes the command, sets the ack
+if (!this.isAlive(client.eid)) continue; // ...and then does not simulate it
+```
+
+The server told the client "I processed tick N" and did not move. The client,
+which had no way to know it was dead, kept predicting. For the 90 ticks of a
+death that is 90 corrections — felt as being stuck on nothing while something
+drags you backwards, then a teleport when the respawn lands.
+
+Fixed by making death a **simulated state** rather than a skipped step.
+`STATE.Downed` is replicated, `stepCharacter` reads it and does almost nothing
+(gravity still runs, so bodies fall), and `stepWeapon` refuses to fire. One
+command is one step again; the step is just nearly empty.
+
+### 17.3 A weapon disagreement moved the player
+
+The ammo check added during M1 escalated any magazine mismatch into a full
+positional correction — adopt the server's position, replay. So 17.1's
+one-round divergence became a correction on **every snapshot**, on a perfect
+link, while standing still. This is the fault that produced most of what the
+player actually felt.
+
+It also could not converge: adopting the magazine without the fire-rate
+accumulator behind it left the client agreeing on the round count and then
+firing the next round on a different tick, diverging again immediately. It
+oscillated ±1 forever.
+
+Fixed in two parts. The local block now carries `fireCreditQ8` and `shotIndex`
+(protocol v4, +4 bytes to a block only the owning client receives), so weapon
+reconciliation is exact rather than approximate — the same standard position has
+always been held to. And the correction rewinds the weapon to the acked tick and
+replays, rather than assigning the server's magazine to the present.
+
+Leaving those two fields off the wire was justified at the time on the grounds
+that both are pure functions of the command stream and therefore cannot diverge.
+That is true right up until one side runs a step the other did not, which is
+what 17.4 does.
+
+### 17.4 The server accrued fire credit on steps the client never ran
+
+`ClientConn.advance` fabricates a command in two cases: a client that has just
+joined and one that has gone silent past the grace window. Movement is allowed
+to run on those — gravity and settling do not wait for a packet, and M0 settled
+that deliberately. The **weapon** is not: credit accrued on a tick the client
+never simulated puts the server permanently ahead, so it fires a round earlier
+than the client predicted and the magazines diverge for the rest of the raid.
+Every join hit this, because the server runs neutral ticks before the first
+command arrives.
+
+Fixed by stepping the weapon only when `stepKind === Apply`.
+
+### 17.5 The client was never told it was dead
+
+The subtlest of the five, and it survived the first four fixes. `STATE.Downed`
+reached the client only inside a positional correction, because that is the only
+path that copied `block.stateFlags` into the predicted state. A player killed
+while standing still never diverged, was never corrected, and so never found
+out — they kept predicting as a live player, and the HUD kept saying they were
+fine. It only *looked* correct because a player who is not moving cannot
+visibly fail to move.
+
+Fixed with `SERVER_OWNED_STATE`: the bits nothing in the command stream implies
+(`Downed`, `Extracting`) are merged from the authoritative block on every fresh
+ack, while the predicted bits (`Grounded`, `Crouched`, `Ads`, `Sprinting`,
+`Reloading`) stay predicted.
+
+### 17.6 The view drifted upward all session
+
+Not a netcode fault, but it produced the same complaint — "suddenly looking in a
+different direction". Camera recovery pulled back to `1 − returnFrac` of the
+peak and stopped there. That is correct *within* a spray and it is the brief's
+"returns to ~70% of origin". As a permanent rest point it is a slow disaster:
+every burst leaves another 30% behind, nothing gives it back, and after a while
+the player is aiming at the ceiling with no idea why.
+
+Compounding it, recovery ran at 7.5°/s against a climb of 15.9°/s, so no pause
+short enough to be a pause could catch up.
+
+Fixed with two rates instead of one, because they have opposite jobs.
+`returnPerSec` applies while the trigger is down and must LOSE to the climb, or
+the spray has no vertical pattern. `recentrePerSec` applies once it is released
+and must BEAT the climb, or the view never comes home. One value cannot do both;
+picking one is choosing which failure you prefer.
+
+### 17.7 Why the tests did not catch any of it
+
+`test/netcode-loop.test.ts` drives the real `Room` against the real
+`Prediction` through a lossy link and was written precisely to catch this class
+of bug. It missed all five for one reason: **its client never equipped a
+weapon**, so every M1 code path was dark. The 280 tests around it all passed
+because each tested a piece in isolation, and every one of these faults lives in
+the seam between two pieces.
+
+`test/combat-loop.test.ts` closes it: the same harness, with the gun in it, plus
+death and respawn. On a clean link, standing still, holding the trigger, it
+asserts **zero** corrections — which is where this started, at sixty.
+
+The lesson worth keeping: an integration test that does not exercise a feature
+is not neutral about that feature, it is actively misleading, because the green
+suite reads as coverage.

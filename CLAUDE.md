@@ -18,10 +18,12 @@ right", and the gun cannot be judged without **audio** and a **viewmodel**,
 neither of which can be produced here. Everything they attach to exists and is
 tunable; see "Blocking M1" below.
 
-Four bugs that got through review and were caught by tests are recorded in
-`docs/architecture.md` §16 — the headline one is that the humanoid torso capsule
-swallowed the head, so headshots were geometrically impossible and registered
-silently as body shots.
+Two post-mortems are recorded in `docs/architecture.md`. §16 covers four bugs
+caught by tests — the headline being that the humanoid torso capsule swallowed
+the head, so headshots were geometrically impossible. §17 covers the five that
+were **not** caught and reached a play session as constant teleporting; the
+common cause is that `netcode-loop.test.ts` never equipped a weapon, so every M1
+path was dark while the suite stayed green.
 
 Read `README.md` for how to run it.
 
@@ -164,6 +166,21 @@ These are the ones that get violated by accident. Several should be CI checks
 - Area-of-interest culling is not an optimisation, it is the only anti-wallhack a
   browser client gets. It ships with the raid, not later.
 - Dev builds drop ~2% of outgoing snapshots, so the WebRTC swap isn't a surprise.
+- **A dead player is SIMULATED, not skipped.** `advance()` has already consumed
+  and acked the command by the time you know they are dead; skipping the step
+  reports progress the sim never made. Death is a replicated state the client
+  predicts, not a branch the server takes alone.
+- **The weapon advances only on a real command.** Movement may run on a
+  fabricated one (gravity does not wait for a packet); fire credit may not, or
+  the server ends up permanently ahead and the magazines diverge for the raid.
+- **A weapon disagreement must never move the player.** Rewind the weapon to the
+  acked tick and replay it, the same way position works. Assigning the server's
+  magazine to the present state credits the player with every round fired during
+  the latency window.
+- **Anything the command stream does not imply must be replicated every ack, not
+  only inside a correction.** `SERVER_OWNED_STATE`. A player killed while
+  standing still never diverges, so a flag that only rides along with a position
+  correction never arrives at all.
 - **Never drop a queued command.** The client predicted it; a command the server
   skips is a guaranteed correction. When a client runs ahead, run the extra
   steps to catch up — that is still one command, one step.

@@ -113,7 +113,7 @@ describe("a weapon JSON the code has never seen still works end to end", () => {
       crouchMult: 0.6,
     },
     recoil: {
-      camera: { kick: 2.2, kickYaw: 0.4, returnFrac: 0.65, risePerSec: 40, returnPerSec: 9 },
+      camera: { kick: 2.2, kickYaw: 0.4, returnFrac: 0.65, risePerSec: 40, returnPerSec: 9, recentrePerSec: 50 },
       viewmodel: { kickBack: 0.08, kickUp: 0.03, kickRotDeg: 6, risePerSec: 70, returnPerSec: 15 },
       traumaPerShot: 0.3,
     },
@@ -250,7 +250,7 @@ function rawMinimal(): Record<string, unknown> {
       crouchMult: 0.7,
     },
     recoil: {
-      camera: { kick: 1, kickYaw: 0.2, returnFrac: 0.7, risePerSec: 30, returnPerSec: 8 },
+      camera: { kick: 1, kickYaw: 0.2, returnFrac: 0.7, risePerSec: 30, returnPerSec: 8, recentrePerSec: 45 },
       viewmodel: { kickBack: 0.05, kickUp: 0.02, kickRotDeg: 4, risePerSec: 60, returnPerSec: 13 },
       traumaPerShot: 0.2,
     },

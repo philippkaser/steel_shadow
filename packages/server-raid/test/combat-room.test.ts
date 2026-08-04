@@ -379,82 +379,94 @@ describe("the tick order", () => {
   });
 });
 
-describe("hip fire at range is genuinely inaccurate", () => {
-  test("a sustained burst at a small target 25 m away mostly misses", () => {
-    // This is the behaviour that made the first end-to-end smoke run look
-    // broken: 35 rounds resolved and nothing hit. It is not a bug. A 2.4° hip
-    // cone at 25 m is a 1 m circle, the spray climbs 4° after eight rounds, and
-    // a drone is half a metre wide. Asserting it means a future "fix" that
-    // makes hip fire a laser has to argue with a test.
+describe("aiming beats spraying, and that gap is the weapon's design", () => {
+  /**
+   * Fire at a drone parked `distance` away and report the hit rate.
+   *
+   * `spray` holds the trigger down; otherwise it places single shots with a gap
+   * longer than `sprayResetTicks`, so the pattern never leaves index 0.
+   *
+   * The absolute numbers here are NOT stable enough to assert against: a drone
+   * steers every tick, so it has moved up to 11 cm from where the test put it by
+   * the time the shot resolves, and the server rewinds 100 ms on top of that.
+   * The RATIO is stable, and the ratio is the thing the weapon is for.
+   */
+  function accuracy(spray: boolean, distance: number, ads: boolean): number {
     const { room, rec } = makeRoom(1);
     const drone = room.droneEids[0]!;
     const shooter = rec.conn.eid;
+
+    // Stand the shooter in the doorway line, z=0.
+    //
+    // The greybox has a central divider at x∈[−1,1] running z −14..−4 and
+    // 4..14, with a gap between. A 25 m shot along +X from the default spawn
+    // (z=−11) goes straight through that divider — so an earlier version of
+    // this test measured a wall and read it as "hip fire is inaccurate", which
+    // it also is, but not for the reason being asserted.
+    Position.z[shooter] = 0;
     const eye = {
       x: Position.x[shooter]!,
       y: Position.y[shooter]! + eyeHeight(0),
-      z: Position.z[shooter]!,
+      z: 0,
     };
-    const target = { x: eye.x + 25, y: 1.2, z: eye.z };
+    const stand = { x: eye.x + distance, y: 1.2, z: 0 };
 
-    for (let tick = 1; tick <= 60; tick++) {
-      Position.x[drone] = target.x;
-      Position.y[drone] = target.y;
-      Position.z[drone] = target.z;
-      Health.current[drone] = M1_DRONE.health; // keep it alive to keep shooting
-      const core = {
-        x: target.x,
-        y: target.y + M1_DRONE.hitbox.zones[HITZONE.Head]!.y0,
-        z: target.z,
-      };
-      const { yaw, pitch } = look(eye, core);
-      rec.conn.enqueueInput([cmd(1 << BUTTON.Fire, yaw, pitch)], tick);
-      room.tick();
-    }
-
-    expect(room.shotsResolved).toBeGreaterThan(15);
-    const accuracy = rec.hitConfirms.length / room.shotsResolved;
-    expect(accuracy).toBeLessThan(0.5);
-  });
-
-  test("the same shooter, aimed, placing disciplined single shots connects", () => {
-    // The other half of the claim: the weapon is accurate when used properly.
-    // Without this the first test would also pass if hit registration were
-    // simply broken. ADS plus trigger discipline is what "properly" means —
-    // and the gap between the two numbers IS the weapon's design.
-    const { room, rec } = makeRoom(1);
-    const drone = room.droneEids[0]!;
-    const shooter = rec.conn.eid;
-    const eye = {
-      x: Position.x[shooter]!,
-      y: Position.y[shooter]! + eyeHeight(0),
-      z: Position.z[shooter]!,
-    };
-    const target = { x: eye.x + 8, y: 1.2, z: eye.z };
-
-    let fired = 0;
+    // Rounds the PLAYER fired, counted from their magazine.
+    //
+    // `room.shotsResolved` cannot be the denominator: the drone shoots back and
+    // its rounds resolve through the same function, so they land in that
+    // counter too and drag the hit rate down by however aggressive the AI
+    // happens to be. Summing magazine decrements is exact and survives reloads.
+    let rounds = 0;
+    let lastMag = WeaponSlot.ammoMag[shooter]!;
     for (let tick = 1; tick <= 150; tick++) {
-      Position.x[drone] = target.x;
-      Position.y[drone] = target.y;
-      Position.z[drone] = target.z;
-      Health.current[drone] = M1_DRONE.health;
+      Position.x[drone] = stand.x;
+      Position.y[drone] = stand.y;
+      Position.z[drone] = stand.z;
+      Health.current[drone] = M1_DRONE.health; // keep it alive to keep shooting
       const chassis = {
-        x: target.x,
-        y: target.y + M1_DRONE.hitbox.zones[HITZONE.Torso]!.y0 + 0.08,
-        z: target.z,
+        x: stand.x,
+        y: stand.y + M1_DRONE.hitbox.zones[HITZONE.Torso]!.y0 + 0.08,
+        z: stand.z,
       };
       const { yaw, pitch } = look(eye, chassis);
-      const firing = tick % 15 === 1;
-      if (firing) fired++;
-      const buttons = (1 << BUTTON.Ads) | (firing ? 1 << BUTTON.Fire : 0);
+      const firing = spray || tick % 15 === 1;
+      const buttons = (ads ? 1 << BUTTON.Ads : 0) | (firing ? 1 << BUTTON.Fire : 0);
       rec.conn.enqueueInput([cmd(buttons, yaw, pitch)], tick);
       room.tick();
-    }
 
-    expect(fired).toBeGreaterThan(5);
-    // Not 1.0: the drone steers every tick, so it has moved up to 11 cm from
-    // where the test put it by the time the shot resolves. The gap between this
-    // number and the hip-fire number above IS the weapon's design.
-    expect(rec.hitConfirms.length / fired).toBeGreaterThan(0.6);
+      const mag = WeaponSlot.ammoMag[shooter]!;
+      if (mag < lastMag) rounds += lastMag - mag;
+      lastMag = mag;
+    }
+    return rounds === 0 ? 0 : rec.hitConfirms.length / rounds;
+  }
+
+  test("a sustained hip-fire burst at 25 m mostly misses", () => {
+    // Not a bug. A 2.4° hip cone at 25 m is a 1 m circle, the spray climbs 4°
+    // after eight rounds, and a drone is half a metre wide. This is the number
+    // that made the first end-to-end smoke run look broken.
+    expect(accuracy(true, 25, false)).toBeLessThan(0.35);
+  });
+
+  test("aimed, disciplined shots are several times better at the same range", () => {
+    // The other half of the claim, and the reason the first test is not simply
+    // evidence that hit registration is broken.
+    const sprayed = accuracy(true, 25, false);
+    const placed = accuracy(false, 25, true);
+    expect(placed).toBeGreaterThan(sprayed * 2);
+    expect(placed).toBeGreaterThan(0.4);
+  });
+
+  test("closing the distance rescues HIP fire, but aimed fire never needed it", () => {
+    // The honest version of "range matters". The ADS cone is 0.15° — 6.5 cm at
+    // 25 m, against a 26 cm chassis — so aimed fire is limited by the drone's
+    // own movement at both ranges, not by the range. Asserting that aiming
+    // improves with proximity would be asserting something the weapon does not
+    // do. The HIP cone is 2.4°, which is 33 cm at 8 m and 1.05 m at 25 m, and
+    // that is a real and large difference.
+    expect(accuracy(true, 8, false)).toBeGreaterThan(accuracy(true, 25, false) * 2);
+    expect(accuracy(false, 25, true)).toBeGreaterThan(accuracy(true, 8, false));
   });
 });
 

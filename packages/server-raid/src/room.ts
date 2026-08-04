@@ -49,6 +49,7 @@ import {
   createGameWorld,
   createWeaponState,
   createWeaponStepResult,
+  equipWeapon,
   dcos,
   dsin,
   dequantizeMoveAxis,
@@ -131,6 +132,7 @@ const scratchCmd: Command = {
   subtick: 0,
 };
 const weaponResult = createWeaponStepResult();
+const scratchEquip = createWeaponState();
 const shotBuffer: FiredShot[] = Array.from({ length: MAX_SHOTS_PER_ENTITY_TICK }, createFiredShot);
 const droneShotBuffer: FiredShot[] = [createFiredShot()];
 const resolution = createShotResolution();
@@ -359,11 +361,11 @@ export class Room {
   }
 
   private equipM1Weapon(eid: number, seed: number): void {
-    const cfg = M1_WEAPON;
-    const w = createWeaponState(cfg.id, seed);
-    w.ammoMag = cfg.magazine;
-    w.ammoReserve = cfg.reserve;
-    writeWeapon(eid, w);
+    // `equipWeapon` is shared with the client's prediction, and it has to be:
+    // when the two sides built this state separately they disagreed about the
+    // starting fire credit, which put every firing player in a permanent
+    // correction loop. See the comment on `equipWeapon`.
+    writeWeapon(eid, equipWeapon(scratchEquip, M1_WEAPON, seed));
   }
 
   removeClient(clientId: number): void {
@@ -424,8 +426,20 @@ export class Room {
       // Hold: no command for this tick, and the client is still healthy. Do not
       // advance them at all — one command is one step, or prediction breaks.
       // See the comment on ClientConn.advance().
+      // Death is derived from health, here, once per tick, before anything
+      // reads the flag. Setting `Downed` only on the damage path leaves any
+      // other route to zero health — a scripted kill, a future hazard, a
+      // fall — producing a player who is dead to the hit resolver and alive to
+      // the movement step. One source of truth: health.
+      this.syncDeathState(client.eid, tick);
+
       if (client.stepKind === StepKind.Hold) continue;
-      if (!this.isAlive(client.eid)) continue;
+      // A dead player is NOT skipped. `advance()` has already consumed and
+      // acked their command, so skipping the step would report progress the sim
+      // never made — the exact "one command is one step" violation the whole
+      // architecture is built to avoid. `stepCharacter` reads STATE.Downed and
+      // does almost nothing; the client, which receives that flag, predicts the
+      // same nothing.
 
       readCharacter(client.eid, scratchChar);
       readWeapon(client.eid, scratchWeapon);
@@ -459,7 +473,18 @@ export class Room {
         }
 
         const move = stepCharacter(scratchChar, scratchCmd, this.collision);
-        this.stepClientWeapon(client, tick);
+
+        // The weapon advances ONLY on a real client command.
+        //
+        // Movement is allowed to run on a fabricated one — gravity and settling
+        // do not wait for a packet, and M0 settled that. The weapon is not:
+        // fire credit accrued on a tick the client never simulated puts the
+        // server permanently ahead, so it fires a round earlier than the client
+        // predicted, the magazines diverge by one, and they stay diverged. That
+        // happens on every join, because the server runs neutral ticks before
+        // the first command arrives, and again whenever a connection goes quiet
+        // long enough that the server starts simulating from last intent.
+        if (client.stepKind === StepKind.Apply) this.stepClientWeapon(client, tick);
 
         if (this.physics !== null) {
           this.pushContactedProps(move);
@@ -679,6 +704,29 @@ export class Room {
     }
   }
 
+  /**
+   * Keep `STATE.Downed` and the respawn timer in step with health.
+   *
+   * Idempotent and cheap. It runs before the character step so the replicated
+   * flag the client predicts from is already correct this tick, rather than one
+   * tick late.
+   */
+  private syncDeathState(eid: number, tick: number): void {
+    const dead = Health.current[eid]! === 0;
+    const flagged = (MoveState.flags[eid]! & STATE.Downed) !== 0;
+    if (dead === flagged) return;
+
+    if (dead) {
+      MoveState.flags[eid] = MoveState.flags[eid]! | STATE.Downed;
+      Velocity.x[eid] = 0;
+      Velocity.y[eid] = 0;
+      Velocity.z[eid] = 0;
+      if (!this.respawnAt.has(eid)) this.respawnAt.set(eid, tick + RESPAWN_TICKS);
+    } else {
+      MoveState.flags[eid] = MoveState.flags[eid]! & ~STATE.Downed;
+    }
+  }
+
   private onDeath(
     killerEid: number,
     victimEid: number,
@@ -705,12 +753,9 @@ export class Room {
       return;
     }
 
-    const victimFlags = MoveState.flags[victimEid]!;
-    MoveState.flags[victimEid] = victimFlags | STATE.Downed;
-    Velocity.x[victimEid] = 0;
-    Velocity.y[victimEid] = 0;
-    Velocity.z[victimEid] = 0;
-    this.respawnAt.set(victimEid, tick + RESPAWN_TICKS);
+    // The flag and the respawn timer are `syncDeathState`'s job — it derives
+    // both from health, so every route to zero produces the same death.
+    this.syncDeathState(victimEid, tick);
   }
 
   /**
@@ -736,6 +781,7 @@ export class Room {
       Velocity.z[eid] = 0;
       MoveState.flags[eid] = 0;
       Health.current[eid] = Health.max[eid]!;
+      this.syncDeathState(eid, tick);
       this.equipM1Weapon(eid, WeaponSlot.seed[eid]!);
       this.physics?.setPlayerPosition(eid, spawn.x, spawn.y, spawn.z, false);
     }

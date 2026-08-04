@@ -50,7 +50,20 @@ export interface CameraRecoilConfig {
   returnFrac: number;
   /** Degrees per second the kick is applied at (rise), and recovered at. */
   risePerSec: number;
+  /**
+   * Recovery WHILE the trigger is down. Deliberately slow: it has to lose to
+   * the climb, or the spray pattern has no vertical component at all.
+   */
   returnPerSec: number;
+  /**
+   * Recovery once the trigger is RELEASED, degrees per second.
+   *
+   * A separate number because it has the opposite job. `returnPerSec` must be
+   * slower than the weapon's climb; this must be faster, or the view never gets
+   * back to centre between bursts and creeps upward all session. Setting one
+   * value for both means picking which of the two failures you prefer.
+   */
+  recentrePerSec: number;
 }
 
 export interface ViewmodelRecoilConfig {
@@ -259,6 +272,8 @@ export function parseWeaponConfig(key: string, raw: unknown): WeaponConfig {
         returnFrac: num(key, camRaw.returnFrac, "recoil.camera.returnFrac", 0, 1),
         risePerSec: num(key, camRaw.risePerSec, "recoil.camera.risePerSec", 0) * DEG_TO_RAD,
         returnPerSec: num(key, camRaw.returnPerSec, "recoil.camera.returnPerSec", 0) * DEG_TO_RAD,
+        recentrePerSec:
+          num(key, camRaw.recentrePerSec, "recoil.camera.recentrePerSec", 0) * DEG_TO_RAD,
       },
       viewmodel: {
         kickBack: num(key, vmRaw.kickBack, "recoil.viewmodel.kickBack", 0),

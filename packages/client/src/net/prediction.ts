@@ -18,7 +18,9 @@ import {
   createWeaponStepResult,
   dequantizeMoveAxis,
   dequantizePitch,
+  SERVER_OWNED_STATE,
   dequantizeYaw,
+  equipWeapon,
   eyeHeight,
   stepCharacter,
   stepWeapon,
@@ -175,15 +177,10 @@ export class Prediction {
   /** Equip, and seed the deterministic cone. Called from S_WELCOME. */
   equip(cfg: WeaponConfig, seed: number): void {
     this.weaponConfig = cfg;
-    this.weapon.configId = cfg.id;
-    this.weapon.seed = seed;
-    this.weapon.ammoMag = cfg.magazine;
-    this.weapon.ammoReserve = cfg.reserve;
-    this.weapon.fireCreditQ8 = cfg.fireIntervalQ8;
-    this.weapon.shotIndex = 0;
-    this.weapon.bloom = 0;
-    this.weapon.lastButtons = 0;
-    this.weapon.reloadEndTick = 0;
+    // Shared with the server's `Room.equipM1Weapon`. It must be: the two sides
+    // once initialised this state separately and disagreed about a single
+    // integer, which was enough to desynchronise every firing player.
+    equipWeapon(this.weapon, cfg, seed);
   }
 
   reset(x: number, y: number, z: number, yaw: number): void {
@@ -262,6 +259,16 @@ export class Prediction {
     if (ackedTick <= this.lastAckedTick) return;
     this.lastAckedTick = ackedTick;
 
+    // Server-owned state bits come across on every fresh ack, not only when a
+    // correction happens to carry them. Death is the case that matters: nothing
+    // in the command stream implies it, so a player killed while standing still
+    // would never diverge, never be corrected, and therefore never learn — they
+    // would keep predicting as a live player against a server that has frozen
+    // them, and the HUD would still say they were fine.
+    this.state.flags =
+      (this.state.flags & ~SERVER_OWNED_STATE) | (block.stateFlags & SERVER_OWNED_STATE);
+    copyCharacterState(this.state, this.prevState);
+
     const sx = dequantizePosXZ(block.qx);
     const sy = dequantizePosY(block.qy);
     const sz = dequantizePosXZ(block.qz);
@@ -299,7 +306,9 @@ export class Prediction {
         const predictedWeapon = this.history[idx]!.weapon;
         ammoDiverged =
           predictedWeapon.ammoMag !== block.ammoMag ||
-          predictedWeapon.ammoReserve !== block.ammoReserve;
+          predictedWeapon.ammoReserve !== block.ammoReserve ||
+          predictedWeapon.fireCreditQ8 !== block.fireCreditQ8 ||
+          predictedWeapon.shotIndex !== block.shotIndex;
         if (ammoDiverged) this.stats.ammoCorrections++;
       }
     } else {
@@ -398,6 +407,12 @@ export class Prediction {
     if (atTick !== null) copyWeaponState(atTick, this.weapon);
     this.weapon.ammoMag = block.ammoMag;
     this.weapon.ammoReserve = block.ammoReserve;
+    // The fire-rate accumulator and the spray index come across too. Adopting
+    // the magazine without them is what made this oscillate: the client would
+    // agree on the round count and then fire the NEXT one on a different tick,
+    // diverge again, and correct again, forever.
+    this.weapon.fireCreditQ8 = block.fireCreditQ8;
+    this.weapon.shotIndex = block.shotIndex;
   }
 
   /** Decay the visual correction offset. Called once per rendered frame. */

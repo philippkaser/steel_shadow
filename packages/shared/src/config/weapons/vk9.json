@@ -60,7 +60,14 @@
     "crouchMult": 0.72
   },
   "recoil": {
-    "camera": { "kick": 1.4, "kickYaw": 0.22, "returnFrac": 0.7, "risePerSec": 34, "returnPerSec": 7.5 },
+    "camera": {
+      "kick": 1.4,
+      "kickYaw": 0.22,
+      "returnFrac": 0.7,
+      "risePerSec": 34,
+      "returnPerSec": 7.5,
+      "recentrePerSec": 40
+    },
     "viewmodel": {
       "kickBack": 0.055,
       "kickUp": 0.022,

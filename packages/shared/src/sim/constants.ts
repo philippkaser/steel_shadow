@@ -193,6 +193,20 @@ export const STATE = {
   Sprinting: 1 << 6,
 } as const;
 
+/**
+ * State bits the SERVER owns outright, as opposed to the ones the client
+ * predicts from its own command stream.
+ *
+ * Grounded, Crouched, Ads, Sprinting and Reloading are all functions of the
+ * commands the client already has, so it predicts them and the server agrees.
+ * Downed and Extracting are not: nothing in the command stream says "you have
+ * been shot". The client has to be told, and it has to be told on EVERY ack
+ * rather than only when a position correction happens to carry the flags across
+ * — otherwise a player killed while standing still never finds out, keeps
+ * predicting as if alive, and the HUD never says so.
+ */
+export const SERVER_OWNED_STATE = STATE.Downed | STATE.Extracting;
+
 /** Replicated entity archetypes. Wire-visible — append only. */
 export const ARCHETYPE = {
   Player: 1,

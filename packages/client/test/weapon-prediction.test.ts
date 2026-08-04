@@ -116,6 +116,8 @@ class AuthoritativeSim {
       weaponSlot: M1_WEAPON.id,
       ammoMag: this.weapon.ammoMag,
       ammoReserve: this.weapon.ammoReserve,
+      fireCreditQ8: this.weapon.fireCreditQ8,
+      shotIndex: this.weapon.shotIndex,
     };
   }
 }

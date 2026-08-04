@@ -97,6 +97,39 @@ export function createWeaponState(configId = 0, seed = 0): WeaponState {
   };
 }
 
+/**
+ * Put a weapon in a player's hands. THE ONE IMPLEMENTATION.
+ *
+ * This exists because there were briefly two — the server built its state in
+ * `Room.equipM1Weapon` and the client built its own in `Prediction.equip` — and
+ * they disagreed about one field. The server started at zero fire credit and
+ * the client started fully credited, so the client fired its first round three
+ * ticks before the server did, the magazines diverged by one, and the
+ * reconciliation that resolved the disagreement did it by MOVING THE PLAYER.
+ * The result was a correction on nearly every snapshot, on a perfect link,
+ * while standing still.
+ *
+ * That is the whole argument for "any gameplay rule implemented twice will
+ * diverge", demonstrated on a single integer.
+ *
+ * A weapon is issued READY: `fireCreditQ8` starts at one full interval so the
+ * first trigger pull fires immediately rather than after a wind-up nobody asked
+ * for. `finishStep` maintains that invariant for the rest of its life.
+ */
+export function equipWeapon(s: WeaponState, cfg: WeaponConfig, seed: number): WeaponState {
+  s.configId = cfg.id;
+  s.seed = seed;
+  s.ammoMag = cfg.magazine;
+  s.ammoReserve = cfg.reserve;
+  s.fireCreditQ8 = cfg.fireIntervalQ8;
+  s.shotIndex = 0;
+  s.lastFireTick = -1000;
+  s.reloadEndTick = 0;
+  s.bloom = 0;
+  s.lastButtons = 0;
+  return s;
+}
+
 export function copyWeaponState(src: WeaponState, dst: WeaponState): WeaponState {
   dst.configId = src.configId;
   dst.ammoMag = src.ammoMag;
@@ -244,7 +277,11 @@ export function stepWeapon(
   result.reloadPhase = -1;
   result.dryFire = false;
 
-  const buttons = cmd.buttons;
+  // A dead player's trigger does nothing, on BOTH sides. Letting the client
+  // predict shots the server refuses means the magazines disagree for the rest
+  // of the raid, and every disagreement is another reconciliation.
+  // `STATE.Downed` is replicated, so the client knows within one round trip.
+  const buttons = (char.flags & STATE.Downed) !== 0 ? 0 : cmd.buttons;
   const prevButtons = s.lastButtons;
   s.lastButtons = buttons;
 

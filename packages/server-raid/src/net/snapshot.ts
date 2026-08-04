@@ -207,6 +207,8 @@ export function buildAndSendSnapshots(room: Room): void {
     localBlock.weaponSlot = WeaponSlot.configId[eid]!;
     localBlock.ammoMag = WeaponSlot.ammoMag[eid]!;
     localBlock.ammoReserve = WeaponSlot.ammoReserve[eid]!;
+    localBlock.fireCreditQ8 = WeaponSlot.fireCreditQ8[eid]!;
+    localBlock.shotIndex = WeaponSlot.shotIndex[eid]!;
     writeLocalBlock(w, localBlock);
 
     // The state this client will hold once it applies this packet — which is

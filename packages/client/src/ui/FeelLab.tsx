@@ -105,6 +105,9 @@ export function FeelLab({ raidHttpUrl }: FeelLabProps) {
         camReturnPerSec: slider(feel.view.camReturnPerSec, 0.5, 60, 0.5, (v) => {
           feel.view.camReturnPerSec = v;
         }),
+        camRecentrePerSec: slider(feel.view.camRecentrePerSec, 1, 200, 1, (v) => {
+          feel.view.camRecentrePerSec = v;
+        }),
       },
       { collapsed: false },
     ),

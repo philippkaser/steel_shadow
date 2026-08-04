@@ -120,6 +120,17 @@ export function copyCharacterState(src: CharacterState, dst: CharacterState): Ch
   return dst;
 }
 
+/** A dead player's command: their look angles, and no intent at all. */
+const downedCmd: Command = {
+  tick: 0,
+  buttons: 0,
+  moveX: 0,
+  moveY: 0,
+  yaw: 0,
+  pitch: 0,
+  subtick: 0,
+};
+
 const standHull: Hull = { radius: MOVE.hullRadius, height: MOVE.hullHeight };
 const crouchHull: Hull = { radius: MOVE.hullRadius, height: MOVE.hullCrouchHeight };
 
@@ -214,6 +225,34 @@ export function stepCharacter(
 ): MoveResult {
   s.yaw = cmd.yaw;
   s.pitch = cmd.pitch;
+
+  /**
+   * Death is a SIMULATED state, not a skipped step.
+   *
+   * The obvious implementation is for the server to notice the player is dead
+   * and skip them. It is also the single worst thing it can do, because the
+   * command has already been consumed and acked by then: the server reports "I
+   * processed tick N" and then does not move, while the client — which has no
+   * idea it is dead — keeps predicting. For the 90 ticks of a death that is 90
+   * corrections, felt as being stuck on nothing while something drags you
+   * backwards, followed by a teleport when the respawn lands.
+   *
+   * `STATE.Downed` is replicated in the local block, so the client adopts it on
+   * the next snapshot and predicts the freeze itself from then on. One command
+   * is still one step; the step just does almost nothing. The cost is a single
+   * correction at the moment of death, which is a real round trip and cannot be
+   * predicted away by anybody.
+   */
+  const downed = (s.flags & STATE.Downed) !== 0;
+  if (downed) {
+    // No input, no jump, no crouch toggle. Gravity and collision still run, so
+    // a body dropped off a ledge lands instead of hanging in the air.
+    s.flags &= ~(STATE.Sprinting | STATE.Ads);
+    downedCmd.tick = cmd.tick;
+    downedCmd.yaw = cmd.yaw;
+    downedCmd.pitch = cmd.pitch;
+    cmd = downedCmd;
+  }
 
   const wantsCrouch = (cmd.buttons & (1 << BUTTON.Crouch)) !== 0;
   const wasCrouched = (s.flags & STATE.Crouched) !== 0;

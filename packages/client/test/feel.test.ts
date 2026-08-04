@@ -15,6 +15,7 @@
  */
 
 import { beforeEach, describe, expect, test } from "bun:test";
+import { M1_WEAPON } from "@steel/shared";
 import { CameraKick, TraumaShake, ViewmodelKick } from "../src/feel/recoil.ts";
 import { feel, resetFeel } from "../src/feel/config.ts";
 
@@ -25,11 +26,16 @@ beforeEach(() => {
   resetFeel();
 });
 
-/** Run a kick forward with no player input for `seconds`. */
-function settle(kick: CameraKick, seconds: number): number {
+/**
+ * Run a kick forward with no player input for `seconds`.
+ *
+ * `firing` matters: while the trigger is down, recovery stops at
+ * `(1 − returnFrac)` of the peak; once released, the view recentres fully.
+ */
+function settle(kick: CameraKick, seconds: number, firing = true): number {
   let total = 0;
   for (let t = 0; t < seconds; t += DT) {
-    kick.update(DT, 0, 0);
+    kick.update(DT, 0, 0, firing);
     total += kick.deltaPitch;
   }
   return total;
@@ -39,7 +45,7 @@ describe("camera kick", () => {
   test("a shot moves the view up, over more than one frame", () => {
     const kick = new CameraKick();
     kick.addShot(0);
-    kick.update(DT, 0, 0);
+    kick.update(DT, 0, 0, true);
     const first = kick.deltaPitch;
     expect(first).toBeGreaterThan(0);
     // Not the whole kick at once — that is a teleporting crosshair, not recoil.
@@ -88,13 +94,13 @@ describe("camera kick", () => {
     const kick = new CameraKick();
     for (let i = 0; i < 8; i++) {
       kick.addShot(i);
-      kick.update(DT, 0, 0);
+      kick.update(DT, 0, 0, true);
     }
     const climbed = kick.pitchDeg;
     expect(climbed).toBeGreaterThan(0);
 
     // Now pull down by more than the accumulated kick.
-    for (let i = 0; i < 40; i++) kick.update(DT, -climbed * DEG * 0.1, 0);
+    for (let i = 0; i < 40; i++) kick.update(DT, -climbed * DEG * 0.1, 0, true);
     expect(kick.pitchDeg).toBeLessThan(climbed * 0.5);
   });
 
@@ -102,8 +108,60 @@ describe("camera kick", () => {
     // A first shot that jumps sideways reads as a broken gun, not as recoil.
     const kick = new CameraKick();
     kick.addShot(0);
-    kick.update(DT, 0, 0);
+    kick.update(DT, 0, 0, true);
     expect(Math.abs(kick.deltaYaw)).toBe(0);
+  });
+
+  test("releasing the trigger recentres the view completely", () => {
+    // The regression for permanent view drift. With the trigger held, recovery
+    // stops at 30% of the climb — correct, and the brief's intent. If it stayed
+    // there after release, every burst would add another 30% and the player
+    // would end up staring at the ceiling with no idea why.
+    const kick = new CameraKick();
+    for (let i = 0; i < 12; i++) {
+      kick.addShot(i);
+      kick.update(DT, 0, 0, true);
+    }
+    settle(kick, 1, true);
+    const held = kick.pitchDeg;
+    expect(held).toBeGreaterThan(0);
+
+    settle(kick, 4, false);
+    expect(kick.pitchDeg).toBeCloseTo(0, 4);
+  });
+
+  test("ten bursts do not accumulate view drift", () => {
+    // The complaint this comes from was "suddenly looking in a different
+    // direction". It was not sudden and it was not a jump: the view had been
+    // creeping upward all session, because recovery ran at 7.5°/s against a
+    // climb of 15.9°/s and every burst left more behind than the gap gave back.
+    //
+    // Recovery has to outrun the climb, which is a config number, not a
+    // structural one — hence the assertion is on the OUTCOME (drift is bounded
+    // near zero across many bursts) rather than on the rate.
+    const kick = new CameraKick();
+    const after: number[] = [];
+    for (let burst = 0; burst < 10; burst++) {
+      for (let i = 0; i < 6; i++) {
+        kick.addShot(i);
+        kick.update(DT, 0, 0, true);
+      }
+      settle(kick, 0.6, false);
+      after.push(kick.pitchDeg);
+    }
+    // Bounded, and no worse at the tenth burst than at the second.
+    expect(Math.abs(after[9]!)).toBeLessThan(0.05);
+    expect(Math.abs(after[9]!)).toBeLessThanOrEqual(Math.abs(after[1]!) + 1e-6);
+  });
+
+  test("recovery outruns the climb, or the view creeps up all session", () => {
+    // 680 RPM × 1.4° is 15.9°/s of climb. If `camReturnPerSec` is below that,
+    // no pause short enough to be a pause can give it back.
+    const climbPerSec = (M1_WEAPON.rpm / 60) * feel.view.camKickPitch;
+    // Released: must beat the climb, or the view never comes home.
+    expect(feel.view.camRecentrePerSec).toBeGreaterThan(climbPerSec);
+    // Held: must LOSE to it, or the spray pattern has no vertical component.
+    expect(feel.view.camReturnPerSec).toBeLessThan(climbPerSec);
   });
 
   test("reset clears everything, as a respawn must", () => {
@@ -111,18 +169,66 @@ describe("camera kick", () => {
     for (let i = 0; i < 10; i++) kick.addShot(i);
     settle(kick, 0.2);
     kick.reset();
-    kick.update(DT, 0, 0);
+    kick.update(DT, 0, 0, true);
     expect(kick.pitchDeg).toBe(0);
     expect(kick.deltaPitch).toBe(0);
   });
 });
 
 describe("viewmodel kick", () => {
-  test("is a SECOND system — faster and with more travel than the camera", () => {
-    // CLAUDE.md calls these two independent. Coupling them to one spring makes
-    // the gun feel welded to the camera instead of held.
-    expect(feel.view.vmRisePerSec).toBeGreaterThan(feel.view.camRisePerSec);
-    expect(feel.view.vmReturnPerSec).toBeGreaterThan(feel.view.camReturnPerSec);
+  test("is a SECOND system — independent of the camera in both directions", () => {
+    // CLAUDE.md: "Recoil is two independent systems: camera kick (returns to
+    // ~70%) and viewmodel kick (faster, more travel)." Independence is the
+    // property worth asserting, because coupling them to one spring is the
+    // classic mistake and it makes the gun feel welded to the camera.
+    //
+    // Deliberately NOT a comparison of their config numbers: the camera's rates
+    // are degrees per second and the viewmodel's are approach rates per second.
+    // An earlier version of this test compared them numerically and passed for
+    // no reason at all.
+    const vm = new ViewmodelKick();
+    vm.addShot();
+    for (let i = 0; i < 6; i++) vm.update(DT, 0, 0);
+    const withDefaults = vm.offsetZ;
+
+    // Move every camera number and the viewmodel must not notice.
+    feel.view.camKickPitch *= 4;
+    feel.view.camRisePerSec *= 4;
+    feel.view.camReturnPerSec *= 4;
+    feel.view.camRecentrePerSec *= 4;
+    const vm2 = new ViewmodelKick();
+    vm2.addShot();
+    for (let i = 0; i < 6; i++) vm2.update(DT, 0, 0);
+    expect(vm2.offsetZ).toBe(withDefaults);
+
+    // And the reverse: a camera kick is unaffected by the viewmodel's config.
+    resetFeel();
+    const cam = new CameraKick();
+    cam.addShot(0);
+    cam.update(DT, 0, 0, true);
+    const camDelta = cam.deltaPitch;
+    feel.view.vmKickBack *= 8;
+    feel.view.vmRisePerSec *= 8;
+    const cam2 = new CameraKick();
+    cam2.addShot(0);
+    cam2.update(DT, 0, 0, true);
+    expect(cam2.deltaPitch).toBe(camDelta);
+  });
+
+  test("the viewmodel returns fully — only the camera keeps a residual", () => {
+    // The camera deliberately holds `1 − returnFrac` of the climb during a
+    // spray; that is the brief's ~70% return and it is what makes a long burst
+    // need correcting. The gun in your hands has no such thing — a viewmodel
+    // that crept upward would simply drift off the bottom of the screen.
+    const vm = new ViewmodelKick();
+    for (let i = 0; i < 10; i++) {
+      vm.addShot();
+      vm.update(DT, 0, 0);
+    }
+    for (let t = 0; t < 3; t += DT) vm.update(DT, 0, 0);
+    expect(vm.offsetZ).toBeCloseTo(0, 5);
+    expect(vm.offsetY).toBeCloseTo(0, 5);
+    expect(vm.rotX).toBeCloseTo(0, 5);
   });
 
   test("a shot pushes the model back and up, then it returns", () => {
