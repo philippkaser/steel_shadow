@@ -14,6 +14,7 @@
 
 import {
   BUTTON,
+  DEV_STATE,
   MOVE,
   PROP,
   STATE,
@@ -77,6 +78,16 @@ export interface CharacterState {
   /** Ticks since leaving the ground, for coyote-time jumps. */
   coyoteTicks: number;
   /**
+   * Dev-only flags — `DEV_STATE`. Zero in a real raid.
+   *
+   * They live on the character state, and therefore inside the shared step,
+   * for the same reason `STATE.Downed` does: a dev power the server applies and
+   * the client does not predict is a correction on every tick it is active.
+   * Noclip in particular would be unusable that way — you would fly forward and
+   * be dragged back thirty times a second.
+   */
+  devFlags: number;
+  /**
    * The one dynamic body currently being pushed out of the way, or 0.
    *
    * This is simulation state, not a rendering nicety: it is derived from the
@@ -99,6 +110,7 @@ export function createCharacterState(x = 0, y = 0, z = 0): CharacterState {
     pitch: 0,
     flags: 0,
     coyoteTicks: 0,
+    devFlags: 0,
     yieldPropEid: 0,
     yieldTicks: 0,
   };
@@ -115,6 +127,7 @@ export function copyCharacterState(src: CharacterState, dst: CharacterState): Ch
   dst.pitch = src.pitch;
   dst.flags = src.flags;
   dst.coyoteTicks = src.coyoteTicks;
+  dst.devFlags = src.devFlags;
   dst.yieldPropEid = src.yieldPropEid;
   dst.yieldTicks = src.yieldTicks;
   return dst;
@@ -130,6 +143,91 @@ const downedCmd: Command = {
   pitch: 0,
   subtick: 0,
 };
+
+/** Reused result for the steps that do not touch the collision world. */
+const nullResult: MoveResult = {
+  x: 0,
+  y: 0,
+  z: 0,
+  vx: 0,
+  vy: 0,
+  vz: 0,
+  grounded: false,
+  contacts: [],
+  contactCount: 0,
+};
+
+function moveNothing(s: CharacterState): MoveResult {
+  nullResult.x = s.x;
+  nullResult.y = s.y;
+  nullResult.z = s.z;
+  nullResult.vx = 0;
+  nullResult.vy = 0;
+  nullResult.vz = 0;
+  nullResult.grounded = false;
+  nullResult.contactCount = 0;
+  return nullResult;
+}
+
+/**
+ * Noclip: fly, and pass through everything.
+ *
+ * No gravity, no collision, no friction — position is integrated straight from
+ * intent. Jump goes up and crouch goes down, which is the convention every
+ * engine uses and the only one nobody has to be told.
+ *
+ * It still runs through `clampToWorld`, because the wire format cannot
+ * represent a position outside the world bounds and a noclipping developer is
+ * exactly the person who will try.
+ */
+function stepNoclip(s: CharacterState, cmd: Command, dt: number): MoveResult {
+  const sy = dsin(s.yaw);
+  const cy = dcos(s.yaw);
+  const cp = dcos(s.pitch);
+  // Fly along the LOOK direction, not the ground plane: a noclip that cannot
+  // go up a lift shaft is a noclip nobody uses.
+  const forwardX = -sy * cp;
+  const forwardY = dsin(s.pitch);
+  const forwardZ = -cy * cp;
+
+  let vx = cy * cmd.moveX + forwardX * cmd.moveY;
+  let vy = forwardY * cmd.moveY;
+  let vz = -sy * cmd.moveX + forwardZ * cmd.moveY;
+  if ((cmd.buttons & (1 << BUTTON.Jump)) !== 0) vy += 1;
+  if ((cmd.buttons & (1 << BUTTON.Crouch)) !== 0) vy -= 1;
+
+  const len = Math.sqrt(vx * vx + vy * vy + vz * vz);
+  if (len > 1) {
+    vx /= len;
+    vy /= len;
+    vz /= len;
+  }
+
+  const speed =
+    MOVE.maxGroundSpeed * ((cmd.buttons & (1 << BUTTON.Sprint)) !== 0 ? NOCLIP_BOOST : 1);
+  s.vx = vx * speed;
+  s.vy = vy * speed;
+  s.vz = vz * speed;
+  s.x += s.vx * dt;
+  s.y += s.vy * dt;
+  s.z += s.vz * dt;
+  s.flags &= ~(STATE.Grounded | STATE.Crouched | STATE.Sprinting);
+  s.coyoteTicks = 0;
+  clampToWorld(s);
+
+  nullResult.x = s.x;
+  nullResult.y = s.y;
+  nullResult.z = s.z;
+  nullResult.vx = s.vx;
+  nullResult.vy = s.vy;
+  nullResult.vz = s.vz;
+  nullResult.grounded = false;
+  nullResult.contactCount = 0;
+  return nullResult;
+}
+
+/** Sprint multiplier while noclipping. A dev room is 100 m across. */
+const NOCLIP_BOOST = 4;
 
 const standHull: Hull = { radius: MOVE.hullRadius, height: MOVE.hullHeight };
 const crouchHull: Hull = { radius: MOVE.hullRadius, height: MOVE.hullCrouchHeight };
@@ -243,6 +341,19 @@ export function stepCharacter(
    * correction at the moment of death, which is a real round trip and cannot be
    * predicted away by anybody.
    */
+  // --- dev powers ----------------------------------------------------------
+  // Both are simulated on BOTH sides, from state the client is told about on
+  // every ack. A dev power that only the server knows is a correction loop.
+  if ((s.devFlags & DEV_STATE.Frozen) !== 0) {
+    s.vx = 0;
+    s.vy = 0;
+    s.vz = 0;
+    return moveNothing(s);
+  }
+  if ((s.devFlags & DEV_STATE.Noclip) !== 0) {
+    return stepNoclip(s, cmd, dt);
+  }
+
   const downed = (s.flags & STATE.Downed) !== 0;
   if (downed) {
     // No input, no jump, no crouch toggle. Gravity and collision still run, so

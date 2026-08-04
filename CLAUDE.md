@@ -11,7 +11,9 @@ blocked assets: a weapon defined entirely in JSON, lag-compensated hitscan on a
 96 KB hitbox ring, sub-tick fire stamps, deterministic spray and cone, the
 reliable event channel, damage, death, respawn, a sentry drone, the muzzle
 event, hit feedback, and a `leva` feel lab that writes authoritative numbers
-through to the server. 280 tests. No art — that is M2.
+through to the server. Plus a **dev room** — a second map with a 90 m range, a
+spray wall, a movement gym, a crate bay and a netcode bay, hot-swappable in
+place from an in-game dev panel. 337 tests. No art — that is M2.
 
 **M1 is not finished.** The brief says "don't leave it until I say the gun feels
 right", and the gun cannot be judged without **audio** and a **viewmodel**,
@@ -194,6 +196,20 @@ These are the ones that get violated by accident. Several should be CI checks
 - **Two pieces of code answering "where is this thing" differently is a bug.**
   Occupancy tested un-rotated bounds while collision used oriented ones, so a
   tilted crate went solid on top of the player and ejected them.
+- **A dev power is simulated, replicated state — never a server-side branch.**
+  Noclip and freeze go through the same shared movement step both sides run, via
+  `CharacterState.devFlags`, and the flags ride in the local block on every ack.
+  A server that quietly moved a noclipping player itself would be a correction
+  every tick for as long as the power was on. Same shape as death (§17.2).
+- **A map change is a re-insertion, and it MUST reset per-client input state.**
+  The client restarts its tick counter at 0 on `S_WELCOME`, so a server still
+  holding `highestSeenTick` from the old map rejects every command as a
+  duplicate. Nothing errors — the player simply cannot move, forever.
+  `ClientConn.resetForReinsert()`.
+- **Nothing may hardcode which map it is on.** `S_WELCOME.mapId` is the only way
+  either side learns the geometry, and `shared/map/registry.ts` is the only
+  place that turns an id into a `CollisionWorld`. The client hardcoding one map
+  while the server simulates another presents as corrections in mid-air.
 
 ---
 
@@ -247,9 +263,10 @@ bun run ids:sync     # append ids for new config files
 
 Raid server env: `PORT`, `STEEL_SEED`, `STEEL_PROPS` (sandbox crate count,
 default 24), `STEEL_DRONES` (default 3), `STEEL_SNAPSHOT_LOSS` (default 0.02
-outside production), `STEEL_FEEL_LAB=1` (enables the feel lab's write endpoint).
-Client query params: `?raid=ws://…`, `?loss=`, `?lab=1` (feel lab),
-`?debug=1` (exposes `window.__steel`).
+outside production), `STEEL_MAP` (default `m0_room`; the other is `dev_room`),
+`STEEL_DEV=1` (accept `C_DEV`), `STEEL_FEEL_LAB=1` (enables the feel lab's write
+endpoint). Client query params: `?raid=ws://…`, `?loss=`, `?lab=1` (feel lab),
+`?dev=1` (dev panel), `?debug=1` (exposes `window.__steel`).
 
 `bun run check` is CI. It enforces the hard rules above mechanically:
 `check:boundaries` fails a build where `shared` imports an engine or where

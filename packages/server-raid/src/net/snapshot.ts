@@ -143,6 +143,29 @@ export function buildAndSendSnapshots(room: Room): void {
     currentStates.set(eid, s2);
   }
 
+  // Dev-room targets. Replicated like a drone: position, facing, health.
+  for (let i = 0; i < room.targets_.length; i++) {
+    const eid = room.targets_[i]!.eid;
+    const s3 = takeState();
+    s3.eid = eid;
+    s3.qx = quantizePosXZ(Position.x[eid]!);
+    s3.qy = quantizePosY(Position.y[eid]!);
+    s3.qz = quantizePosXZ(Position.z[eid]!);
+    s3.qYaw = quantizeYaw(Rotation.yaw[eid]!);
+    s3.qPitch = 0;
+    s3.qvx = 0;
+    s3.qvy = 0;
+    s3.qvz = 0;
+    s3.qOri = 0;
+    s3.stateFlags = 0;
+    s3.health = Math.min(255, Health.current[eid]!);
+    s3.archetype = ARCHETYPE.Target;
+    s3.configId = 0;
+    s3.team = 255;
+    s3.name = "";
+    currentStates.set(eid, s3);
+  }
+
   // Physics props. Position and orientation only — they have no health, no
   // state flags and no name. A sleeping prop quantises to exactly what it
   // quantised to last tick, so `computeChangeMask` returns 0 and it costs
@@ -209,6 +232,7 @@ export function buildAndSendSnapshots(room: Room): void {
     localBlock.ammoReserve = WeaponSlot.ammoReserve[eid]!;
     localBlock.fireCreditQ8 = WeaponSlot.fireCreditQ8[eid]!;
     localBlock.shotIndex = WeaponSlot.shotIndex[eid]!;
+    localBlock.devFlags = client.devFlags;
     writeLocalBlock(w, localBlock);
 
     // The state this client will hold once it applies this packet — which is

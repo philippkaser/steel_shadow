@@ -46,6 +46,12 @@ export class BinaryReader {
     return v;
   }
 
+  i32(): number {
+    const v = this.view.getInt32(this.offset, true);
+    this.offset += 4;
+    return v;
+  }
+
   u32(): number {
     const v = this.view.getUint32(this.offset, true);
     this.offset += 4;

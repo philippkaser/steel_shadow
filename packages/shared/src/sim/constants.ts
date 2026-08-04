@@ -207,6 +207,29 @@ export const STATE = {
  */
 export const SERVER_OWNED_STATE = STATE.Downed | STATE.Extracting;
 
+/**
+ * Dev-only per-player state.
+ *
+ * Deliberately NOT part of the replicated `stateFlags` byte, for two reasons.
+ * That byte is full — seven of its eight bits are spoken for — and widening it
+ * would cost a byte per entity per tick for something no other client needs to
+ * know. And nobody else SHOULD know: whether you are noclipping is your
+ * business, so it rides in the local block, which only the owning client
+ * receives.
+ *
+ * These reach the sim through `CharacterState.devFlags`, which the shared
+ * movement step honours — so the client predicts noclip and freeze rather than
+ * being corrected into them. Death taught that lesson (architecture §17.2).
+ */
+export const DEV_STATE = {
+  /** Fly, and pass through everything. */
+  Noclip: 1 << 0,
+  /** Take no damage. */
+  God: 1 << 1,
+  /** Do not move at all, on either side. The sim's pause button. */
+  Frozen: 1 << 2,
+} as const;
+
 /** Replicated entity archetypes. Wire-visible — append only. */
 export const ARCHETYPE = {
   Player: 1,
@@ -216,4 +239,6 @@ export const ARCHETYPE = {
   ExtractZone: 5,
   /** Dynamic physics debris: crates, dropped kit, anything that tumbles. */
   Prop: 6,
+  /** A dev-room shooting dummy. Server-simulated, damageable, respawning. */
+  Target: 7,
 } as const;

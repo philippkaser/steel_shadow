@@ -102,6 +102,17 @@ export interface LoopOptions {
    * thing the whole architecture says never to do.
    */
   killAtTick?: number;
+  /**
+   * Dev commands to run on the server at a given server tick.
+   *
+   * Setting this also flips `devEnabled`, since the room refuses them otherwise.
+   * Only the per-player commands make sense here — `SetMap` re-welcomes every
+   * client, and this harness has no welcome path (see the dev-room room tests
+   * for that one).
+   */
+  dev?: readonly { tick: number; cmd: number; arg: number }[];
+  /** Set false to check that a server without STEEL_DEV=1 refuses them. */
+  devEnabled?: boolean;
 }
 
 export interface TraceRow {
@@ -141,6 +152,8 @@ export interface LoopResult {
   ammoCorrections: number;
   /** Did the CLIENT's predicted state ever carry STATE.Downed? */
   clientDowned: boolean;
+  /** The client's predicted dev flags at the end of the run. */
+  clientDevFlags: number;
   /** Client and server magazine at the end of the run. Must be equal. */
   clientAmmo: number;
   serverAmmo: number;
@@ -187,6 +200,7 @@ export function runLoop(opts: LoopOptions): LoopResult {
     });
   });
   room.addClient(conn, "loop");
+  if (opts.dev !== undefined) room.devEnabled = opts.devEnabled !== false;
   if (spawn !== undefined) {
     Position.x[conn.eid] = spawn.x;
     Position.y[conn.eid] = spawn.y;
@@ -234,6 +248,11 @@ export function runLoop(opts: LoopOptions): LoopResult {
     const serverTick = room.world.tick;
     if (opts.killAtTick !== undefined && serverTick === opts.killAtTick) {
       Health.current[conn.eid] = 0;
+    }
+    if (opts.dev !== undefined) {
+      for (const d of opts.dev) {
+        if (d.tick === serverTick) room.runDevCommand(conn, d.cmd, d.arg);
+      }
     }
     // --- client frames for this slice of wall-clock time -------------------
     // The client runs on rAF, the server on its own deadline clock. They agree
@@ -394,6 +413,7 @@ export function runLoop(opts: LoopOptions): LoopResult {
     room,
     ammoCorrections: prediction.stats.ammoCorrections,
     clientDowned,
+    clientDevFlags: prediction.state.devFlags,
     clientAmmo: prediction.weapon.ammoMag,
     serverAmmo: WeaponSlot.ammoMag[conn.eid]!,
     corrections: prediction.stats.corrections,

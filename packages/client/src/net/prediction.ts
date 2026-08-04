@@ -183,6 +183,29 @@ export class Prediction {
     equipWeapon(this.weapon, cfg, seed);
   }
 
+  /**
+   * Forget the acked-tick history, for a re-insertion (a join, or a map change).
+   *
+   * `lastAckedTick` is the trap. The server restarts its per-client tick
+   * counter when it re-welcomes, so its next ack is 1 — and `reconcile` ignores
+   * any ack that is not newer than the last one it folded in. A client holding
+   * 5000 from the previous map would discard every ack the new one sent and
+   * stand frozen in a room it could not leave, which is the same shape as the
+   * bug that made a map change unusable in the first place.
+   *
+   * Position is deliberately NOT set here: the first snapshot from the new map
+   * has no matching history entry, so `reconcile` adopts the server's state
+   * wholesale, which is exactly right.
+   */
+  reinsert(): void {
+    this.history.length = 0;
+    this.lastAckedTick = -1;
+    this.offsetX = 0;
+    this.offsetY = 0;
+    this.offsetZ = 0;
+    this.state.devFlags = 0;
+  }
+
   reset(x: number, y: number, z: number, yaw: number): void {
     this.history.length = 0;
     this.lastAckedTick = -1;
@@ -267,6 +290,10 @@ export class Prediction {
     // them, and the HUD would still say they were fine.
     this.state.flags =
       (this.state.flags & ~SERVER_OWNED_STATE) | (block.stateFlags & SERVER_OWNED_STATE);
+    // Dev powers arrive the same way and for the same reason: nothing in the
+    // command stream says "you are now noclipping", so the client has to be
+    // told, every ack, or it predicts walking while the server flies.
+    this.state.devFlags = block.devFlags;
     copyCharacterState(this.state, this.prevState);
 
     const sx = dequantizePosXZ(block.qx);

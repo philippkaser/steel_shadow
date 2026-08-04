@@ -9,52 +9,21 @@
  * No art in M0 — that is the point of M0. Flat materials, a grid, capsules.
  */
 
-import { GREYBOX_M0, MOVE } from "@steel/shared";
-import { useMemo, useRef } from "react";
+import { MOVE, mapById } from "@steel/shared";
+import { useRef } from "react";
 import type { Group, InstancedMesh } from "three";
 import { Color } from "three";
 import { Combat } from "./Combat.tsx";
+import { Greybox } from "./Greybox.tsx";
 import {
   DRONE_HEIGHT,
   MAX_DRONES,
   MAX_PROPS,
   MAX_REMOTES,
+  MAX_TARGETS,
   PROP_HALF,
   useGameFrame,
 } from "./useGameFrame.ts";
-
-function GreyboxRoom() {
-  // Built once, from the same box list the sim collides against — so what you
-  // see and what you hit can never drift apart.
-  const boxes = useMemo(() => {
-    return GREYBOX_M0.boxes.map((b, i) => ({
-      key: i,
-      position: [
-        (b.minX + b.maxX) / 2,
-        (b.minY + b.maxY) / 2,
-        (b.minZ + b.maxZ) / 2,
-      ] as [number, number, number],
-      scale: [b.maxX - b.minX, b.maxY - b.minY, b.maxZ - b.minZ] as [number, number, number],
-    }));
-  }, []);
-
-  return (
-    <group>
-      {boxes.map((b) => (
-        <mesh key={b.key} position={b.position} scale={b.scale}>
-          <boxGeometry args={[1, 1, 1]} />
-          <meshStandardMaterial color="#6e6e73" roughness={0.92} metalness={0.04} />
-        </mesh>
-      ))}
-      {boxes.map((b) => (
-        <mesh key={`w${b.key}`} position={b.position} scale={b.scale}>
-          <boxGeometry args={[1, 1, 1]} />
-          <meshBasicMaterial color="#101012" wireframe />
-        </mesh>
-      ))}
-    </group>
-  );
-}
 
 /**
  * Remote players.
@@ -69,8 +38,9 @@ function RemotesAndProps() {
   const props = useRef<InstancedMesh>(null);
   const drones = useRef<InstancedMesh>(null);
   const droneCores = useRef<InstancedMesh>(null);
+  const targets = useRef<InstancedMesh>(null);
   const viewmodel = useRef<Group>(null);
-  useGameFrame(capsules, facings, props, drones, droneCores, viewmodel);
+  useGameFrame(capsules, facings, props, drones, droneCores, targets, viewmodel);
 
   return (
     <group>
@@ -115,6 +85,14 @@ function RemotesAndProps() {
         />
       </instancedMesh>
 
+      {/* Dev-room shooting dummies. Player-shaped and player-sized, because the
+          whole point is that what you learn on them transfers — a target with
+          its own dimensions would teach you the wrong lead. */}
+      <instancedMesh ref={targets} args={[undefined, undefined, MAX_TARGETS]} frustumCulled={false}>
+        <capsuleGeometry args={[MOVE.hullRadius, MOVE.hullHeight - MOVE.hullRadius * 2, 4, 8]} />
+        <meshStandardMaterial color="#b4b0a4" roughness={0.85} metalness={0.02} />
+      </instancedMesh>
+
       {/* PLACEHOLDER VIEWMODEL — one of M1's two blocked assets.
           architecture §12.5 asks for a viewmodel .glb and a hand rig; neither
           can be generated here and "a viewmodel that feels good is art". This
@@ -134,7 +112,8 @@ function RemotesAndProps() {
   );
 }
 
-export function Scene() {
+export function Scene({ mapId }: { mapId: number }) {
+  const map = mapById(mapId);
   return (
     <>
       {/* Lighting is placeholder and deliberately flat. The real look — GTAO,
@@ -146,7 +125,7 @@ export function Scene() {
       <hemisphereLight args={["#c2c6cc", "#26262b", 1.6]} />
       <directionalLight position={[12, 18, 8]} intensity={1.9} color="#e8e4dc" />
       <directionalLight position={[-14, 6, -10]} intensity={0.7} color="#9fb4c4" />
-      <GreyboxRoom />
+      <Greybox boxes={map.boxes} />
       <RemotesAndProps />
       <Combat />
     </>

@@ -18,7 +18,11 @@ import type { BinaryReader } from "./reader.ts";
 import type { BinaryWriter } from "./writer.ts";
 
 /**
- * Bumped to 4: the local block carries the weapon's fire credit and spray index.
+ * Bumped to 5: `C_DEV` and a `devFlags` byte in the local block. Both are dev
+ * facilities and both shift byte offsets, so a stale tab has to be turned away
+ * rather than allowed to misparse every snapshot.
+ *
+ * v4: the local block carries the weapon's fire credit and spray index.
  *
  * They were left off on the grounds that both are pure functions of the command
  * stream and therefore cannot diverge. That is true right up until the server
@@ -31,7 +35,7 @@ import type { BinaryWriter } from "./writer.ts";
  * v3: sub-tick fire stamps, the cone seed in S_WELCOME, S_EVENT_BATCH.
  * v2: `inputBacklog` in the snapshot header (client tick steering).
  */
-export const PROTO_VERSION = 4;
+export const PROTO_VERSION = 5;
 
 export const MsgId = {
   // client → server
@@ -40,6 +44,8 @@ export const MsgId = {
   C_ACTION: 0x03,
   C_PING: 0x04,
   C_ACK_EVENT: 0x05,
+  /** Dev room only. Refused unless the server was started with STEEL_DEV=1. */
+  C_DEV: 0x06,
   // server → client
   S_WELCOME: 0x80,
   S_REJECT: 0x81,
@@ -247,9 +253,18 @@ export interface LocalBlock {
    */
   fireCreditQ8: number;
   shotIndex: number;
+  /**
+   * `DEV_STATE` bits — noclip, god, frozen.
+   *
+   * In the local block rather than the replicated entity `stateFlags` for two
+   * reasons: that byte has one bit left and these are three, and nobody else
+   * needs to know you are noclipping. The owning client is the only one that
+   * receives this.
+   */
+  devFlags: number;
 }
 
-export const LOCAL_BLOCK_BYTES = 27;
+export const LOCAL_BLOCK_BYTES = 28;
 export const SNAPSHOT_HEADER_BYTES = 13;
 
 export function createLocalBlock(): LocalBlock {
@@ -269,6 +284,7 @@ export function createLocalBlock(): LocalBlock {
     ammoReserve: 0,
     fireCreditQ8: 0,
     shotIndex: 0,
+    devFlags: 0,
   };
 }
 
@@ -410,7 +426,8 @@ export function writeLocalBlock(w: BinaryWriter, b: LocalBlock): void {
     .u16(b.ammoMag)
     .u16(b.ammoReserve)
     .u16(b.fireCreditQ8)
-    .u16(b.shotIndex);
+    .u16(b.shotIndex)
+    .u8(b.devFlags);
 }
 
 export function writeEntityRecord(w: BinaryWriter, e: EntitySnapshot, mask: number): void {
@@ -488,6 +505,7 @@ export function readSnapshot(r: BinaryReader, out: DecodedSnapshot): DecodedSnap
   b.ammoReserve = r.u16();
   b.fireCreditQ8 = r.u16();
   b.shotIndex = r.u16();
+  b.devFlags = r.u8();
 
   out.removed.length = 0;
   const removedCount = r.u8();
@@ -579,5 +597,52 @@ export function applySnapshot(
     }
     if (rec.mask & CHANGE.Orientation) target.qOri = s.qOri;
   }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// C_DEV — 0x06  (dev room only)
+// ---------------------------------------------------------------------------
+
+/**
+ * Dev commands, on the websocket rather than over HTTP.
+ *
+ * The alternative — a `/dev/…` endpoint like the feel lab's — cannot identify
+ * WHICH client is asking without inventing a session, and every one of these
+ * except the map change is per-player. The socket already knows.
+ *
+ * The whole message is refused unless the raid server was started with
+ * `STEEL_DEV=1`, so none of it is reachable in a deployed build.
+ */
+export const DevCmd = {
+  /** `arg` is a map id. Everyone is re-inserted; see Room.setMap. */
+  SetMap: 1,
+  /** `arg` is an index into the map's `stations`. */
+  Teleport: 2,
+  /** `arg` is a `DEV_STATE` bit to toggle. */
+  ToggleDev: 3,
+  /** `arg` drones to keep alive in the room. */
+  SetDrones: 4,
+  /** Advance the sim `arg` ticks while frozen, then freeze again. */
+  Step: 5,
+  /** Put every target and drone back. `arg` is ignored. */
+  Reset: 6,
+  /** `arg` is a health value. Used to test damage and death on demand. */
+  SetHealth: 7,
+} as const;
+export type DevCmd = (typeof DevCmd)[keyof typeof DevCmd];
+
+export interface DevCommand {
+  cmd: number;
+  arg: number;
+}
+
+export function writeDev(w: BinaryWriter, c: DevCommand): void {
+  w.u8(MsgId.C_DEV).u8(c.cmd).i32(c.arg);
+}
+
+export function readDev(r: BinaryReader, out: DevCommand): DevCommand {
+  out.cmd = r.u8();
+  out.arg = r.i32();
   return out;
 }

@@ -81,6 +81,8 @@ export class ClientConn {
   authed = false;
   /** Per-raid cone seed, sent in S_WELCOME. See shared/sim/weapons.ts. */
   weaponSeed = 0;
+  /** `DEV_STATE` bits. Always 0 unless the server was started with STEEL_DEV=1. */
+  devFlags = 0;
 
   /** Unconsumed commands, ascending by client tick. */
   private readonly queue: QueuedCommand[] = [];
@@ -220,6 +222,30 @@ export class ClientConn {
 
   get backlog(): number {
     return this.queue.length;
+  }
+
+  /**
+   * Forget everything about this client's input stream, for a re-insertion.
+   *
+   * A map change re-welcomes every client, and a client restarts its tick
+   * counter at 0 on S_WELCOME. Keeping `highestSeenTick` across that boundary
+   * would make every command from the new map look like a duplicate of one
+   * already seen, and the player would stand frozen in a room they cannot
+   * leave, with the server insisting it had already processed their input.
+   */
+  resetForReinsert(): void {
+    this.queue.length = 0;
+    this.highestSeenTick = -1;
+    this.lastProcessedClientTick = 0;
+    this.lastAckedServerTick = 0;
+    this.lastCommand = null;
+    this.starvedTicks = 0;
+    this.lastButtons = 0;
+    this.stepCommands.length = 0;
+    this.stepCommand = null;
+    this.stepKind = StepKind.Neutral;
+    this.snapshotHistory.clear();
+    this.events.reset();
   }
 
   recordSnapshot(tick: number, state: Map<number, EntitySnapshot>): void {

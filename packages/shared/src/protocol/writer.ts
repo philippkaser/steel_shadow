@@ -57,6 +57,12 @@ export class BinaryWriter {
     return this;
   }
 
+  i32(v: number): this {
+    this.view.setInt32(this.offset, v, true);
+    this.offset += 4;
+    return this;
+  }
+
   u32(v: number): this {
     this.view.setUint32(this.offset, v, true);
     this.offset += 4;

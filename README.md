@@ -47,12 +47,70 @@ not cancelable from script; nothing on the web can intercept those.
 
 Query parameters on the client: `?raid=ws://host:port/ws` to point at another
 raid server, `?loss=0.1` to raise the dev input-loss rate, `?lab=1` to open the
-feel lab, `?debug=1` to expose `window.__steel`.
+feel lab, `?dev=1` to open the dev panel, `?debug=1` to expose `window.__steel`.
 
 Environment variables on the raid server: `PORT` (default 8080), `STEEL_SEED`,
 `STEEL_PROPS` (sandbox crates, default 24), `STEEL_DRONES` (default 3),
-`STEEL_SNAPSHOT_LOSS` (default 0.02 outside production — see below), and
-`STEEL_FEEL_LAB=1` to enable the feel lab's write endpoint.
+`STEEL_SNAPSHOT_LOSS` (default 0.02 outside production — see below),
+`STEEL_MAP` (which map to start on, default `m0_room`), `STEEL_DEV=1` to accept
+dev commands, and `STEEL_FEEL_LAB=1` to enable the feel lab's write endpoint.
+
+## The dev room
+
+```bash
+STEEL_DEV=1 STEEL_MAP=dev_room bun run dev:raid    # then open ?dev=1
+```
+
+A second map whose only job is to make every part of the game measurable in one
+place. Four stations off a central hall, plus the hall itself:
+
+| Station | What it answers |
+|---|---|
+| **range** | A 90 m lane with dummies at 10, 25, 40, 55 and 90 m. The middle three are the VK-9's falloff breakpoints, so the damage curve is felt rather than read. Waist-high cover at 25 m. |
+| **spray** | A flat wall at exactly 20 m, where 1° of spray is 35 cm. Raise `impactSeconds` in the feel lab and a 30-round burst paints its own pattern. |
+| **movement** | Step blocks and gap jumps bracketing the *computed* jump apex (0.93 m) and reach (3.61 m), a crouch tunnel at 1.3 m, and a ledge to run off for coyote time. |
+| **physics** | A walled crate bay, so a shoved crate stays where it was shoved. |
+| **netcode** | Targets railed at 3 and 6 m/s, and peek corners. A target at 6 m/s covers 1.5 m during a 250 ms rewind — three body widths — so aiming at where it *looks* and where it *is* become visibly different acts. |
+
+Everything measurable in it is **derived from `MOVE` and the weapon config
+rather than chosen**, so the room stays honest when those change. What is
+deliberately not in it: ramps and anything at an angle. `sim/collision.ts` is
+exact against axis-aligned boxes and only against those, so a slope would
+quietly make the movement solver approximate — that is a netcode decision, not a
+level-design one.
+
+The dummies are **entities, not decals**: tracked in the lag-comp history,
+resolved by the same `resolveShot` a player is, reporting the same zones. A
+painted target tells you your crosshair was in the right place; these tell you
+the server agreed.
+
+### The dev panel
+
+`?dev=1` opens it. Every button sends a `C_DEV` and changes nothing locally —
+the server owns all of it, and the panel is inert against a server that was not
+started with `STEEL_DEV=1`, which it says on itself rather than leaving you to
+wonder.
+
+| Key | |
+|---|---|
+| `1`–`9` | teleport to a station |
+| `M` | swap map, in place, without reconnecting |
+| `N` / `G` / `P` / `.` | noclip / god / pause the world / single-step |
+| `0` | reset targets and crates |
+
+**Noclip and pause are replicated and predicted**, not a server-side branch:
+they ride in the local block as `devFlags`, reach the sim through
+`CharacterState.devFlags`, and go through the same shared movement step both
+sides run. A dev power the server applied alone would be a correction every tick
+for as long as it was on — which is the lesson death already taught
+(`architecture.md` §17.2). The toggle itself costs exactly one correction,
+because nothing in the command stream can say "you now fly".
+
+A map change is a **re-insertion**, not a mutation: the old map's entities are
+destroyed, the collision world is swapped, and every client is welcomed again as
+if it had just joined — including resetting its input state, because a client
+restarts its tick counter at 0 on `S_WELCOME` and a server still holding
+`highestSeenTick` from the old map would reject every command as a duplicate.
 
 ## The gun
 

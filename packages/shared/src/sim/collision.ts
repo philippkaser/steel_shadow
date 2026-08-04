@@ -708,9 +708,21 @@ export function overlapsId(
  */
 export class CompositeWorld implements CollisionWorld {
   constructor(
-    private readonly first: CollisionWorld,
+    private first: CollisionWorld,
     private readonly second: CollisionWorld,
   ) {}
+
+  /**
+   * Swap the static half. Used by the in-game map change on both sides.
+   *
+   * Mutable rather than rebuilt because the composite is captured by reference
+   * in `Prediction` and in `Room` at construction — replacing the object would
+   * leave both of them colliding against the old map, which is precisely the
+   * failure a map change has to avoid.
+   */
+  setStatic(world: CollisionWorld): void {
+    this.first = world;
+  }
 
   query(
     minX: number,

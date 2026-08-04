@@ -35,6 +35,7 @@ import {
   dequantizePosY,
   dequantizeQuat,
   eyeHeight,
+  mapWorldById,
   raycastWorld,
   readDamageTaken,
   readHitConfirm,
@@ -91,6 +92,14 @@ export interface GameClientOptions {
   /** Fraction of outgoing input packets to drop in dev. See wsTransport. */
   inputLossRate?: number;
   onStatus?: (status: string) => void;
+  /**
+   * Called when the server puts us on a different map.
+   *
+   * This is the ONE place the render layer is allowed a re-render driven by the
+   * game loop, because the scene graph has to be rebuilt from different
+   * geometry — and it happens a handful of times per session, not per frame.
+   */
+  onMapChange?: (mapId: number) => void;
 }
 
 export class GameClient {
@@ -182,6 +191,16 @@ export class GameClient {
     this.input.requestPointerLock();
   }
 
+  /** Send a dev command. The server drops it unless STEEL_DEV=1. */
+  sendDev(cmd: number, arg = 0): void {
+    this.connection.sendDev(cmd, arg);
+  }
+
+  /** Dev flags the server says are active on us. Read by the dev overlay. */
+  get devFlags(): number {
+    return this.prediction.state.devFlags;
+  }
+
   private onTransportState(s: TransportState): void {
     gameState.connected = s === TransportState.Open;
     this.opts.onStatus?.(s);
@@ -198,7 +217,22 @@ export class GameClient {
 
   private onWelcome(w: Welcome): void {
     gameState.yourEid = w.yourEntityId;
+
+    // A welcome is an insertion, and a map change sends another one. Swap the
+    // geometry BEFORE anything predicts against it: the composite is held by
+    // reference inside `Prediction`, so setting the static half here is what
+    // makes the client collide against the room the server is simulating.
+    const changed = gameState.mapId !== w.mapId;
     gameState.mapId = w.mapId;
+    this.collision.setStatic(mapWorldById(w.mapId));
+    this.prediction.reinsert();
+    this.interpolator.reset();
+    this.steering.reset();
+    effects.reset();
+    this.cameraKick.reset();
+    this.viewmodelKick.reset();
+    this.shake.reset();
+    if (changed) this.opts.onMapChange?.(w.mapId);
     this.clientTick = 0;
     this.accumulator = 0;
     this.recent.length = 0;

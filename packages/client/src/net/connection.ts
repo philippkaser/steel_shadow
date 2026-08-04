@@ -20,6 +20,7 @@ import {
   readWelcome,
   seqNewerThan,
   writeAckEvent,
+  writeDev,
   writeHello,
   writeInput,
   writePing,
@@ -130,6 +131,13 @@ export class Connection {
     if (this.lastEventSeq < 0) return;
     this.writer.reset();
     writeAckEvent(this.writer, this.lastEventSeq);
+    this.transport.send(this.writer.slice(), Channel.Reliable);
+  }
+
+  /** Dev command, reliable channel. Dropped by the server unless STEEL_DEV=1. */
+  sendDev(cmd: number, arg: number): void {
+    this.writer.reset();
+    writeDev(this.writer, { cmd, arg });
     this.transport.send(this.writer.slice(), Channel.Reliable);
   }
 

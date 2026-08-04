@@ -53,6 +53,30 @@ export class PhysicsWorld {
     return new PhysicsWorld();
   }
 
+  /** Handles for the static map, so a map change can drop them. */
+  private readonly staticBodies: RAPIER.RigidBody[] = [];
+
+  /** Drop a prop from the simulation. Used when the map changes. */
+  removeProp(eid: number): void {
+    const prop = this.props.get(eid);
+    if (prop === undefined) return;
+    this.world.removeRigidBody(prop.body);
+    this.props.delete(eid);
+  }
+
+  /**
+   * Replace the static map wholesale.
+   *
+   * Rapier keeps the old colliders otherwise, and the new room would be
+   * simulated inside the shell of the previous one — crates resting on walls
+   * that the player can walk straight through.
+   */
+  replaceStaticGeometry(boxes: readonly Aabb[]): void {
+    for (const body of this.staticBodies) this.world.removeRigidBody(body);
+    this.staticBodies.length = 0;
+    this.addStaticGeometry(boxes);
+  }
+
   /** The static map. Same boxes the movement solver collides against. */
   addStaticGeometry(boxes: readonly Aabb[]): void {
     for (const b of boxes) {

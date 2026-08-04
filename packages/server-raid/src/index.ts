@@ -15,11 +15,14 @@ import {
   RejectReason,
   TICK_HZ,
   readHello,
+  mapByName,
   overrideWeapon,
+  readDev,
   readInput,
   writePong,
   writeReject,
   writeWelcome,
+  type DevCommand,
   type InputPacket,
   type WeaponOverrides,
 } from "@steel/shared";
@@ -43,6 +46,16 @@ const DRONE_COUNT = Number(process.env.STEEL_DRONES ?? 3);
  * the only write path into sim config and it is off unless asked for.
  */
 const FEEL_LAB = process.env.STEEL_FEEL_LAB === "1";
+/**
+ * Dev commands: map switching, noclip, god, freeze, teleport.
+ *
+ * Off unless asked for, and the whole `C_DEV` message is dropped when it is
+ * off — so none of it is reachable in a deployed build even from a modified
+ * client.
+ */
+const DEV = process.env.STEEL_DEV === "1";
+/** Which map to start on. `m0_room` or `dev_room`. */
+const MAP = process.env.STEEL_MAP ?? "m0_room";
 
 /** Dev-only, and only reachable when FEEL_LAB is on. See the /dev/feel route. */
 const CORS = {
@@ -54,9 +67,12 @@ const CORS = {
 // Rapier is wasm: it has to be initialised before the room can build its
 // static geometry. This is the only await on the server's startup path.
 const physics = await PhysicsWorld.create();
-const room = new Room(SEED, physics);
+const startMap = mapByName(MAP);
+const room = new Room(SEED, physics, startMap.id);
+room.devEnabled = DEV;
 room.spawnProps(PROP_COUNT);
 room.spawnDrones(DRONE_COUNT);
+room.spawnTargets();
 let nextClientId = 1;
 
 interface SocketData {
@@ -65,6 +81,7 @@ interface SocketData {
 
 const reader = new BinaryReader(new ArrayBuffer(0));
 const inputScratch: InputPacket = { clientTick: 0, lastServerTick: 0, commands: [] };
+const devScratch: DevCommand = { cmd: 0, arg: 0 };
 const outWriter = new BinaryWriter(MAX_PACKET_BYTES);
 
 const server = Bun.serve<SocketData>({
@@ -75,9 +92,12 @@ const server = Bun.serve<SocketData>({
       return Response.json({
         ok: true,
         tick: room.world.tick,
+        map: room.map.name,
+        dev: DEV,
         players: room.playerCount,
         props: room.propEids.length,
         drones: room.droneEids.length,
+        targets: room.targets_.length,
         shotsResolved: room.shotsResolved,
         hitsRegistered: room.hitsRegistered,
         lastTickMs: Number(room.lastTickMs.toFixed(3)),
@@ -155,17 +175,9 @@ const server = Bun.serve<SocketData>({
           // M4 replaces this with Ed25519 verification — locally, never a DB query.
           const name = hello.token.slice(0, 24) || `player${conn.id}`;
           room.addClient(conn, name);
-
-          outWriter.reset();
-          writeWelcome(outWriter, {
-            protoVersion: PROTO_VERSION,
-            yourEntityId: conn.eid,
-            serverTick: room.world.tick,
-            mapId: room.map.id,
-            raidEndTick: room.raidEndTick,
-            weaponSeed: conn.weaponSeed,
-          });
-          ws.sendBinary(outWriter.slice());
+          // The room owns the welcome, because a map change has to send exactly
+          // the same message and two copies of it would drift.
+          room.sendWelcome(conn);
           console.log(`[raid] ${name} joined as eid ${conn.eid} (${room.playerCount} in room)`);
           return;
         }
@@ -181,6 +193,14 @@ const server = Bun.serve<SocketData>({
         case MsgId.C_ACK_EVENT: {
           if (!conn.authed) return;
           conn.events.ack(reader.u16());
+          return;
+        }
+
+        case MsgId.C_DEV: {
+          if (!DEV || !conn.authed) return;
+          readDev(reader, devScratch);
+          const note = room.runDevCommand(conn, devScratch.cmd, devScratch.arg);
+          if (note !== null) console.log(`[dev] ${note}`);
           return;
         }
 
@@ -204,5 +224,6 @@ startTickLoop(() => room.tick());
 console.log(
   `[raid] listening on :${server.port} — ws://localhost:${server.port}/ws — ${TICK_HZ}Hz, ` +
     `map "${room.map.name}", seed ${SEED}, ${room.propEids.length} physics props, ` +
-    `${room.droneEids.length} drones`,
+    `${room.droneEids.length} drones, ${room.targets_.length} targets` +
+    (DEV ? ", dev commands ON" : ""),
 );

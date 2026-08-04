@@ -13,6 +13,7 @@
  */
 
 import { describe, expect, test } from "bun:test";
+import { DEV_STATE, DevCmd } from "@steel/shared";
 import { runLoop } from "./support/netcode-loop.ts";
 
 /** A snap-back this large is invisible; anything approaching a tick of travel
@@ -262,5 +263,78 @@ describe("input bursts", () => {
     expect(r.corrections).toBe(0);
     expect(r.adoptions).toBe(1);
     expect(r.worstSnapBackM).toBeLessThan(IMPERCEPTIBLE_M);
+  });
+});
+
+describe("dev powers are simulated state, not a server-side branch", () => {
+  /**
+   * Noclip and freeze go through the SHARED movement step, via
+   * `CharacterState.devFlags`, and the flags are replicated in the local block
+   * on every ack rather than only inside a correction. So the client predicts
+   * them.
+   *
+   * The alternative — a server that quietly moves a noclipping player itself —
+   * is the death bug again (architecture.md §17.2): the client keeps predicting
+   * the rule it knows, the server applies a different one, and every tick is a
+   * correction for as long as the power is on.
+   *
+   * One correction at the toggle is unavoidable and expected: nothing in the
+   * command stream says "you now fly", so the client cannot know until told.
+   * What must not happen is corrections that keep coming afterwards.
+   */
+  const DEV_AT = 120;
+
+  test("noclip is predicted — the toggle costs one correction, not one per tick", () => {
+    const r = runLoop({
+      ticks: 600,
+      latency: 3,
+      jitter: 1,
+      lossOneIn: 0,
+      clientRateScale: 1,
+      dev: [{ tick: DEV_AT, cmd: DevCmd.ToggleDev, arg: DEV_STATE.Noclip }],
+    });
+    expect(r.clientDevFlags).toBe(DEV_STATE.Noclip);
+    expect(r.corrections).toBeLessThanOrEqual(2);
+    // Holding W walks into the greybox's north wall and stops there; noclip
+    // flies through it. BOTH sides must end up well outside the room — a client
+    // that was not predicting noclip would still be pressed against the wall at
+    // z ≈ −14.6, while the server was 100 m away.
+    expect(r.serverZ).toBeLessThan(-50);
+    expect(r.playerZ).toBeLessThan(-50);
+    // They do not land on the same number, and should not: the client predicts
+    // `latency + jitter` ticks ahead of the server by design, which at 6.2 m/s
+    // is about a metre. Position equality is only expected where something
+    // (here, the wall) is holding both sides still.
+    expect(Math.abs(r.playerZ - r.serverZ)).toBeLessThan(1.5);
+  });
+
+  test("freeze stops the player on both sides at once", () => {
+    const r = runLoop({
+      ticks: 400,
+      latency: 3,
+      jitter: 1,
+      lossOneIn: 0,
+      clientRateScale: 1,
+      dev: [{ tick: DEV_AT, cmd: DevCmd.ToggleDev, arg: DEV_STATE.Frozen }],
+    });
+    expect(r.clientDevFlags).toBe(DEV_STATE.Frozen);
+    expect(r.corrections).toBeLessThanOrEqual(2);
+    expect(Math.abs(r.playerZ - r.serverZ)).toBeLessThan(0.05);
+    // And the freeze actually held: 280 ticks of holding W after it went on.
+    expect(r.worstSnapBackM).toBeLessThan(IMPERCEPTIBLE_M);
+  });
+
+  test("a dev command from a client on a server without STEEL_DEV=1 does nothing", () => {
+    const r = runLoop({
+      ticks: 300,
+      latency: 3,
+      jitter: 1,
+      lossOneIn: 0,
+      clientRateScale: 1,
+      dev: [{ tick: DEV_AT, cmd: DevCmd.ToggleDev, arg: DEV_STATE.Noclip }],
+      devEnabled: false,
+    });
+    expect(r.clientDevFlags).toBe(0);
+    expect(r.corrections).toBe(0);
   });
 });

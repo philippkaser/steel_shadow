@@ -9,10 +9,14 @@
 import {
   ARCHETYPE,
   AIState,
+  BinaryWriter,
+  DEV_STATE,
+  DevCmd,
   DroneTag,
   EventId,
-  GREYBOX_M0,
-  GREYBOX_M0_WORLD,
+  MAX_PACKET_BYTES,
+  PROTO_VERSION,
+  TargetTag,
   HIT_FLAG,
   HITZONE,
   Health,
@@ -45,6 +49,9 @@ import {
   DynamicBoxWorld,
   applyWeaponFlags,
   createCharacterState,
+  mapById,
+  mapWorldById,
+  writeWelcome,
   createFiredShot,
   createGameWorld,
   createWeaponState,
@@ -72,8 +79,11 @@ import {
   writeWeapon,
   type CharacterState,
   type Command,
+  type CollisionWorld,
   type FiredShot,
+  type GameMap,
   type GameWorld,
+  type MapTarget,
   type MoveResult,
   type WeaponConfig,
   type WeaponState,
@@ -97,6 +107,14 @@ import {
 import { ClientConn, StepKind } from "./net/client.ts";
 import type { PhysicsWorld } from "./physics.ts";
 import { buildAndSendSnapshots } from "./net/snapshot.ts";
+import {
+  TARGET_HEALTH,
+  TARGET_HITBOX,
+  TARGET_RESPAWN_TICKS,
+  placeTarget,
+  reviveTarget,
+  type TargetRuntime,
+} from "./dev/targets.ts";
 
 /** Brief: 12-minute raid timer. Not enforced until M3; the clock runs from M0. */
 export const RAID_DURATION_TICKS = 12 * 60 * TICK_HZ;
@@ -151,9 +169,13 @@ interface PendingShot {
 
 export class Room {
   readonly world: GameWorld;
-  readonly map = GREYBOX_M0;
-  /** Static map geometry. */
-  readonly staticCollision = GREYBOX_M0_WORLD;
+  /**
+   * The current map. MUTABLE, because the dev room can be swapped for the
+   * greybox mid-session — see `setMap`.
+   */
+  map: GameMap;
+  /** Static map geometry. Swapped with the map. */
+  staticCollision: CollisionWorld;
   /**
    * Bounds of the crates that are currently RESTING — the only ones the player
    * collides against. See `PROP_STATE` in shared/sim/constants.ts for why a
@@ -180,8 +202,12 @@ export class Room {
 
   /** Drones, by entity id. */
   readonly droneEids: number[] = [];
+  /** Dev-room shooting dummies. Empty on a real map. */
+  readonly targets_: TargetRuntime[] = [];
   private droneRespawnAt = 0;
   private droneTarget = 0;
+  /** Crates asked for, so a map change can put the same number in the new room. */
+  private propTarget = 0;
 
   // --- combat ---------------------------------------------------------------
   readonly history = new HitboxHistory();
@@ -195,11 +221,32 @@ export class Room {
   shotsResolved = 0;
   hitsRegistered = 0;
 
+  /** Ticks the sim will still run while frozen. See `DevCmd.Step`. */
+  private stepBudget = 0;
+  /**
+   * Whether the world (drones, targets) is paused.
+   *
+   * Distinct from a player's own `DEV_STATE.Frozen` bit because they are read
+   * in different places: the player's bit goes through the SHARED movement step
+   * so the client predicts standing still, and this one just stops the
+   * server-only entities. Freezing the world without freezing the player would
+   * be the more useful half, and freezing the player without telling them is
+   * the desync the death bug already taught.
+   */
+  private worldFrozen = false;
+  /** Dev commands are refused unless the process was started with STEEL_DEV=1. */
+  devEnabled = false;
+
+  private readonly welcomeWriter = new BinaryWriter(MAX_PACKET_BYTES);
+
   constructor(
     readonly seed: number,
     readonly physics: PhysicsWorld | null = null,
+    mapId = 1,
   ) {
     this.world = createGameWorld(seed);
+    this.map = mapById(mapId);
+    this.staticCollision = mapWorldById(mapId);
     this.collision = new CompositeWorld(this.staticCollision, this.propCollision);
     this.raidEndTick = RAID_DURATION_TICKS;
     // Reserve entity 0. `Owner.clientId === 0` means server-owned and
@@ -217,6 +264,7 @@ export class Room {
    * Seeded, because nothing in a raid may depend on `Math.random`.
    */
   spawnProps(count: number): void {
+    this.propTarget = count;
     if (this.physics === null || count <= 0) return;
     const rng = new Rng(this.seed ^ 0x9e3779b9);
     for (let i = 0; i < count; i++) {
@@ -230,11 +278,14 @@ export class Room {
 
       // Stacked in loose columns near the middle, so they start settling on
       // each other rather than in a flat carpet.
+      // A map may say where its crates belong; without that they land on
+      // whatever M0 chose, which on another map is "on top of the spawn point".
+      const origin = this.map.propOrigin ?? { x: 0, y: 0, z: 0 };
       const column = i % 8;
       const layer = Math.floor(i / 8);
-      const x = -6 + (column % 4) * 3 + rng.range(-0.25, 0.25);
-      const z = -3 + Math.floor(column / 4) * 6 + rng.range(-0.25, 0.25);
-      const y = PROP_HALF + 0.05 + layer * (PROP_HALF * 2 + 0.06);
+      const x = origin.x - 6 + (column % 4) * 3 + rng.range(-0.25, 0.25);
+      const z = origin.z - 3 + Math.floor(column / 4) * 6 + rng.range(-0.25, 0.25);
+      const y = origin.y + PROP_HALF + 0.05 + layer * (PROP_HALF * 2 + 0.06);
 
       Position.x[eid] = x;
       Position.y[eid] = y;
@@ -297,6 +348,224 @@ export class Room {
     spawnDroneRuntime(eid, cfg, seed, { minX: -17, maxX: 17, minZ: -11, maxZ: 11 });
     this.history.track(eid);
     this.droneEids.push(eid);
+  }
+
+  /**
+   * Put out the map's shooting dummies. No-op on a map that defines none.
+   */
+  spawnTargets(): void {
+    for (const def of this.map.targets ?? []) this.spawnOneTarget(def);
+  }
+
+  private spawnOneTarget(def: MapTarget): void {
+    const eid = addEntity(this.world);
+    addComponent(this.world, Position, eid);
+    addComponent(this.world, Rotation, eid);
+    addComponent(this.world, Velocity, eid);
+    addComponent(this.world, Health, eid);
+    addComponent(this.world, Team, eid);
+    addComponent(this.world, NetworkId, eid);
+    addComponent(this.world, Replicated, eid);
+    addComponent(this.world, TargetTag, eid);
+
+    Health.current[eid] = TARGET_HEALTH;
+    Health.max[eid] = TARGET_HEALTH;
+    Team.id[eid] = 255;
+    NetworkId.id[eid] = eid;
+    Replicated.mask[eid] = 0xff;
+    Replicated.priority[eid] = 2;
+
+    const rt: TargetRuntime = { eid, def, respawnAt: 0 };
+    placeTarget(rt, this.world.tick);
+    this.history.track(eid);
+    this.targets_.push(rt);
+  }
+
+  private stepTargets(tick: number): void {
+    for (let i = 0; i < this.targets_.length; i++) {
+      const rt = this.targets_[i]!;
+      if (Health.current[rt.eid]! === 0) {
+        if (rt.respawnAt === 0) rt.respawnAt = tick + TARGET_RESPAWN_TICKS;
+        else if (tick >= rt.respawnAt) reviveTarget(rt);
+        continue;
+      }
+      placeTarget(rt, tick);
+    }
+  }
+
+  /**
+   * Change map, in place, mid-session.
+   *
+   * A map change is a RE-INSERTION, not a mutation: every entity that belonged
+   * to the old map is destroyed, the collision world is swapped, and every
+   * client is welcomed again as if it had just connected. Trying to keep state
+   * across the boundary means players standing where a wall now is, hitbox
+   * history rows describing a room that no longer exists, and a client
+   * colliding against geometry the server has forgotten.
+   *
+   * The per-client input state MUST be reset with it. The client restarts its
+   * tick counter at 0 on S_WELCOME, so a server still holding `highestSeenTick`
+   * from the old map would reject every command as a duplicate and the player
+   * would be frozen in a room they cannot leave.
+   */
+  setMap(mapId: number): void {
+    const next = mapById(mapId);
+    if (next.id === this.map.id) return;
+
+    for (const rt of this.targets_) removeEntity(this.world, rt.eid);
+    this.targets_.length = 0;
+    for (const eid of this.droneEids) {
+      this.history.release(eid);
+      removeDroneRuntime(eid);
+      removeEntity(this.world, eid);
+    }
+    this.droneEids.length = 0;
+    for (const eid of this.propEids) {
+      this.physics?.removeProp(eid);
+      removeEntity(this.world, eid);
+    }
+    this.propEids.length = 0;
+    this.propCollision.clear();
+    this.respawnAt.clear();
+
+    this.map = next;
+    this.staticCollision = mapWorldById(mapId);
+    this.collision.setStatic(this.staticCollision);
+    this.physics?.replaceStaticGeometry(next.boxes);
+
+    this.nextSpawnIndex = 0;
+    this.spawnTargets();
+    if (this.droneTarget > 0) this.spawnDrones(this.droneTarget);
+    // Crates come back too, at the new map's `propOrigin` — otherwise switching
+    // to the dev room to poke at the physics arrives at an empty crate bay.
+    if (this.propTarget > 0) this.spawnProps(this.propTarget);
+
+    for (const client of this.clients.values()) {
+      if (!client.authed) continue;
+      this.respawnClient(client.eid);
+      client.resetForReinsert();
+      this.sendWelcome(client);
+    }
+  }
+
+  /**
+   * Welcome a client into the current map.
+   *
+   * Used both by the join path and by `setMap`, because they are the same
+   * event: "you are now in this room, at this entity, with this cone seed".
+   */
+  sendWelcome(conn: ClientConn): void {
+    const w = this.welcomeWriter.reset();
+    writeWelcome(w, {
+      protoVersion: PROTO_VERSION,
+      yourEntityId: conn.eid,
+      serverTick: this.world.tick,
+      mapId: this.map.id,
+      raidEndTick: this.raidEndTick,
+      weaponSeed: conn.weaponSeed,
+    });
+    conn.send(w.slice());
+  }
+
+  /** Put a player back at a spawn with full health and a full magazine. */
+  private respawnClient(eid: number): void {
+    const spawn = this.map.spawns[this.nextSpawnIndex % this.map.spawns.length]!;
+    this.nextSpawnIndex++;
+    this.teleportClient(eid, spawn.x, spawn.y, spawn.z, spawn.yaw);
+    Health.current[eid] = Health.max[eid]!;
+    this.equipM1Weapon(eid, WeaponSlot.seed[eid]!);
+    this.syncDeathState(eid, this.world.tick);
+  }
+
+  private teleportClient(eid: number, x: number, y: number, z: number, yaw: number): void {
+    Position.x[eid] = x;
+    Position.y[eid] = y;
+    Position.z[eid] = z;
+    Rotation.yaw[eid] = yaw;
+    Rotation.pitch[eid] = 0;
+    Velocity.x[eid] = 0;
+    Velocity.y[eid] = 0;
+    Velocity.z[eid] = 0;
+    MoveState.flags[eid] = 0;
+    this.physics?.setPlayerPosition(eid, x, y, z, false);
+  }
+
+  /**
+   * Run a dev command. Refused wholesale unless STEEL_DEV=1.
+   *
+   * Returns a short line for the server log — these are rare, deliberate, and
+   * worth being able to see afterwards when something surprising happened.
+   */
+  runDevCommand(conn: ClientConn, cmd: number, arg: number): string | null {
+    if (!this.devEnabled) return null;
+    switch (cmd) {
+      case DevCmd.SetMap: {
+        const target = mapById(arg);
+        this.setMap(arg);
+        return `map → ${target.name}`;
+      }
+      case DevCmd.Teleport: {
+        const station = this.map.stations?.[arg];
+        if (station === undefined) return `no station ${arg}`;
+        this.teleportClient(conn.eid, station.x, station.y, station.z, station.yaw);
+        return `${conn.name} → ${station.name}`;
+      }
+      case DevCmd.ToggleDev: {
+        conn.devFlags ^= arg;
+        if ((arg & DEV_STATE.Frozen) !== 0) {
+          this.worldFrozen = (conn.devFlags & DEV_STATE.Frozen) !== 0;
+        }
+        // Coming out of noclip inside geometry would leave the solver
+        // depenetrating for several ticks; put them on the floor instead.
+        if ((arg & DEV_STATE.Noclip) !== 0 && (conn.devFlags & DEV_STATE.Noclip) === 0) {
+          Velocity.y[conn.eid] = 0;
+        }
+        return `${conn.name} dev flags ${conn.devFlags}`;
+      }
+      case DevCmd.SetDrones: {
+        this.setDroneCount(Math.max(0, Math.min(32, arg)));
+        return `drones → ${this.droneEids.length}`;
+      }
+      case DevCmd.Step: {
+        this.stepBudget = Math.max(0, Math.min(600, arg));
+        return `stepping ${this.stepBudget}`;
+      }
+      case DevCmd.Reset: {
+        for (const rt of this.targets_) reviveTarget(rt);
+        this.setDroneCount(this.droneTarget);
+        this.resetProps();
+        return "reset";
+      }
+      case DevCmd.SetHealth: {
+        Health.current[conn.eid] = Math.max(0, Math.min(Health.max[conn.eid]!, arg));
+        return `${conn.name} health ${Health.current[conn.eid]}`;
+      }
+      default:
+        return null;
+    }
+  }
+
+  /** Put the crate pile back the way it started. Half of what "reset" means. */
+  private resetProps(): void {
+    if (this.physics === null || this.propTarget === 0) return;
+    for (const eid of this.propEids) {
+      this.physics.removeProp(eid);
+      removeEntity(this.world, eid);
+    }
+    this.propEids.length = 0;
+    this.propCollision.clear();
+    this.spawnProps(this.propTarget);
+  }
+
+  private setDroneCount(n: number): void {
+    this.droneTarget = n;
+    while (this.droneEids.length > n) {
+      const eid = this.droneEids.pop()!;
+      this.history.release(eid);
+      removeDroneRuntime(eid);
+      removeEntity(this.world, eid);
+    }
+    while (this.droneEids.length < n) this.spawnOneDrone();
   }
 
   get playerCount(): number {
@@ -383,6 +652,7 @@ export class Room {
   archetypeOf(eid: number): number {
     if (hasComponent(this.world, PropTag, eid)) return ARCHETYPE.Prop;
     if (hasComponent(this.world, DroneTag, eid)) return ARCHETYPE.Drone;
+    if (hasComponent(this.world, TargetTag, eid)) return ARCHETYPE.Target;
     // M3 adds loot and zones here.
     return ARCHETYPE.Player;
   }
@@ -434,6 +704,12 @@ export class Room {
       this.syncDeathState(client.eid, tick);
 
       if (client.stepKind === StepKind.Hold) continue;
+
+      // While a step budget is outstanding, a frozen player advances anyway —
+      // that is what single-stepping means. The bit is masked here rather than
+      // cleared on the connection so the freeze resumes by itself.
+      const devFlags =
+        this.stepBudget > 0 ? client.devFlags & ~DEV_STATE.Frozen : client.devFlags;
       // A dead player is NOT skipped. `advance()` has already consumed and
       // acked their command, so skipping the step would report progress the sim
       // never made — the exact "one command is one step" violation the whole
@@ -442,6 +718,7 @@ export class Room {
       // same nothing.
 
       readCharacter(client.eid, scratchChar);
+      scratchChar.devFlags = devFlags;
       readWeapon(client.eid, scratchWeapon);
 
       // Usually one command. More than one means the client ran ahead of us —
@@ -510,7 +787,13 @@ export class Room {
       );
     }
 
-    this.stepDrones(tick);
+    const running = !this.worldFrozen || this.stepBudget > 0;
+    if (running) {
+      this.stepTargets(tick);
+      this.stepDrones(tick);
+    }
+    if (this.stepBudget > 0) this.stepBudget--;
+
     this.recordHistory(tick);
     this.resolvePendingShots(tick);
     this.stepRespawns(tick);
@@ -643,6 +926,34 @@ export class Room {
       }
       this.targets.push({ eid, slot, hitbox: M1_DRONE.hitbox, alive });
     }
+
+    // Dev-room dummies go through exactly the same path, which is the entire
+    // reason they are entities rather than decals.
+    for (let i = 0; i < this.targets_.length; i++) {
+      const rt = this.targets_[i]!;
+      const alive = this.isAlive(rt.eid);
+      const slot = this.history.track(rt.eid);
+      if (alive && slot >= 0) {
+        this.history.record(
+          rt.eid,
+          TARGET_HITBOX,
+          Position.x[rt.eid]!,
+          Position.y[rt.eid]!,
+          Position.z[rt.eid]!,
+          1,
+        );
+      }
+      this.targets.push({ eid: rt.eid, slot, hitbox: TARGET_HITBOX, alive });
+    }
+  }
+
+  /** God mode. Dev only; always false without STEEL_DEV=1. */
+  private isInvulnerable(eid: number): boolean {
+    if (!this.devEnabled) return false;
+    for (const c of this.clients.values()) {
+      if (c.authed && c.eid === eid) return (c.devFlags & DEV_STATE.God) !== 0;
+    }
+    return false;
   }
 
   private resolvePendingShots(tick: number): void {
@@ -677,6 +988,13 @@ export class Room {
       }
 
       const victimEid = resolution.hitEid;
+      if (this.isInvulnerable(victimEid)) {
+        // Still report the impact, so the shooter sees the round land — a god
+        // player who looks bulletproof AND invisible to hit feedback makes the
+        // range useless for checking that hits register at all.
+        this.broadcastImpact(resolution, shooter);
+        continue;
+      }
       const outcome = applyDamage(victimEid, damage, tick);
       if (outcome.applied === 0) continue;
       this.hitsRegistered++;

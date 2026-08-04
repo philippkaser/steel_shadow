@@ -1,0 +1,113 @@
+/**
+ * ★ COUPLING POINT — what a map is.
+ *
+ * Maps live in `shared/` because client prediction and server authority must
+ * collide against byte-identical geometry. A map defined on one side and
+ * approximated on the other is the classic desync, and it looks exactly like a
+ * netcode bug.
+ *
+ * Everything here stays **axis-aligned**. `sim/collision.ts` explains why: the
+ * swept-AABB solver is exact against axis-aligned boxes, needs no wasm init on
+ * either runtime, and is trivially bit-identical between the two sides. Rapier
+ * becomes a second `CollisionWorld` implementation when the map stops being
+ * axis-aligned, and that day is a deliberate decision rather than a side effect
+ * of someone wanting a ramp.
+ */
+
+import type { Aabb } from "../sim/collision.ts";
+
+/** A place the dev room can teleport you to. Dev builds only. */
+export interface MapStation {
+  /** Shown in the dev overlay, and what you type to jump there. */
+  name: string;
+  x: number;
+  y: number;
+  z: number;
+  yaw: number;
+  /** One line explaining what the station is for. */
+  note: string;
+}
+
+/**
+ * A shootable dummy placed by the map.
+ *
+ * Targets are entities, not geometry: they take damage through the same
+ * lag-compensated resolver players do, which is the entire point of having them.
+ * A target painted on a wall would prove nothing.
+ */
+export interface MapTarget {
+  x: number;
+  y: number;
+  z: number;
+  /**
+   * Optional rail. The target slides back and forth along one axis, which is
+   * what makes it useful for feeling the rewind — a static target cannot show
+   * you a 250 ms compensation window.
+   */
+  rail?: {
+    axis: "x" | "z";
+    /** Half-length of the travel, metres. */
+    span: number;
+    /** Metres per second. Compare against MOVE.maxGroundSpeed of 6.2. */
+    speed: number;
+  };
+  /** Shown in the dev overlay so a hit can be attributed to a distance. */
+  label?: string;
+}
+
+export interface GameMap {
+  /** From `config/ids.lock.json`. Goes on the wire in S_WELCOME. */
+  id: number;
+  name: string;
+  boxes: Aabb[];
+  /** Staggered edge spawns, as the brief's insertion is. Feet position. */
+  spawns: { x: number; y: number; z: number; yaw: number }[];
+  /** Dev-room furniture. Empty on a real map. */
+  stations?: MapStation[];
+  targets?: MapTarget[];
+  /**
+   * Where physics props spawn, if the map wants them somewhere specific.
+   *
+   * Without this the sandbox crates land wherever M0 put them, which on a
+   * different map is "on top of the spawn point".
+   */
+  propOrigin?: { x: number; y: number; z: number };
+}
+
+/** Axis-aligned box, as every piece of map geometry is. */
+export function box(
+  minX: number,
+  minY: number,
+  minZ: number,
+  maxX: number,
+  maxY: number,
+  maxZ: number,
+): Aabb {
+  return { minX, minY, minZ, maxX, maxY, maxZ };
+}
+
+/**
+ * Four walls, a floor and a ceiling around an interior volume.
+ *
+ * Written once because a hand-built room is six boxes that all have to agree
+ * about where the corners are, and the first thing that happens when they do
+ * not is a player falling out of the world through a seam.
+ */
+export function shell(
+  minX: number,
+  minZ: number,
+  maxX: number,
+  maxZ: number,
+  height: number,
+  thickness = 1,
+): Aabb[] {
+  const t = thickness;
+  return [
+    box(minX - t, -t, minZ - t, maxX + t, 0, maxZ + t),
+    box(minX - t, height, minZ - t, maxX + t, height + t, maxZ + t),
+    box(minX - t, 0, minZ - t, minX, height, maxZ + t),
+    box(maxX, 0, minZ - t, maxX + t, height, maxZ + t),
+    box(minX - t, 0, minZ - t, maxX + t, height, minZ),
+    box(minX - t, 0, maxZ, maxX + t, height, maxZ + t),
+  ];
+}

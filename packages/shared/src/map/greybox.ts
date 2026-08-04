@@ -10,34 +10,18 @@
  * replaces this with real geometry behind the same `CollisionWorld` interface.
  */
 
-import type { Aabb } from "../sim/collision.ts";
 import { StaticAabbWorld } from "../sim/collision.ts";
+import { box, type GameMap } from "./types.ts";
 
-export interface GreyboxMap {
-  id: number;
-  name: string;
-  boxes: Aabb[];
-  /** Staggered edge spawns, as the brief's insertion is. Feet position. */
-  spawns: { x: number; y: number; z: number; yaw: number }[];
-}
-
-function box(
-  minX: number,
-  minY: number,
-  minZ: number,
-  maxX: number,
-  maxY: number,
-  maxZ: number,
-): Aabb {
-  return { minX, minY, minZ, maxX, maxY, maxZ };
-}
+/** Kept as an alias: M0 code and docs refer to this name. */
+export type GreyboxMap = GameMap;
 
 const HALF_X = 20;
 const HALF_Z = 14;
 const WALL = 1;
 const CEIL = 6;
 
-export const GREYBOX_M0: GreyboxMap = {
+export const GREYBOX_M0: GameMap = {
   id: 1,
   name: "m0_room",
   boxes: [
@@ -80,16 +64,18 @@ export const GREYBOX_M0: GreyboxMap = {
     { x: -17, y: 0.05, z: 11, yaw: -0.997 },
     { x: 17, y: 0.05, z: -11, yaw: 2.1446 },
     { x: 17, y: 0.05, z: 11, yaw: 0.997 },
-    { x: 0, y: 0.05, z: -12, yaw: 3.1415926 },
-    { x: 0, y: 0.05, z: 12, yaw: 0 },
+    // These three used to sit at (0,−12), (0,12) and (17,0), which are inside
+    // the central divider and inside the platform respectively. Nobody noticed
+    // because depenetration shoves you out — at 5 cm a tick, so three of the
+    // eight spawns began every match by squeezing the player sideways out of a
+    // wall. `maps.test.ts` now asserts every spawn is clear.
+    { x: -6, y: 0.05, z: -12, yaw: 3.1415926 },
+    { x: 6, y: 0.05, z: 12, yaw: 0 },
     { x: -17, y: 0.05, z: 0, yaw: -1.5707963 },
-    { x: 17, y: 0.05, z: 0, yaw: 1.5707963 },
+    { x: 17, y: 0.05, z: 8, yaw: 1.13 },
   ],
 };
 
 export const GREYBOX_M0_WORLD = new StaticAabbWorld(GREYBOX_M0.boxes);
 
-export function mapById(id: number): GreyboxMap {
-  if (id !== GREYBOX_M0.id) throw new Error(`unknown map id ${id}`);
-  return GREYBOX_M0;
-}
+

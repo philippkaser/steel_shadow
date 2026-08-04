@@ -33,6 +33,9 @@ export const PROP_HALF = 0.28;
 /** Hard cap on rendered drones. */
 export const MAX_DRONES = 24;
 
+/** Hard cap on rendered dev-room targets. The dev room defines 11. */
+export const MAX_TARGETS = 32;
+
 /** Drone body size, from the enemy config's hitbox reference height. */
 export const DRONE_HEIGHT = M1_DRONE.hitbox.referenceHeight;
 
@@ -49,6 +52,7 @@ export function useGameFrame(
   props: RefObject<InstancedMesh | null>,
   drones: RefObject<InstancedMesh | null>,
   droneCores: RefObject<InstancedMesh | null>,
+  targets: RefObject<InstancedMesh | null>,
   viewmodel: RefObject<Group | null>,
 ): void {
   useFrame(({ camera, gl, scene }) => {
@@ -84,12 +88,14 @@ export function useGameFrame(
     const propMesh = props.current;
     const droneMesh = drones.current;
     const coreMesh = droneCores.current;
+    const targetMesh = targets.current;
     if (
       capsuleMesh === null ||
       facingMesh === null ||
       propMesh === null ||
       droneMesh === null ||
-      coreMesh === null
+      coreMesh === null ||
+      targetMesh === null
     ) {
       gl.render(scene, camera);
       return;
@@ -98,8 +104,23 @@ export function useGameFrame(
     let i = 0;
     let p = 0;
     let d = 0;
+    let tg = 0;
     for (const r of gameState.remotes.values()) {
       if (!r.visible) continue;
+
+      // Dev-room dummies. Drawn leaning back when destroyed, so a downed target
+      // is legible from the firing line without needing a health bar.
+      if (r.archetype === ARCHETYPE.Target) {
+        if (tg >= MAX_TARGETS) continue;
+        const dead = r.health === 0;
+        position.set(r.x, r.y + MOVE.hullHeight / 2, r.z);
+        euler.set(dead ? -1.35 : 0, r.yaw, 0, "YXZ");
+        quaternion.setFromEuler(euler);
+        matrix.compose(position, quaternion, scale.set(1, 1, 1));
+        targetMesh.setMatrixAt(tg, matrix);
+        tg++;
+        continue;
+      }
 
       // Drones: a chassis and a visibly smaller core. The core is the crit zone
       // (×3 damage in the hitbox config) and it is drawn separately precisely
@@ -173,17 +194,23 @@ export function useGameFrame(
       droneMesh.setMatrixAt(j, matrix);
       coreMesh.setMatrixAt(j, matrix);
     }
+    for (let j = tg; j < MAX_TARGETS; j++) {
+      matrix.compose(position.set(0, -1000, 0), quaternion.identity(), hidden);
+      targetMesh.setMatrixAt(j, matrix);
+    }
 
     capsuleMesh.count = MAX_REMOTES;
     facingMesh.count = MAX_REMOTES;
     propMesh.count = MAX_PROPS;
     droneMesh.count = MAX_DRONES;
     coreMesh.count = MAX_DRONES;
+    targetMesh.count = MAX_TARGETS;
     capsuleMesh.instanceMatrix.needsUpdate = true;
     facingMesh.instanceMatrix.needsUpdate = true;
     propMesh.instanceMatrix.needsUpdate = true;
     droneMesh.instanceMatrix.needsUpdate = true;
     coreMesh.instanceMatrix.needsUpdate = true;
+    targetMesh.instanceMatrix.needsUpdate = true;
 
     // We own the render because of the priority above. In M2 this becomes the
     // composer's render call and everything else in this function stays put.

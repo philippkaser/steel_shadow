@@ -100,6 +100,8 @@ export const ContainerTag = defineComponent();
 export const ExtractZoneTag = defineComponent();
 /** Dynamic physics debris. Server-simulated, never predicted. */
 export const PropTag = defineComponent();
+/** A dev-room shooting dummy. Server-simulated, damageable, respawning. */
+export const TargetTag = defineComponent();
 
 // ---------------------------------------------------------------------------
 // Server-only

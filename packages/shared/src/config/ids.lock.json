@@ -3,10 +3,13 @@
   "policy": "append-only: ids are assigned by tools/config-lock.ts and are never reused, renumbered, or removed. Retired content keeps its id and sets retired:true. Changing an existing id fails CI, because ids go on the wire.",
   "namespaces": {
     "map": {
-      "next": 2,
+      "next": 3,
       "entries": {
         "m0_room": {
           "id": 1
+        },
+        "dev_room": {
+          "id": 2
         }
       }
     },

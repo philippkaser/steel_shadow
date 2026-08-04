@@ -1,8 +1,10 @@
 import { Canvas } from "@react-three/fiber";
+import { ALL_MAPS } from "@steel/shared";
 import { useEffect, useRef, useState } from "react";
 import { GameClient } from "../game/loop.ts";
 import { gameState } from "../game/state.ts";
 import { Scene } from "../render/Scene.tsx";
+import { DevPanel } from "./DevPanel.tsx";
 import { FeelLab } from "./FeelLab.tsx";
 import { CombatHud } from "./hud/CombatHud.tsx";
 import { NetHud } from "./hud/NetHud.tsx";
@@ -16,6 +18,9 @@ const INPUT_LOSS = Number(new URLSearchParams(location.search).get("loss") ?? "0
 
 /** `?lab=1` opens the feel lab. See ui/FeelLab.tsx. */
 const FEEL_LAB = new URLSearchParams(location.search).get("lab") === "1";
+
+/** `?dev=1` opens the dev panel. Inert unless the server ran with STEEL_DEV=1. */
+const DEV_PANEL = new URLSearchParams(location.search).get("dev") === "1";
 
 /** The raid server's HTTP origin, for /health and the feel-lab endpoint. */
 const RAID_HTTP = RAID_URL.replace(/^ws/, "http").replace(/\/ws$/, "");
@@ -33,6 +38,13 @@ export function App() {
   // session. Nothing that changes per frame ever touches this.
   const [status, setStatus] = useState("connecting");
   const [locked, setLocked] = useState(false);
+  // The real id arrives in S_WELCOME; this is only what the scene graph is built
+  // from for the frames before the handshake lands. `onMapChange` fires on the
+  // first welcome regardless, because `gameState.mapId` starts at 0.
+  const [mapId, setMapId] = useState(ALL_MAPS[0]!.id);
+  // Held in state as well as a ref so the dev panel gets one render after the
+  // client exists. Nothing per-frame reads either of these.
+  const [client, setClient] = useState<GameClient | null>(null);
   const clientRef = useRef<GameClient | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
 
@@ -43,10 +55,12 @@ export function App() {
         name: randomName(),
         inputLossRate: INPUT_LOSS,
         onStatus: setStatus,
+        onMapChange: setMapId,
       },
       () => rootRef.current?.querySelector("canvas") ?? null,
     );
     clientRef.current = client;
+    setClient(client);
     client.start();
 
     // `?debug=1` exposes the live game state so smoothness can be measured from
@@ -62,6 +76,7 @@ export function App() {
       document.removeEventListener("pointerlockchange", onLockChange);
       client.stop();
       clientRef.current = null;
+      setClient(null);
     };
   }, []);
 
@@ -76,12 +91,13 @@ export function App() {
         camera={{ fov: 90, near: 0.05, far: 200 }}
         dpr={1}
       >
-        <Scene />
+        <Scene mapId={mapId} />
       </Canvas>
 
       <NetHud />
       <CombatHud />
       {FEEL_LAB && <FeelLab raidHttpUrl={RAID_HTTP} />}
+      {DEV_PANEL && <DevPanel client={client} mapId={mapId} />}
 
       {!locked && (
         <div
@@ -107,6 +123,7 @@ export function App() {
             <br />
             <span style={{ color: "#8d8d88" }}>{status}</span>
             {FEEL_LAB && <span style={{ color: "#8d8d88" }}> · feel lab</span>}
+            {DEV_PANEL && <span style={{ color: "#8d8d88" }}> · dev</span>}
           </div>
         </div>
       )}

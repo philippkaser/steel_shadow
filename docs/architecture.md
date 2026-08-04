@@ -434,7 +434,8 @@ victim**. Broadcasting either is a free ESP feed.
 | `0x03` | `C_ACTION` | interact / loot / equip / drop — reliable, sequenced, ack'd |
 | `0x04` | `C_PING` | `u32 clientTimeMs` |
 | `0x05` | `C_ACK_EVENT` | `u16 eventSeq` |
-| `0x80` | `S_WELCOME` | `u8 protoVer`, `u16 yourEntityId`, `u32 serverTick`, `u16 mapId`, `u32 raidEndTick` |
+| `0x06` | `C_DEV` | `u8 cmd`, `i32 arg` — dev room only; **dropped entirely unless the server was started with `STEEL_DEV=1`** |
+| `0x80` | `S_WELCOME` | `u8 protoVer`, `u16 yourEntityId`, `u32 serverTick`, `u16 mapId`, `u32 raidEndTick`, `u32 weaponSeed` |
 | `0x81` | `S_REJECT` | `u8 reason` (bad ticket, version mismatch, room full) |
 | `0x84` | `S_PONG` | echo + `u32 serverTimeMs` |
 | `0x85` | `S_INVENTORY` | full inventory state, reliable, **only on change** — not per tick |
@@ -1268,3 +1269,128 @@ asserts **zero** corrections — which is where this started, at sixty.
 The lesson worth keeping: an integration test that does not exercise a feature
 is not neutral about that feature, it is actively misleading, because the green
 suite reads as coverage.
+
+---
+
+## 18. The dev room
+
+A second map, and the first thing in the project whose purpose is to be
+measured against rather than played.
+
+### 18.1 Maps became data, because there were two of them
+
+`S_WELCOME` has carried a `mapId` since M0 and nothing read it. The client
+hardcoded `GREYBOX_M0_WORLD`, the room hardcoded `GREYBOX_M0`, and the scene
+graph hardcoded `GREYBOX_M0.boxes`. Harmless with one map; with two it is the
+server simulating one room while the client collides against another, which
+presents as prediction corrections in mid-air and nothing else.
+
+So `shared/map/` now holds a `GameMap` (boxes, spawns, and optionally stations,
+targets and a `propOrigin`) and a registry that is the **only** place an id
+becomes geometry. `mapById` throws on an unknown id rather than falling back to
+the greybox: failing loudly at the handshake is far cheaper than two sides
+quietly disagreeing about where the walls are.
+
+The `CollisionWorld` per map is built once, at module load, and shared. Per
+connection it would be wasted work; per tick it would be a bug.
+
+Writing the map tests immediately found three **M0** spawn points inside solid
+geometry. They had never been noticed because the room only ever used the first
+one.
+
+### 18.2 Everything in it is derived, not chosen
+
+The room is built from `MOVE` and the weapon config so it stays correct when
+those change:
+
+| Feature | Derivation |
+|---|---|
+| Step blocks 0.5 / 0.75 / 0.9 / 1.05 m | bracket `jumpSpeed²/(2·gravity)` = **0.93 m** |
+| Gaps 2 / 3 / 3.6 / 4.2 m | bracket `maxGroundSpeed · 2·jumpSpeed/gravity` = **3.61 m** |
+| Crouch tunnel 1.3 m | between `hullCrouchHeight` (1.2) and `hullHeight` (1.8) |
+| Range marks 25 / 55 m | the VK-9's falloff breakpoints; 10, 40 and 90 fill the curve in |
+| Spray wall at 20 m | 1° of spray is 35 cm there, so the pattern reads at a known scale |
+
+What is deliberately absent is ramps. `sim/collision.ts` is exact against
+axis-aligned boxes and only against those; a slope would silently make the
+movement solver approximate, and that is a netcode decision rather than a level
+design one. Stairs do the same job — and the staircase in the movement gym is
+there as *evidence*, because there is no step-up in the solver, so every 0.3 m
+riser has to be jumped. Whether that is acceptable is an M2 question; the room
+is where you see it.
+
+### 18.3 Targets are entities
+
+The dummies are tracked in the lag-comp history, resolved by the same
+`resolveShot` a player is, and report the same zones off the same
+`HUMANOID_STD`. A painted target would confirm that the crosshair was in the
+right place. This confirms the server agreed, which is the only version of the
+question worth asking.
+
+Railed targets slide on a sine — `x = span·sin(ωt)` with `ω = speed/span`, so
+peak speed is exactly the configured m/s. Position is a pure function of the
+tick, with no integration and no accumulated state, so a target is in the same
+place after a restart, cannot drift, and its history rows are exactly
+reproducible. That last part matters when the thing being debugged *is* the
+history.
+
+### 18.4 Dev powers are simulated state
+
+Noclip, god and freeze are `DEV_STATE` bits on the connection. They are
+deliberately **not** in the replicated `stateFlags` byte: seven of its eight
+bits are spoken for, widening it would cost a byte per entity per tick for
+something no other client needs, and nobody else should know anyway. They ride
+in the local block, which only the owning client receives.
+
+They reach the sim through `CharacterState.devFlags` and are honoured by the
+**shared** movement step, so the client predicts noclip and freeze rather than
+being corrected into them. This is §17.2's lesson applied before the bug: a
+server that moved a noclipping player by itself would produce a correction every
+tick for as long as the power was on. The toggle itself costs exactly one
+correction, because nothing in the command stream can say "you now fly", and
+that is the same irreducible cost death has.
+
+`netcode-loop.test.ts` asserts it: toggling noclip mid-run over a lossy link
+costs ≤2 corrections across 600 ticks, and both sides end up 100 m outside the
+room rather than one of them pressed against the wall.
+
+Two smaller decisions worth recording. Freezing the *world* (drones, targets) is
+tracked separately from a player's own `Frozen` bit, because freezing the world
+while still being able to walk around it is the more useful half. And a step
+budget masks the player's `Frozen` bit rather than clearing it, so the freeze
+resumes by itself after the stepped ticks.
+
+### 18.5 A map change is a re-insertion
+
+Not a mutation. Every entity belonging to the old map is destroyed, the
+collision world and Rapier's static geometry are swapped, drones and crates are
+respawned into the new room, and every client is welcomed again as if it had
+just connected.
+
+The part with no compile error when it is wrong is that **each client's input
+state must be reset with it**. A client restarts its tick counter at 0 on
+`S_WELCOME`, so a server still holding `highestSeenTick` from the old map treats
+every command from the new one as a redundant copy of something already seen.
+Nothing throws. The player simply cannot move, in a room they cannot leave,
+while the server insists it has already processed their input.
+`ClientConn.resetForReinsert()` exists for exactly that, and
+`devroom.test.ts` walks a player forward on both sides of a switch to hold it
+down.
+
+### 18.6 Rendering the map cost a draw-call decision
+
+M0 drew one `<mesh>` plus one wireframe overlay per box. At the greybox's 16
+boxes that is 32 draw calls and nobody noticed; the dev room has 60, which would
+be 120 against a **200-call budget for the entire frame**. Instanced it is 2,
+whatever the map does next. Built once per map from the same box list the sim
+collides against, so what you see and what you hit cannot drift apart.
+
+### 18.7 Still open
+
+- Dev commands are gated on `STEEL_DEV=1` and nothing else. There is no notion
+  of an authenticated operator, because the raid server has no accounts — that
+  is M4. A dev-enabled server on a public port is a server where any client can
+  fly, and the flag is the whole of the defence. Do not enable it in production.
+- The dev room is not lit and not art-directed. It is greybox by intent; M2's
+  post stack will make parts of it unreadable and that is fine — it is a
+  measuring instrument, not a level.
