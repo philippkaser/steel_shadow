@@ -4,21 +4,26 @@ Browser-based PvPvE extraction shooter. Monochrome cyberpunk, hi-fi pixel art,
 brutal gunplay, permanent gear loss. 8 players, one dense vertical map, 12-minute
 raid timer.
 
-**Current state: M0 landed, plus a physics playground.** Monorepo, 30Hz raid server,
-binary protocol, ECS and sim in `shared/`, R3F client with prediction and
-reconciliation, and Rapier-simulated crates that are solid to the player — you
-can be stopped by them, stand on them, and shove them around. No art,
-no weapons, no raid rules — M0 exists to prove the netcode and it does: the loop
-holds at **zero prediction corrections and zero backwards snaps** under latency,
-jitter, clock drift and 25% packet loss.
+**Current state: M1's systems are in; the gun is not signed off.** M0's netcode
+(monorepo, 30Hz raid server, binary protocol, prediction and reconciliation,
+Rapier crates that are solid to the player) plus the whole of M1 except its two
+blocked assets: a weapon defined entirely in JSON, lag-compensated hitscan on a
+96 KB hitbox ring, sub-tick fire stamps, deterministic spray and cone, the
+reliable event channel, damage, death, respawn, a sentry drone, the muzzle
+event, hit feedback, and a `leva` feel lab that writes authoritative numbers
+through to the server. 280 tests. No art — that is M2.
 
-Movement stuttered badly on first play despite every M0 test passing. Three
-netcode faults, all invisible to a test that assumed a perfectly-paced server.
-The rules that came out of it are in "Netcode" below; the post-mortem and the
-regression suite are in `docs/architecture.md` §14.
+**M1 is not finished.** The brief says "don't leave it until I say the gun feels
+right", and the gun cannot be judged without **audio** and a **viewmodel**,
+neither of which can be produced here. Everything they attach to exists and is
+tunable; see "Blocking M1" below.
 
-Next up is **M1 — the vertical slice**, which is gated on the two assets in
-"Blocking M1" below. Read `README.md` for how to run it.
+Four bugs that got through review and were caught by tests are recorded in
+`docs/architecture.md` §16 — the headline one is that the humanoid torso capsule
+swallowed the head, so headshots were geometrically impossible and registered
+silently as body shots.
+
+Read `README.md` for how to run it.
 
 ---
 
@@ -53,6 +58,7 @@ Do not relitigate these silently. If you think one is wrong, say so and wait.
 | Physics | Rapier (`@dimforge/rapier3d-compat`) — same wasm client and server |
 | Architecture | ECS (`bitECS`) shared client/server via a `shared/` package |
 | React's role | **View layer only. Zero React state in the game loop.** |
+| Recoil | Spray and cone move the **bullet**, on both sides, from command-stream state. Camera kick is a **client view effect** that reaches the server through the angles a command already carries. No server→client angle push. |
 | Services | Two. Raid server (stateless, one per match) + meta service (accounts, stash, loadouts). **The raid server never writes to the database.** |
 
 ---
@@ -105,7 +111,19 @@ These are the ones that get violated by accident. Several should be CI checks
 
 - Every gun-feel constant is a `leva`-exposed value in the feel lab. **Never
   hardcode a feel number.** If you typed a magic number into recoil, particle, or
-  camera code, it belongs in config.
+  camera code, it belongs in config. This includes a multiplier bolted onto a
+  config value to make its units work — that is a hardcoded feel number wearing
+  a disguise. Give the config number honest units instead.
+- **A feel-lab slider over an authoritative number must reach the server.**
+  Changing rate of fire or cone on the client alone does not change the game, it
+  changes what the client predicts — so the lab measures its own desync and does
+  it silently. `client/src/ui/FeelLab.tsx`.
+- **Camera shake never touches the angles a command carries.** It is applied at
+  render time only. A shaken camera that moved the player's aim turns every
+  explosion into a small involuntary mis-click.
+- **A capsule extends `radius` past each endpoint.** Author hitbox zones so the
+  crit zone clears the cap below it, or it is unhittable and the miss registers
+  silently as a body shot. `hitbox.test.ts` asserts every zone is ray-reachable.
 - Recoil is two independent systems: camera kick (returns to ~70%) and viewmodel
   kick (faster, more travel).
 - Spray patterns are deterministic and seeded per weapon. Random cone sits on top.
@@ -128,6 +146,19 @@ These are the ones that get violated by accident. Several should be CI checks
   the next ack unresolvable, which cascades into permanent snapping.
 - Config ids go on the wire. They come from `shared/src/config/ids.lock.json`,
   which is append-only. Never derive an id from a filename or array index.
+- **Fire timing accrues in 1/256ths of a tick, never in ticks.** A tick counter
+  quantises rate of fire to 1800/n RPM — 600, 900, 450 — and real weapons are
+  not on that list. Integer credit keeps the rate exact and the two sides bit-equal.
+- **The random cone is derived, never drawn.** `hash32(seed, shotIndex)` on both
+  sides, seed issued in `S_WELCOME`. A cone drawn from a stateful RNG puts the
+  client's tracer on a different line from the one the server resolved the hit on.
+- **Gunfire is an event, and events are broadcast.** Every round anyone fires
+  costs every other client a `SHOT_FIRED` and an `IMPACT`. Resending everything
+  unacked at 30Hz is ~16 KB/s of pure duplication against a 30 KB/s budget —
+  resend on a timer instead. `bun run check:protocol` measures this.
+- **Record hitbox history AFTER everything has moved, then resolve shots.**
+  Resolving inside the movement loop gives whoever `Map` iteration reached first
+  a free tick of rewind.
 - `HIT_CONFIRM` goes only to the shooter; `DAMAGE_TAKEN` only to the victim.
   Broadcasting either is a free ESP feed.
 - Area-of-interest culling is not an optimisation, it is the only anti-wallhack a
@@ -174,7 +205,7 @@ Build in order. Each ends in something playable.
 - **M1 — Vertical slice.** One weapon, fully felt. Lag-compensated hitscan, the
   complete muzzle event, hit feedback, death. Feel lab with `leva`. One drone type.
   **Budget more time here than seems reasonable. Do not leave M1 until the gun is
-  signed off.**
+  signed off.** *Systems landed; awaiting audio and the viewmodel, then sign-off.*
 - **M2 — The look.** Full post stack, greybox map lit properly, `r3f-perf` wired in.
 - **M3 — The raid.** Insertion, timer, extraction zones, the 8-second channel, the
   fourth zone at T-4:00, AI patrols, death dropping kit. Session-local, no database.
@@ -198,8 +229,10 @@ bun run ids:sync     # append ids for new config files
 ```
 
 Raid server env: `PORT`, `STEEL_SEED`, `STEEL_PROPS` (sandbox crate count,
-default 24), `STEEL_SNAPSHOT_LOSS` (default 0.02 outside production).
-Client query params: `?raid=ws://…`, `?loss=`, `?debug=1` (exposes `window.__steel`).
+default 24), `STEEL_DRONES` (default 3), `STEEL_SNAPSHOT_LOSS` (default 0.02
+outside production), `STEEL_FEEL_LAB=1` (enables the feel lab's write endpoint).
+Client query params: `?raid=ws://…`, `?loss=`, `?lab=1` (feel lab),
+`?debug=1` (exposes `window.__steel`).
 
 `bun run check` is CI. It enforces the hard rules above mechanically:
 `check:boundaries` fails a build where `shared` imports an engine or where
@@ -263,8 +296,33 @@ so if you disagree.
   in `docs/architecture.md` §5.3, which now holds exactly. `CHANGE.Velocity`
   stays in the protocol for the day extrapolation needs it.
 
-Blocking M1: audio samples (layered transient/body/tail + round-robins, plus 3–4
-impulse responses) and the M1 weapon viewmodel. Neither can be generated here.
+### M1 deviations that need a look
+
+Four calls made while building M1. None contradicts a non-negotiable.
+
+- **Camera kick is client-side; spray and cone are server-side.** The comment in
+  M0's `prediction.ts` anticipated the opposite — that the server would become
+  authoritative over yaw because recoil would be server-applied. It is not, and
+  this is better: a command already carries absolute angles, so the kicked aim
+  *is* what the server receives, with no unpredicted state and no correction on
+  the camera every time the trigger is pulled. The honest cost is that a modified
+  client can hold a steadier crosshair. It cannot escape the spray pattern, which
+  is the larger effect and is server-resolved.
+- **The client predicts its own impacts against static geometry only.** It cannot
+  know whether it hit a *player* — that needs the rewind — so the hitmarker waits
+  for `HIT_CONFIRM` while the flash, tracer, kick and wall chip are immediate.
+  The shooter is excluded from its own `SHOT_FIRED` and `IMPACT` for the same reason.
+- **Drones are not solid to player movement.** Option 1 of `architecture.md` §15,
+  which that section calls "cheapest and correct by construction". Solid drones
+  need the per-command collision bounds §15 scopes into M3. **Still open.**
+- **Players respawn.** M1 is a shooting range with netcode attached and tuning a
+  gun means dying a few hundred times. M3 deletes it: an extraction shooter takes
+  your kit and sends you to the menu.
+
+Blocking M1 **sign-off**: audio samples (layered transient/body/tail +
+round-robins, plus 3–4 impulse responses) and the M1 weapon viewmodel. Neither
+can be generated here. Every system they plug into is built and every timing
+around them is a live slider in the feel lab.
 
 Blocking M2: font licensing (a JP glyph set is a very different cost from Latin-
 only), a reference for the data cores (`core.green` is invented — no supplied image

@@ -1027,3 +1027,109 @@ shoved" may be the cheapest correct answer of all.
 
 **Open decision:** whether drones are solid to player movement at all. It
 changes the M3 budget and it is a design call, not a technical one.
+
+---
+
+## 16. What M1 built, and the four bugs that got through review
+
+M1's systems are in. This section records where they differ from what §1–§15
+assumed, and — more usefully — the faults that survived writing and reading the
+code and were caught only by tests. All four were invisible on the page.
+
+### 16.1 Where M1 differs from this document
+
+**Fire timing is not a tick count.** §5 and §8 assume a weapon's rate of fire
+can be expressed against the tick. It cannot: 30 Hz gives 1800/n RPM — 600, 900,
+450 — and the VK-9 is 680. Credit accrues at 256 per tick in
+`WeaponSlot.fireCreditQ8` and a shot costs `fireIntervalQ8`, so the rate is
+exact in the long run, the arithmetic stays integer, and client and server stay
+bit-equal. `WeaponSlot.nextFireTick` from §7 is gone; the field replaced it.
+
+**Recoil is split, and the split is not what §4's neighbourhood implied.** The
+spray pattern and the random cone are applied to the *bullet*, on both sides,
+derived from state that is a pure function of the command stream. Camera kick is
+a *client view effect*. Because a command carries absolute yaw and pitch, the
+kicked angles are what the server receives and honours — there is no
+server→client angle push and no unpredicted camera state.
+
+The anti-cheat cost, stated plainly: a modified client can ignore its own camera
+kick and hold a steadier crosshair, and the server cannot tell. It cannot escape
+the spray pattern, which is the larger of the two effects and is resolved
+server-side. The alternative — server-pushed view angles — is unpredictable by
+construction and would put a correction on the camera every time the trigger is
+pulled. If this trade is unacceptable, say so; it is one of the few M1 decisions
+that would be expensive to reverse later.
+
+**Events cost real bandwidth, and §5.3 did not model them.** Gunfire is not
+state. Every round anyone fires costs every *other* client a `SHOT_FIRED` and an
+`IMPACT`. At 680 RPM with eight players holding the trigger that is 4.1 KB/s on
+top of 13.5 KB/s of snapshots: **17.6 KB/s against the 30 KB/s budget, 1.71×
+headroom, down from 2.23×**. `tools/protocol-size.ts` now measures it, so a
+faster weapon or a bigger lobby fails the build rather than the playtest.
+
+The naive reliability implementation is what makes this dangerous. Resending
+everything unacked every tick — the obvious approach — is ~16 KB/s of pure
+duplication on its own. `net/events.ts` sends once and resends only after 200 ms
+of silence.
+
+**The tick order is now load-bearing and explicit.** Everything moves, *then*
+hitbox history is recorded, *then* shots resolve. Resolving inside the movement
+loop means the newest history row is current for whoever `Map` iteration reached
+first and one tick stale for everyone else — an advantage that depends on
+insertion order and would never show up as a bug report anyone could reproduce.
+
+**Hitboxes are yaw-invariant.** Every volume is a vertical capsule or a sphere
+about the entity's own axis, so the history buffer stores no rotation, a rewound
+volume is a straight lerp of two positions, and spinning on the spot cannot dodge
+a bullet. Anatomical hitboxes need per-bone history and an animation system.
+Neither exists and neither is an M1 problem.
+
+### 16.2 The four bugs
+
+**A capsule swallowed the head, and headshots were impossible.**
+`HUMANOID_STD` first read: legs 0.10–0.86, torso 0.86–1.50 radius 0.26, head a
+sphere at 1.62 radius 0.135. Anatomically sensible, and completely broken. A
+capsule is a segment *swept* by its radius, so a torso ending at the collarbone
+actually reaches y=1.76 — over the head, and twice as wide. A horizontal shot at
+head height entered the torso cap 10 cm nearer than the head sphere. Headshots
+were geometrically unreachable from the front and every one registered silently
+as a body shot, identically on client and server, so nothing else in the system
+could notice. The drone's core had the same fault, worse, because the whole
+design of that enemy is a small exposed crit zone.
+
+Nothing about this is visible by reading the numbers; it needed a ray.
+`hitbox.test.ts` now sweeps a ray up every hitbox config and asserts each
+present zone is reachable.
+
+**Ammo reconciliation gave rounds back.** The client adopts the server's
+magazine on a fresh ack. The first version assigned it to the *current* weapon
+state — which is several rounds newer than the acked tick — so every
+reconciliation refunded whatever had been fired during the latency window, and a
+burst that should have run dry kept going. It now rewinds the whole weapon to
+the acked tick and lets the existing command replay carry it forward, exactly as
+position already worked. Caught by running prediction against an authoritative
+sim through 6 ticks of latency and counting rounds.
+
+**A hardcoded feel number in a disguise.** The viewmodel spring multiplied its
+config rates by 0.05 and 0.35 to make the units work. CLAUDE.md forbids
+hardcoded feel numbers; a multiplier bolted onto a config value is one wearing a
+hat, and it made the kick decay before the model had travelled anywhere. Fixed
+by giving the config rates honest units (approach rates, 1/s) rather than
+correcting them at the call site.
+
+**A closure that could never see the answer.** The feel lab's authoritative
+slider group is gated on a probe of the raid server. `useControls` evaluates an
+object schema once and keeps the closures it was handed, so the group's `render`
+predicate read the mount-time mode forever and the sliders never appeared. Fixed
+with the function-plus-dependencies form. Worth recording because the failure
+mode — a control that is simply absent — looks like a missing feature rather
+than a bug.
+
+### 16.3 What is still open after M1
+
+- **Are drones solid to player movement?** §15 calls this a design call, not a
+  technical one. M1 says no, which is §15's option 1.
+- **Is the camera-kick anti-cheat trade acceptable?** §16.1 above.
+- **Is 250 ms the right lag-comp clamp?** §11.4 proposes 200 ms and is still
+  unaccepted, so it is still 250. One constant.
+- **The gun is not signed off.** It cannot be, without audio and a viewmodel.

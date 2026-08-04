@@ -7,9 +7,14 @@ See `instructions.md` for the brief, `CLAUDE.md` for the working rules,
 `docs/architecture.md` for module boundaries and the wire format, and
 `docs/art-direction.md` for the measured palette.
 
-**Current milestone: M0 — Skeleton.** Netcode only. No art, no weapons, no raid
-rules. Two capsules in a grey-box room, server-authoritative, with client-side
-prediction and reconciliation.
+**Current milestone: M1 — the vertical slice.** One weapon, fully felt:
+lag-compensated hitscan, the complete muzzle event, hit feedback, death, a
+sentry drone, and a `leva` feel lab. Still no art — that is M2.
+
+**Two things are blocked and neither can be produced here:** the audio (layered
+transient/body/tail with round-robins, plus 3–4 impulse responses) and the M1
+weapon viewmodel. Everything they attach to exists and is tunable; the gun
+cannot be signed off without them, because gun feel is half audio.
 
 ## Running it
 
@@ -23,8 +28,16 @@ bun run dev:client    # client       → http://localhost:3000
 ```
 
 Open `http://localhost:3000` in two tabs and click to capture the mouse.
-`WASD` to move, `SPACE` to jump, `CTRL` to crouch, `SHIFT` to sprint, `E` to
-shove the crate you are looking at, `ESC` to release the pointer.
+
+| Key | |
+|---|---|
+| `WASD` | move |
+| `SPACE` / `CTRL` / `SHIFT` | jump / crouch / sprint |
+| `LMB` | fire |
+| `RMB` | aim down sights |
+| `R` | reload |
+| `E` | shove the crate you are looking at |
+| `ESC` | release the pointer |
 
 While the mouse is captured the page swallows browser shortcuts, because `CTRL`
 is crouch and `D` is strafe-right — so crouch-strafing right would otherwise
@@ -33,11 +46,87 @@ open the bookmark dialog mid-fight. `ESC`, `F5`, `F11` and `F12` still work.
 not cancelable from script; nothing on the web can intercept those.
 
 Query parameters on the client: `?raid=ws://host:port/ws` to point at another
-raid server, `?loss=0.1` to raise the dev input-loss rate.
+raid server, `?loss=0.1` to raise the dev input-loss rate, `?lab=1` to open the
+feel lab, `?debug=1` to expose `window.__steel`.
 
 Environment variables on the raid server: `PORT` (default 8080), `STEEL_SEED`,
-`STEEL_PROPS` (sandbox crates, default 24), `STEEL_SNAPSHOT_LOSS` (default 0.02
-outside production — see below).
+`STEEL_PROPS` (sandbox crates, default 24), `STEEL_DRONES` (default 3),
+`STEEL_SNAPSHOT_LOSS` (default 0.02 outside production — see below), and
+`STEEL_FEEL_LAB=1` to enable the feel lab's write endpoint.
+
+## The gun
+
+One weapon, the VK-9, defined entirely in
+`packages/shared/src/config/weapons/vk9.json`. Adding a second one is that file
+plus `bun run ids:sync`, which assigns its wire id and regenerates the content
+index — no TypeScript to edit. `content.test.ts` enforces that by parsing a
+weapon object the code has never seen and firing it.
+
+Three things about it are worth knowing before reading the code:
+
+**Fire timing accrues in 1/256ths of a tick, not in ticks.** A 30 Hz tick can
+only express 1800/n RPM — 600, 900, 450 — and the VK-9 is 680. Credit accrues
+at 256 per tick and a shot costs `fireIntervalQ8`, so the rate is exact in the
+long run and the arithmetic stays integer, which is what keeps client and
+server bit-equal.
+
+**Recoil is split, and the split is the load-bearing decision.** The spray
+pattern and the random cone are applied to the BULLET, on both sides, derived
+from state that is a pure function of the command stream. The camera kick is a
+client-side view effect — and because a command carries absolute yaw and pitch,
+the kicked angles are what the server receives and honours. No server→client
+angle push, no unpredicted state. The cost is that a modified client can ignore
+its own camera kick; it cannot escape the spray pattern, which is the larger of
+the two. That trade is written down in `shared/sim/weapons.ts`.
+
+**Commands carry a sub-tick fire stamp.** A 30 Hz tick quantises fire time to
+33 ms, which at a 250–400 ms TTK is 8–13% of a kill. One byte per command
+removes it.
+
+## Lag compensation
+
+A flat ring of hitbox volumes and an analytic intersection —
+**not** a rewound physics world. 16 ticks × 64 entities × 3 volumes × 8 floats
+is 96 KB, and re-broadphasing Rapier per shot is a cost we cannot pay and
+cannot make deterministic.
+
+The rewind is `min(rtt/2 + 100 ms, 250 ms)`. **Say the consequence out loud:
+with 250 ms of compensation, players will be shot after reaching cover.** That
+is the brief's number and it is the correct trade for a browser game with
+variable latency. `architecture.md` §11.4 proposes 200 ms; that change has not
+been accepted, so it is still 250 and it is one constant.
+
+Wall occlusion is checked against **present-time** geometry, because static
+geometry does not move and rewinding it would be a second definition of the map.
+
+## The feel lab
+
+```bash
+STEEL_FEEL_LAB=1 bun run dev:raid     # then open ?lab=1
+```
+
+Every gun-feel number is a slider. The view half — camera kick, viewmodel kick,
+trauma shake, tracers, hitmarker timings — is client-only and always live.
+
+The sim half — rate of fire, cone, damage, reload — is **authoritative**, and
+this is the part that is easy to get wrong. Moving those on the client alone
+does not change the game; it changes what the client *predicts*, and the server
+then disagrees on every shot, so the lab would be measuring its own desync. So
+the sim group only appears when the raid server was started with
+`STEEL_FEEL_LAB=1`, and every change is POSTed to it. `export` puts the current
+values on the clipboard in the shape of the weapon JSON.
+
+## Drones
+
+One type, server-simulated, kinematic rather than a rigid body. Its exposed core
+is a ×3 crit zone and it is small, so a drone dies fast to a placed shot and
+slowly to a sprayed one.
+
+**A drone is not solid to player movement in M1.** `architecture.md` §15 lists
+three ways to make it solid and recommends server-side rewind for
+player-vs-drone, with a prerequisite that is real work and is scoped to M3.
+Until then you can walk through one. It is solid to hitscan from the moment it
+spawns. **This is still an open design decision.**
 
 ## The physics sandbox
 
@@ -88,6 +177,12 @@ bun run check         # types, module boundaries, config ids, bandwidth budget
 | `check:boundaries` | `shared` importing an engine; anything outside `render/` and `ui/` importing React |
 | `check:ids` | a wire-visible config id being changed, removed, or reused |
 | `check:protocol` | a field added to replication that blows the 30 KB/s snapshot budget |
+
+`check:protocol` now measures event traffic as well as snapshots. Gunfire is not
+state, it is an event, and it is broadcast: every round anyone fires costs every
+other client a `SHOT_FIRED` and an `IMPACT`. With all eight players holding the
+trigger that is **17.6 KB/s against the 30 KB/s budget — 1.71× headroom, down
+from 2.23×**. Worth knowing before anyone proposes a faster weapon.
 
 ## Deliberate friction
 
