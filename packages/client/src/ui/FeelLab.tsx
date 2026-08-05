@@ -112,6 +112,95 @@ export function FeelLab({ raidHttpUrl }: FeelLabProps) {
       { collapsed: false },
     ),
 
+    /**
+     * Where the model sits and which way it faces.
+     *
+     * Separate from the kick because these are the numbers you dial in ONCE
+     * when an asset lands, and the kick numbers are the ones you argue about
+     * forever. `vmModelLengthMetres` scales the glb by measuring it rather than
+     * by a raw multiplier — a pistol is about 22 cm and that is checkable.
+     */
+    "viewmodel pose": folder(
+      {
+        vmRestX: slider(feel.view.vmRestX, -0.5, 0.5, 0.005, (v) => {
+          feel.view.vmRestX = v;
+        }),
+        vmRestY: slider(feel.view.vmRestY, -0.5, 0.5, 0.005, (v) => {
+          feel.view.vmRestY = v;
+        }),
+        vmRestZ: slider(feel.view.vmRestZ, -1, 0, 0.005, (v) => {
+          feel.view.vmRestZ = v;
+        }),
+        vmModelLengthMetres: slider(feel.view.vmModelLengthMetres, 0.05, 1.2, 0.005, (v) => {
+          feel.view.vmModelLengthMetres = v;
+        }),
+        vmModelYawDeg: slider(feel.view.vmModelYawDeg, -180, 180, 1, (v) => {
+          feel.view.vmModelYawDeg = v;
+        }),
+        vmModelPitchDeg: slider(feel.view.vmModelPitchDeg, -180, 180, 1, (v) => {
+          feel.view.vmModelPitchDeg = v;
+        }),
+        vmModelRollDeg: slider(feel.view.vmModelRollDeg, -180, 180, 1, (v) => {
+          feel.view.vmModelRollDeg = v;
+        }),
+      },
+      { collapsed: true },
+    ),
+
+    "reload / heal pose": folder(
+      {
+        reloadDipMetres: slider(feel.view.reloadDipMetres, 0, 0.6, 0.005, (v) => {
+          feel.view.reloadDipMetres = v;
+        }),
+        reloadPullMetres: slider(feel.view.reloadPullMetres, 0, 0.4, 0.005, (v) => {
+          feel.view.reloadPullMetres = v;
+        }),
+        reloadRollDeg: slider(feel.view.reloadRollDeg, 0, 120, 1, (v) => {
+          feel.view.reloadRollDeg = v;
+        }),
+        reloadPitchDeg: slider(feel.view.reloadPitchDeg, 0, 120, 1, (v) => {
+          feel.view.reloadPitchDeg = v;
+        }),
+        reloadDownFrac: slider(feel.view.reloadDownFrac, 0.02, 0.6, 0.01, (v) => {
+          feel.view.reloadDownFrac = v;
+        }),
+        reloadHoldFrac: slider(feel.view.reloadHoldFrac, 0, 0.8, 0.01, (v) => {
+          feel.view.reloadHoldFrac = v;
+        }),
+        healDipMetres: slider(feel.view.healDipMetres, 0, 0.8, 0.005, (v) => {
+          feel.view.healDipMetres = v;
+        }),
+        healRollDeg: slider(feel.view.healRollDeg, 0, 120, 1, (v) => {
+          feel.view.healRollDeg = v;
+        }),
+        healSettleFrac: slider(feel.view.healSettleFrac, 0.02, 0.49, 0.01, (v) => {
+          feel.view.healSettleFrac = v;
+        }),
+      },
+      { collapsed: true },
+    ),
+
+    "health legibility": folder(
+      {
+        lowHealthFrac: slider(feel.view.lowHealthFrac, 0.05, 1, 0.01, (v) => {
+          feel.view.lowHealthFrac = v;
+        }),
+        criticalHealthFrac: slider(feel.view.criticalHealthFrac, 0.02, 0.6, 0.01, (v) => {
+          feel.view.criticalHealthFrac = v;
+        }),
+        lowHealthPulseHz: slider(feel.view.lowHealthPulseHz, 0.1, 6, 0.1, (v) => {
+          feel.view.lowHealthPulseHz = v;
+        }),
+        criticalHealthPulseHz: slider(feel.view.criticalHealthPulseHz, 0.1, 8, 0.1, (v) => {
+          feel.view.criticalHealthPulseHz = v;
+        }),
+        lowHealthEdge: slider(feel.view.lowHealthEdge, 0, 1, 0.01, (v) => {
+          feel.view.lowHealthEdge = v;
+        }),
+      },
+      { collapsed: true },
+    ),
+
     // Deliberately a separate folder from the camera. They are two independent
     // systems and putting them in one group is how they end up coupled.
     viewmodel: folder(

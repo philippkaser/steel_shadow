@@ -93,6 +93,18 @@ export interface ViewFeel {
   vmRestX: number;
   vmRestY: number;
   vmRestZ: number;
+  /**
+   * How long the weapon is, in metres, along its longest axis.
+   *
+   * The model is scaled to this rather than being given a raw multiplier: a
+   * glb arrives in whatever units it was authored in, and "0.0037" is not a
+   * number anyone can sanity-check. A pistol is about 20 cm.
+   */
+  vmModelLengthMetres: number;
+  /** How the model is turned to face down the camera's forward axis, degrees. */
+  vmModelYawDeg: number;
+  vmModelPitchDeg: number;
+  vmModelRollDeg: number;
 
   // --- reload ---------------------------------------------------------------
   /**
@@ -249,6 +261,10 @@ function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
     vmRestX: 0.16,
     vmRestY: -0.14,
     vmRestZ: -0.34,
+    vmModelLengthMetres: 0.22,
+    vmModelYawDeg: 90,
+    vmModelPitchDeg: 0,
+    vmModelRollDeg: 0,
 
     reloadDipMetres: 0.17,
     reloadPullMetres: 0.06,

@@ -20,6 +20,7 @@ import { Color, Vector3 } from "three";
 import { look } from "../feel/look.ts";
 import { Combat } from "./Combat.tsx";
 import { Greybox } from "./Greybox.tsx";
+import { Viewmodel } from "./Viewmodel.tsx";
 import { PostStack } from "./post/PostStack.tsx";
 import { Perf } from "r3f-perf";
 
@@ -159,21 +160,18 @@ function RemotesAndProps() {
         />
       </instancedMesh>
 
-      {/* PLACEHOLDER VIEWMODEL — one of M1's two blocked assets.
-          architecture §12.5 asks for a viewmodel .glb and a hand rig; neither
-          can be generated here and "a viewmodel that feels good is art". This
-          box is driven by the real kick and sway systems, so the timing work is
-          tunable now and dropping in the model is a useGLTF call. */}
-      <group ref={viewmodel}>
-        <mesh position={[0, 0, -0.16]}>
-          <boxGeometry args={[0.07, 0.09, 0.42]} />
-          <meshStandardMaterial color="#5d5d61" roughness={0.5} metalness={0.4} />
-        </mesh>
-        <mesh position={[0, -0.07, -0.02]}>
-          <boxGeometry args={[0.055, 0.13, 0.08]} />
-          <meshStandardMaterial color="#4a4a4e" roughness={0.6} metalness={0.3} />
-        </mesh>
-      </group>
+      {/* The weapon viewmodel — one of M1's two blocked assets, now supplied.
+          Every kick, sway, reload and heal system already wrote to this group;
+          `Viewmodel` only changes what is inside it, and falls back to M1's
+          placeholder box if the model fails to load.
+
+          The model's emissive map renders on the BASE layer, so the grade turns
+          it grey like every other surface. That is deliberate and it is also an
+          open question: `ACCENT_LAYER` would keep its hue, but art-direction §4
+          spends colour in five places and a gun's indicator lights are not one
+          of them. Putting it there would not make it brighter, it would make it
+          a sixth colour. */}
+      <Viewmodel groupRef={viewmodel} />
     </group>
   );
 }
