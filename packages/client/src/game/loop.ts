@@ -132,6 +132,17 @@ export class GameClient {
    */
   private readonly propBounds = new DynamicBoxWorld();
   private readonly collision = new CompositeWorld(GREYBOX_M0_WORLD, this.propBounds);
+  /**
+   * Every crate, moving or not — what the predicted IMPACT is cast against.
+   *
+   * Movement may only collide against crates both sides agree on, which means
+   * the asleep ones. A round has no such constraint, and the server resolves
+   * against all of them, so predicting the wall chip against the movement set
+   * would draw it on the wall behind any crate that was already moving — which
+   * is every crate you are in the middle of shooting.
+   */
+  private readonly propBoundsAll = new DynamicBoxWorld();
+  private readonly shotCollision = new CompositeWorld(GREYBOX_M0_WORLD, this.propBoundsAll);
   private readonly prediction = new Prediction(
     this.collision,
     (shot, tick) => this.onLocalShot(shot, tick),
@@ -237,6 +248,7 @@ export class GameClient {
     const changed = gameState.mapId !== w.mapId;
     gameState.mapId = w.mapId;
     this.collision.setStatic(mapWorldById(w.mapId));
+    this.shotCollision.setStatic(mapWorldById(w.mapId));
     this.prediction.reinsert();
     this.interpolator.reset();
     this.steering.reset();
@@ -286,7 +298,7 @@ export class GameClient {
     );
 
     const t = raycastWorld(
-      this.collision,
+      this.shotCollision,
       shot.originX,
       shot.originY,
       shot.originZ,
@@ -436,25 +448,23 @@ export class GameClient {
 
   private rebuildPropBounds(absolute: ReadonlyMap<number, EntitySnapshot>): void {
     this.propBounds.clear();
+    this.propBoundsAll.clear();
     for (const [eid, s] of absolute) {
       if (s.archetype !== ARCHETYPE.Prop) continue;
-      // Only crates the server has marked solid. A solid crate is asleep, so it
-      // sits in the same place here as on the server no matter how old this
-      // snapshot is — which is what makes colliding with one free of prediction
-      // error. See PROP_STATE in shared/sim/constants.ts.
-      if ((s.stateFlags & PROP_STATE.Solid) === 0) continue;
       const q = dequantizeQuat(s.qOri, quatScratch);
-      this.propBounds.addOrientedCube(
-        eid,
-        dequantizePosXZ(s.qx),
-        dequantizePosY(s.qy),
-        dequantizePosXZ(s.qz),
-        PROP.half,
-        q.x,
-        q.y,
-        q.z,
-        q.w,
-      );
+      const x = dequantizePosXZ(s.qx);
+      const y = dequantizePosY(s.qy);
+      const z = dequantizePosXZ(s.qz);
+      // Every crate is shootable, so every crate goes in the shot world. The
+      // worst a moving one costs is a wall chip a few centimetres off, because
+      // this snapshot is 100 ms old.
+      this.propBoundsAll.addOrientedCube(eid, x, y, z, PROP.half, q.x, q.y, q.z, q.w);
+      // Only crates the server has marked solid go in the MOVEMENT world. A
+      // solid crate is asleep, so it sits in the same place here as on the
+      // server no matter how old this snapshot is — which is what makes
+      // colliding with one free of prediction error. See PROP_STATE.
+      if ((s.stateFlags & PROP_STATE.Solid) === 0) continue;
+      this.propBounds.addOrientedCube(eid, x, y, z, PROP.half, q.x, q.y, q.z, q.w);
     }
   }
 

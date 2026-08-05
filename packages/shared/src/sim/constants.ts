@@ -143,6 +143,18 @@ export const PROP = {
   yieldTicks: 8,
   /** Below this impact speed a touch is a graze, not a push. */
   minPushSpeed: 0.35,
+  /**
+   * Rapier material for a crate. Here rather than in `server-raid/physics.ts`
+   * because `PROP.half` already is, and the mass a round has to move is a
+   * gameplay number — the two belong together.
+   *
+   * Density 35 kg/m³ over a 0.56 m cube is 6.1 kg: a crate you can shove, not a
+   * shipping container. Friction was 0.9, which is grippier than rubber on dry
+   * concrete and meant a shoved crate stopped almost where it started.
+   */
+  density: 35,
+  friction: 0.55,
+  restitution: 0.12,
 } as const;
 
 /**

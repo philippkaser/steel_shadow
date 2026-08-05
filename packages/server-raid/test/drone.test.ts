@@ -15,6 +15,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   BUTTON,
+  DEV_ROOM,
   GREYBOX_M0,
   Health,
   INTERP_BUFFER_TICKS,
@@ -283,6 +284,64 @@ describe("being shot destabilises it", () => {
     const suppressed = run(true);
     expect(undisturbed).toBeGreaterThan(0);
     expect(suppressed).toBeLessThan(undisturbed * 0.6);
+  });
+});
+
+describe("patrol", () => {
+  /**
+   * The bug: the room passed a hardcoded `{-17..17, -11..11}` patrol box — the
+   * greybox's interior — to every map. On the dev room that put waypoints
+   * inside the physics bay's wall, and a drone flew at one of them forever,
+   * pinned at zero speed. Reported as "drones running in one direction".
+   */
+  test("no drone is ever stuck for long, on either map", () => {
+    for (const map of [GREYBOX_M0, DEV_ROOM]) {
+      const room = new Room(1, null, map.id);
+      room.spawnDrones(4);
+      const stalled = new Map<number, number>();
+      for (const e of room.droneEids) stalled.set(e, 0);
+
+      for (let tick = 1; tick <= 900; tick++) {
+        room.tick();
+        for (const e of room.droneEids) {
+          const speed = Math.hypot(Velocity.x[e]!, Velocity.z[e]!);
+          stalled.set(e, speed < 0.2 ? stalled.get(e)! + 1 : 0);
+          // Two seconds of standing still on a patrol route is a drone that has
+          // walked into something and cannot get out of it.
+          expect(stalled.get(e)!).toBeLessThan(60);
+        }
+      }
+    }
+  });
+
+  test("drones actually cover ground rather than orbiting their spawn", () => {
+    const room = new Room(1, null, DEV_ROOM.id);
+    room.spawnDrones(3);
+    const start = room.droneEids.map((e) => ({ x: Position.x[e]!, z: Position.z[e]! }));
+    let reach = 0;
+    for (let tick = 1; tick <= 900; tick++) {
+      room.tick();
+      room.droneEids.forEach((e, i) => {
+        reach = Math.max(
+          reach,
+          Math.hypot(Position.x[e]! - start[i]!.x, Position.z[e]! - start[i]!.z),
+        );
+      });
+    }
+    expect(reach).toBeGreaterThan(8);
+  });
+
+  test("a drone spawns and patrols inside its map's declared area", () => {
+    // Not inside the last map's dimensions, which is what a hardcoded box is.
+    const area = DEV_ROOM.patrol!;
+    const room = new Room(7, null, DEV_ROOM.id);
+    room.spawnDrones(4);
+    for (const e of room.droneEids) {
+      expect(Position.x[e]!).toBeGreaterThanOrEqual(area.minX - 1);
+      expect(Position.x[e]!).toBeLessThanOrEqual(area.maxX + 1);
+      expect(Position.z[e]!).toBeGreaterThanOrEqual(area.minZ - 1);
+      expect(Position.z[e]!).toBeLessThanOrEqual(area.maxZ + 1);
+    }
   });
 });
 

@@ -47,6 +47,15 @@ export interface CombatTarget {
 export interface ShotResolution {
   /** Entity hit, or 0 for "the world" / nothing. */
   hitEid: number;
+  /**
+   * Entity id of the BOX the round hit, or 0 for static geometry.
+   *
+   * Set only when `hitEid` is 0 — a round stops at the first thing it meets, so
+   * it hit a body or it hit the world, never both. This is what lets the room
+   * put momentum into a crate: without it the resolver knew a round had landed
+   * on a physics prop, said so in the impact material, and threw the id away.
+   */
+  hitBoxEid: number;
   zone: number;
   /** Metres from muzzle to impact. */
   distance: number;
@@ -66,6 +75,7 @@ export interface ShotResolution {
 export function createShotResolution(): ShotResolution {
   return {
     hitEid: 0,
+    hitBoxEid: 0,
     zone: 0,
     distance: 0,
     damage: 0,
@@ -118,6 +128,7 @@ export function resolveShot(
   out: ShotResolution,
 ): ShotResolution {
   out.hitEid = 0;
+  out.hitBoxEid = 0;
   out.zone = 0;
   out.damage = 0;
   out.rewindMs = rewindMs;
@@ -217,6 +228,7 @@ export function resolveShot(
     out.nx = worldHit.nx;
     out.ny = worldHit.ny;
     out.nz = worldHit.nz;
+    out.hitBoxEid = worldHit.id;
     out.material = worldHit.id === 0 ? IMPACT_MATERIAL.Concrete : IMPACT_MATERIAL.Metal;
   } else {
     // Nothing at all: the round ran out of range in open air. The impact point

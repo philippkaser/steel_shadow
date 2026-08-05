@@ -103,6 +103,20 @@ export interface WeaponConfig {
   readonly damage: number;
   /** Ascending by distance. `[metres, multiplier]`, linear between points. */
   readonly falloff: readonly (readonly [number, number])[];
+  /**
+   * Momentum one round delivers to a physics prop, newton-seconds.
+   *
+   * Honest units, not a tuning knob wearing a disguise: a 4 g projectile at
+   * 900 m/s carries 3.6 N·s, and a sandbox crate is 6.1 kg at the configured
+   * density, so one round moves it at about 0.6 m/s. Deliberately NOT scaled by
+   * damage falloff — a bullet does not lose momentum on the way to the target
+   * the way it loses lethality, and pretending otherwise would be a feel number
+   * pretending to be physics.
+   *
+   * Applies to props only. Rounds do not push players: that would be movement
+   * the client cannot predict, and every hit would cost a correction.
+   */
+  readonly impulseNs: number;
   readonly reloadTacticalTicks: number;
   readonly reloadEmptyTicks: number;
   readonly adsTicks: number;
@@ -298,6 +312,7 @@ export function parseWeaponConfig(key: string, raw: unknown): WeaponConfig {
     rangeM: num(key, w.rangeM, "rangeM", 1, 1024),
     damage: num(key, damage.base, "damage.base", 1, 255),
     falloff,
+    impulseNs: num(key, w.impulseNs, "impulseNs", 0, 1000),
     reloadTacticalTicks: num(key, reload.tactical, "reloadTicks.tactical", 1, 65535),
     reloadEmptyTicks: num(key, reload.empty, "reloadTicks.empty", 1, 65535),
     adsTicks: num(key, w.adsTicks, "adsTicks", 0, 255),

@@ -13,6 +13,7 @@
       [55, 0.62]
     ]
   },
+  "impulseNs": 12,
   "reloadTicks": {
     "tactical": 56,
     "empty": 72

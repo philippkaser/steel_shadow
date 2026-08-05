@@ -18,7 +18,7 @@
  */
 
 import RAPIER from "@dimforge/rapier3d-compat";
-import { MOVE, type Aabb } from "@steel/shared";
+import { MOVE, PROP, type Aabb } from "@steel/shared";
 
 /** Props settle under the same gravity the player does, so the room feels of a piece. */
 const GRAVITY = { x: 0, y: -MOVE.gravity, z: 0 };
@@ -106,7 +106,10 @@ export class PhysicsWorld {
         .setAngularDamping(0.4),
     );
     this.world.createCollider(
-      RAPIER.ColliderDesc.cuboid(half, half, half).setDensity(35).setFriction(0.9).setRestitution(0.12),
+      RAPIER.ColliderDesc.cuboid(half, half, half)
+        .setDensity(PROP.density)
+        .setFriction(PROP.friction)
+        .setRestitution(PROP.restitution),
       body,
     );
     this.props.set(eid, { body, halfX: half, halfY: half, halfZ: half });
@@ -147,6 +150,31 @@ export class PhysicsWorld {
     if (prop === undefined) return;
     prop.body.wakeUp();
     prop.body.applyImpulse({ x: ix, y: iy, z: iz }, true);
+  }
+
+  /**
+   * Apply an impulse at a world-space point.
+   *
+   * Off-centre hits produce torque, which is the difference between a crate
+   * sliding and a crate spinning — and the whole reason a round landing on a
+   * corner should look different from one landing on the middle of a face.
+   *
+   * Units are newton-seconds, and they are honest ones: a crate is 6.1 kg at
+   * the configured density, so a 3.6 N·s round moves it at 0.6 m/s.
+   */
+  applyImpulseAtPoint(
+    eid: number,
+    ix: number,
+    iy: number,
+    iz: number,
+    px: number,
+    py: number,
+    pz: number,
+  ): void {
+    const prop = this.props.get(eid);
+    if (prop === undefined) return;
+    prop.body.wakeUp();
+    prop.body.applyImpulseAtPoint({ x: ix, y: iy, z: iz }, { x: px, y: py, z: pz }, true);
   }
 
   /**

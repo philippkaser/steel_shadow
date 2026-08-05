@@ -92,6 +92,7 @@ import {
 import { addComponent, addEntity, hasComponent, removeEntity } from "bitecs";
 import {
   DroneBehaviour,
+  droneSpawnPoint,
   removeDroneRuntime,
   spawnDroneRuntime,
   staggerDrone,
@@ -181,11 +182,25 @@ export class Room {
    */
   readonly propCollision = new DynamicBoxWorld();
   /**
+   * Bounds of EVERY crate, moving or not — what rounds are resolved against.
+   *
+   * Deliberately a different set from `propCollision`, and the difference is
+   * the point. Movement may only collide against crates both sides agree on,
+   * which means asleep ones (see `PROP_STATE.Solid`). Hit registration has no
+   * such constraint: the server alone decides what a round hit, so a crate
+   * tumbling through the air is a perfectly good thing to shoot. Using the
+   * movement set for both would make rounds pass clean through any crate that
+   * was already moving — including the one you just shot.
+   */
+  readonly propCollisionAll = new DynamicBoxWorld();
+  /**
    * What the player's movement step actually collides against: the map plus the
    * crates. The client builds the same composite from replicated prop state, so
    * prediction and authority resolve against the same shapes.
    */
   readonly collision: CompositeWorld;
+  /** What rounds are resolved against: the map plus every crate. */
+  readonly shotCollision: CompositeWorld;
   readonly clients = new Map<number, ClientConn>();
   readonly raidEndTick: number;
 
@@ -246,6 +261,7 @@ export class Room {
     this.map = mapById(mapId);
     this.staticCollision = mapWorldById(mapId);
     this.collision = new CompositeWorld(this.staticCollision, this.propCollision);
+    this.shotCollision = new CompositeWorld(this.staticCollision, this.propCollisionAll);
     this.raidEndTick = RAID_DURATION_TICKS;
     // Reserve entity 0. `Owner.clientId === 0` means server-owned and
     // `conn.eid === 0` means unassigned, so id 0 has to be a sentinel and not
@@ -322,10 +338,14 @@ export class Room {
     addComponent(this.world, DroneTag, eid);
 
     const seed = hash32(this.seed, eid, 0xd0e5);
-    const rng = new Rng(seed);
-    Position.x[eid] = rng.range(-15, 15);
+    // The map says where drones belong. This used to be a hardcoded box the
+    // size of the greybox's interior, which on any other map is a spawn point
+    // and a patrol route inside the walls.
+    const area = this.map.patrol ?? { minX: 0, maxX: 0, minZ: 0, maxZ: 0 };
+    const spawn = droneSpawnPoint(seed, area, cfg.hoverHeight, this.staticCollision);
+    Position.x[eid] = spawn.x;
     Position.y[eid] = cfg.hoverHeight;
-    Position.z[eid] = rng.range(-10, 10);
+    Position.z[eid] = spawn.z;
     Rotation.yaw[eid] = 0;
     Rotation.pitch[eid] = 0;
     Velocity.x[eid] = 0;
@@ -343,7 +363,7 @@ export class Room {
     Perception.fovCos[eid] = cfg.fovCos;
     Perception.rangeSq[eid] = cfg.rangeM * cfg.rangeM;
 
-    spawnDroneRuntime(eid, cfg, seed, { minX: -17, maxX: 17, minZ: -11, maxZ: 11 });
+    spawnDroneRuntime(eid, cfg, seed, area, this.staticCollision);
     this.history.track(eid);
     this.droneEids.push(eid);
   }
@@ -424,11 +444,13 @@ export class Room {
     }
     this.propEids.length = 0;
     this.propCollision.clear();
+    this.propCollisionAll.clear();
     this.respawnAt.clear();
 
     this.map = next;
     this.staticCollision = mapWorldById(mapId);
     this.collision.setStatic(this.staticCollision);
+    this.shotCollision.setStatic(this.staticCollision);
     this.physics?.replaceStaticGeometry(next.boxes);
 
     this.nextSpawnIndex = 0;
@@ -961,7 +983,7 @@ export class Room {
 
       resolveShot(
         this.history,
-        this.collision,
+        this.shotCollision,
         p.shooterEid,
         p.cfg,
         p.shot,
@@ -980,6 +1002,23 @@ export class Room {
       const damage = p.flatDamage > 0 ? p.flatDamage : resolution.damage;
 
       if (resolution.hitEid === 0) {
+        // A round that hits a crate moves it. Momentum is a config number in
+        // honest newton-seconds and is NOT scaled by damage falloff: a bullet
+        // does not shed momentum on the way to the target the way it sheds
+        // lethality. Landed at the impact point rather than the centre of mass,
+        // so a corner hit spins the crate and a face hit slides it.
+        if (resolution.hitBoxEid !== 0 && this.physics !== null) {
+          const j = p.cfg.impulseNs;
+          this.physics.applyImpulseAtPoint(
+            resolution.hitBoxEid,
+            p.shot.dirX * j,
+            p.shot.dirY * j,
+            p.shot.dirZ * j,
+            resolution.ix,
+            resolution.iy,
+            resolution.iz,
+          );
+        }
         this.broadcastImpact(resolution, shooter);
         continue;
       }
@@ -1251,21 +1290,21 @@ export class Room {
 
   private rebuildPropBounds(): void {
     this.propCollision.clear();
+    this.propCollisionAll.clear();
     if (this.physics === null) return;
     for (let i = 0; i < this.propEids.length; i++) {
       const eid = this.propEids[i]!;
+      const x = Position.x[eid]!;
+      const y = Position.y[eid]!;
+      const z = Position.z[eid]!;
+      const ox = Orientation.x[eid]!;
+      const oy = Orientation.y[eid]!;
+      const oz = Orientation.z[eid]!;
+      const ow = Orientation.w[eid]!;
+      // Every crate is shootable. Only the settled ones are walkable.
+      this.propCollisionAll.addOrientedCube(eid, x, y, z, PROP_HALF, ox, oy, oz, ow);
       if (!this.isPropSolid(eid)) continue;
-      this.propCollision.addOrientedCube(
-        eid,
-        Position.x[eid]!,
-        Position.y[eid]!,
-        Position.z[eid]!,
-        PROP_HALF,
-        Orientation.x[eid]!,
-        Orientation.y[eid]!,
-        Orientation.z[eid]!,
-        Orientation.w[eid]!,
-      );
+      this.propCollision.addOrientedCube(eid, x, y, z, PROP_HALF, ox, oy, oz, ow);
     }
   }
 

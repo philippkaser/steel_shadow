@@ -72,6 +72,19 @@ export interface GameMap {
    * different map is "on top of the spawn point".
    */
   propOrigin?: { x: number; y: number; z: number };
+  /**
+   * Where drones may patrol, as an axis-aligned area.
+   *
+   * The room used to pass a hardcoded `{-17..17, -11..11}` — the greybox's
+   * interior — for every map. On the dev room that put waypoints inside the
+   * physics bay's wall, and a drone flew at one of them forever, pinned against
+   * the geometry at zero speed. It reads as a drone sprinting in one direction
+   * and never turning, which is exactly what it is.
+   *
+   * A map that omits this gets no patrol area and its drones hold station
+   * instead of wandering into whatever the last map's dimensions were.
+   */
+  patrol?: { minX: number; maxX: number; minZ: number; maxZ: number };
 }
 
 /** Axis-aligned box, as every piece of map geometry is. */

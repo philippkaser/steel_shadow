@@ -56,6 +56,8 @@ export const GREYBOX_M0: GameMap = {
   // yaw convention: forward = (−sin yaw, −cos yaw), so yaw 0 looks down −Z.
   // These are literals rather than an atan2 call because this module is shared
   // by client and server, and nothing engine-dependent belongs in it.
+  // The open floor, inset from the walls by more than a drone's hull.
+  patrol: { minX: -17, maxX: 17, minZ: -11, maxZ: 11 },
   spawns: [
     { x: -17, y: 0.05, z: -11, yaw: -2.1446 },
     { x: -17, y: 0.05, z: 11, yaw: -0.997 },

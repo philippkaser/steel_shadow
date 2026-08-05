@@ -14,7 +14,7 @@ event, hit feedback, and a `leva` feel lab that writes authoritative numbers
 through to the server. Plus a **dev room** — a second map with a 90 m range, a
 spray wall, a movement gym, a crate bay and a netcode bay, hot-swappable in
 place from an in-game dev panel that `bun run dev` turns on by itself.
-357 tests. No art — that is M2.
+363 tests. No art — that is M2.
 
 **M1 is not finished.** The brief says "don't leave it until I say the gun feels
 right", and the gun cannot be judged without **audio** and a **viewmodel**,
@@ -145,6 +145,21 @@ These are the ones that get violated by accident. Several should be CI checks
   drone whose facing is assigned rather than slewed can acquire and fire in one
   tick from any angle. Turn rates, an aim-tolerance gate on the trigger, and
   being destabilised by hits are what make an enemy readable.
+- **An AI pursuing a goal it cannot reach needs a way to give up.** A patrol
+  waypoint inside a wall is a drone pressed against that wall at zero speed for
+  the rest of the raid — and it reads as an AI sprinting in one direction and
+  never turning. Bound the attempt on progress, not on arrival: proving a point
+  is reachable is pathfinding, and abandoning one you are not getting closer to
+  is four lines.
+- **Hit registration and movement collide against DIFFERENT sets, on purpose.**
+  Movement may only use crates both sides agree on — the asleep ones — because
+  it is predicted. The server alone decides what a round hit, so rounds resolve
+  against every crate; using the movement set for both makes bullets pass
+  through any crate that is already moving, which is the one you are shooting.
+- **A round moves what it hits, and never a player.** Momentum is a config
+  number in honest newton-seconds applied at the impact point. Pushing players
+  is deliberately excluded: it is movement the client cannot predict, so every
+  hit would cost a correction and being shot would shove your aim.
 - Camera shake is a trauma model: `shake = trauma²`, linear decay, sources add.
   Never drive a sine directly.
 

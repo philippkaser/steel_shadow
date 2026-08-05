@@ -1560,3 +1560,83 @@ from where the test was pointing — a clean miss against a 26 cm chassis. The
 first version of the suppression test did this and reported a 9% effect for a
 mechanic worth 72%. It aims where the drone *was* now, which is what a real
 client renders.
+
+
+---
+
+## 20. Two things a play session found that the tests could not
+
+### 20.1 Drones patrolled the wrong map
+
+`Room.spawnOneDrone` passed a hardcoded `{-17..17, -11..11}` patrol box — the
+greybox's interior — to every drone on every map, and picked spawn points from
+the same numbers. Exactly the failure §18.1 was written about, in the one place
+that had not been converted: **nothing may hardcode which map it is on**, and
+this did, twice.
+
+On the dev room that box overlaps the physics bay's east wall. A waypoint landed
+inside it, and since patrol was "fly at the waypoint until you are within 1.2 m",
+the drone pressed itself against the wall at zero speed for the rest of the
+session. Reported as *"drones all over the place, running in one direction"* —
+which is precisely what one stuck drone and two wandering ones look like.
+
+Two fixes, and both were needed:
+
+1. **The map declares its patrol area.** `GameMap.patrol`, alongside `spawns`
+   and `propOrigin`. A map that omits it gets no patrol rather than inheriting
+   the last map's dimensions.
+2. **A drone gives up on a waypoint it is not getting closer to.** Bounded on
+   progress rather than on arrival, because proving a point is reachable is
+   pathfinding and abandoning one is four lines. This is the half that survives
+   geometry nobody thought about, including geometry added later — with the
+   hardcoded box put back, the regression test still passes on this alone.
+
+Waypoints are also rejected at spawn if they are inside geometry. A patrol area
+is a rectangle and rooms are not, so some of any area is always solid.
+
+### 20.2 Rounds carried no momentum
+
+*"Bullets have no power, not applying any form of physics to things they hit."*
+They did not. `resolveShot` knew perfectly well that a round had landed on a
+physics prop — it reported `IMPACT_MATERIAL.Metal` for exactly that case — and
+then discarded the box id, so nothing downstream could act on it.
+
+Three things had to change together:
+
+**The resolver surfaces what it hit.** `ShotResolution.hitBoxEid`, set only when
+no entity was hit, because a round stops at the first thing it meets.
+
+**Rounds resolve against a different set of crates than movement does.** Movement
+may only collide against crates both sides agree on, which means the asleep ones
+(`PROP_STATE.Solid`), because movement is predicted. Hit registration has no such
+constraint: the server alone decides what a round hit. Sharing the movement set
+would have made rounds pass clean through any crate already in motion — which is
+every crate you are in the middle of shooting. So there are two prop worlds now,
+on both sides, and the asymmetry is the point rather than an oversight.
+
+**The impulse is a config number in honest units, and it is deliberately not
+real.** `impulseNs: 12`, landed at the impact point so a corner hit spins a crate
+and a face hit slides it. A real 5.56 round carries about 3.6 N·s; measured, that
+moves a 6.1 kg crate five millimetres against floor friction — physically correct
+and completely invisible, which is what "no power" was. 12 N·s is a 2 m/s nudge
+per round and about 2.6 m of travel from a twenty-tick burst. Crate friction came
+down from 0.9 (grippier than rubber on concrete) to 0.55 and moved into
+`PROP` alongside the half-extent it belongs with.
+
+**Rounds do not push players**, and that asymmetry is also deliberate: it would
+be movement the client cannot predict, so every hit would cost a correction, and
+being shot would shove your aim.
+
+### 20.3 What the tests missed, and why
+
+Both bugs are in the same blind spot. Every drone test parked the drone or
+forced its position, because acquisition and turn rate were what was being
+measured — so nothing ever ran a patrol to completion on a map other than the
+greybox. And the prop tests drove crates by walking into them, which is the
+other push path; no test ever shot one.
+
+The pattern worth naming: **a test that controls the thing under test cannot see
+the system that was supposed to control it.** The new patrol test deliberately
+runs both maps for 30 seconds with nothing held in place and asserts only that
+no drone stalls, which is the weakest possible claim and the one that would have
+caught this.

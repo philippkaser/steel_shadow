@@ -62,6 +62,7 @@ import {
   eyeHeight,
   moveAndSlide,
   raycastWorld,
+  type Aabb,
   type CollisionWorld,
   type EnemyConfig,
   type FiredShot,
@@ -117,6 +118,21 @@ interface DroneRuntime {
   lastSeenX: number;
   lastSeenY: number;
   lastSeenZ: number;
+  /**
+   * Closest this drone has got to its current waypoint, and when.
+   *
+   * Patrol used to be "fly at the waypoint until you are within 1.2 m of it",
+   * with nothing checking that the waypoint could be reached. A point inside a
+   * wall is a drone pressed against that wall at zero speed for the rest of the
+   * raid — which is what "running in one direction and never turning" was.
+   *
+   * Rather than trying to prove a waypoint is reachable (which is pathfinding,
+   * and is M3's problem), the drone gives up on one it is not making progress
+   * towards. That is robust against geometry nobody thought about, including
+   * geometry added later.
+   */
+  bestDistToWaypoint: number;
+  progressTick: number;
 }
 
 const runtimes = new Map<number, DroneRuntime>();
@@ -135,21 +151,54 @@ export interface DroneTargetInfo {
   alive: boolean;
 }
 
-/** Register a drone and give it a patrol route. Seeded — never `Math.random`. */
+/** Ticks of no progress towards a waypoint before the drone gives up on it. */
+const STUCK_TICKS = 45;
+/** Progress smaller than this does not count as progress. */
+const PROGRESS_EPS_M = 0.1;
+/** Attempts to find a waypoint in open space before accepting whatever came out. */
+const WAYPOINT_TRIES = 12;
+
+const boxScratch: Aabb[] = [];
+
+/**
+ * Is there room for a drone at this point?
+ *
+ * Cheap and approximate on purpose: one box query at hover height. It rejects
+ * waypoints inside walls, which is the case that pins a drone forever, and it
+ * does not pretend to know whether a path exists — `STUCK_TICKS` handles that.
+ */
+function isClear(world: CollisionWorld, x: number, y: number, z: number): boolean {
+  boxScratch.length = 0;
+  const r = DRONE_HULL.radius + 0.25;
+  world.query(x - r, y - r, z - r, x + r, y + r, z + r, boxScratch);
+  return boxScratch.length === 0;
+}
+
+/**
+ * Register a drone and give it a patrol route. Seeded — never `Math.random`.
+ *
+ * Waypoints are rejected if they are inside geometry. A map's patrol area is a
+ * rectangle and rooms are not, so some of it is always solid.
+ */
 export function spawnDroneRuntime(
   eid: number,
   cfg: EnemyConfig,
   seed: number,
   bounds: { minX: number; maxX: number; minZ: number; maxZ: number },
+  world: CollisionWorld,
   waypointCount = 4,
 ): void {
   const rng = new Rng(seed);
   const waypoints: { x: number; z: number }[] = [];
   for (let i = 0; i < waypointCount; i++) {
-    waypoints.push({
-      x: rng.range(bounds.minX, bounds.maxX),
-      z: rng.range(bounds.minZ, bounds.maxZ),
-    });
+    let x = 0;
+    let z = 0;
+    for (let attempt = 0; attempt < WAYPOINT_TRIES; attempt++) {
+      x = rng.range(bounds.minX, bounds.maxX);
+      z = rng.range(bounds.minZ, bounds.maxZ);
+      if (isClear(world, x, cfg.hoverHeight, z)) break;
+    }
+    waypoints.push({ x, z });
   }
   runtimes.set(eid, {
     cfg,
@@ -165,7 +214,29 @@ export function spawnDroneRuntime(
     lastSeenX: 0,
     lastSeenY: 0,
     lastSeenZ: 0,
+    bestDistToWaypoint: Infinity,
+    progressTick: 0,
   });
+}
+
+/** A clear spot inside `bounds` for a drone to start at. */
+export function droneSpawnPoint(
+  seed: number,
+  bounds: { minX: number; maxX: number; minZ: number; maxZ: number },
+  hoverHeight: number,
+  world: CollisionWorld,
+): { x: number; z: number } {
+  const rng = new Rng(seed ^ 0x51de);
+  let x = (bounds.minX + bounds.maxX) / 2;
+  let z = (bounds.minZ + bounds.maxZ) / 2;
+  for (let attempt = 0; attempt < WAYPOINT_TRIES; attempt++) {
+    const cx = rng.range(bounds.minX, bounds.maxX);
+    const cz = rng.range(bounds.minZ, bounds.maxZ);
+    if (isClear(world, cx, hoverHeight, cz)) return { x: cx, z: cz };
+    x = cx;
+    z = cz;
+  }
+  return { x, z };
 }
 
 export function removeDroneRuntime(eid: number): void {
@@ -277,8 +348,19 @@ export function stepDrone(
     const dist = Math.sqrt(dx * dx + dz * dz);
     faceX = dx;
     faceZ = dz;
-    if (dist <= WAYPOINT_EPS_M) {
+
+    // Arrived, or given up. A waypoint the drone cannot get closer to is
+    // abandoned rather than flown at forever: the alternative needs a path
+    // query the M1 sim does not have, and the failure mode of not doing this is
+    // a drone pinned against a wall for the whole raid at zero speed.
+    if (dist < rt.bestDistToWaypoint - PROGRESS_EPS_M) {
+      rt.bestDistToWaypoint = dist;
+      rt.progressTick = tick;
+    }
+    if (dist <= WAYPOINT_EPS_M || tick - rt.progressTick > STUCK_TICKS) {
       rt.waypointIndex = (rt.waypointIndex + 1) % rt.waypoints.length;
+      rt.bestDistToWaypoint = Infinity;
+      rt.progressTick = tick;
     } else {
       desiredX = dx / dist;
       desiredZ = dz / dist;

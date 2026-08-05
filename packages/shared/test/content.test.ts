@@ -97,6 +97,7 @@ describe("a weapon JSON the code has never seen still works end to end", () => {
     reserve: 48,
     rangeM: 60,
     damage: { base: 55, falloff: [[0, 1], [30, 0.8]] },
+    impulseNs: 6.2,
     reloadTicks: { tactical: 40, empty: 60 },
     adsTicks: 4,
     hitbox: "humanoid_std",

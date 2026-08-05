@@ -178,12 +178,16 @@ const stations: MapStation[] = [
       "The staircase has 0.3 m risers and still has to be jumped — there is no step-up in the collision solver.",
   },
   {
+    // Aimed at where the crates actually settle, not at the bay in general.
+    // Measured: the pile centres on (-32.5, 2.0), 14.6 m from here.
     name: "physics",
-    x: -18,
+    x: -22,
     y: 0.05,
-    z: 0,
-    yaw: HALF_PI,
-    note: "Crate bay. Walk into a crate and it yields; lean on it and it keeps going.",
+    z: 1,
+    yaw: 1.71,
+    note:
+      "Crate bay. Walk into a crate and it yields; lean on it and it keeps going. " +
+      "Shoot one and it moves — a round carries 12 N·s into a 6.1 kg crate.",
   },
   {
     name: "netcode",
@@ -231,6 +235,14 @@ export const DEV_ROOM: GameMap = {
   targets,
   /** Crates spawn in the physics bay rather than on top of the spawn point. */
   propOrigin: { x: -31, y: 0, z: 2 },
+  /**
+   * The central hall only — deliberately not the whole map.
+   *
+   * Clear of the movement gym (x > 17), the physics bay (x < −15), the range
+   * lane mouth (z < −15) and the netcode bay's pillars (z > 22). A patrol area
+   * that overlaps geometry is a drone pinned against a wall.
+   */
+  patrol: { minX: -13, maxX: 15, minZ: -13, maxZ: 21 },
 };
 
 export const DEV_ROOM_WORLD = new StaticAabbWorld(DEV_ROOM.boxes);

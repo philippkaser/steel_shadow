@@ -96,7 +96,7 @@ place. Four stations off a central hall, plus the hall itself:
 | **range** | A 90 m lane with dummies at 10, 25, 40, 55 and 90 m. The middle three are the VK-9's falloff breakpoints, so the damage curve is felt rather than read. Waist-high cover at 25 m. |
 | **spray** | A flat wall at exactly 20 m, where 1° of spray is 35 cm. Raise `impactSeconds` in the feel lab and a 30-round burst paints its own pattern. |
 | **movement** | Step blocks and gap jumps bracketing the *computed* jump apex (0.93 m) and reach (3.61 m), a crouch tunnel at 1.3 m, and a ledge to run off for coyote time. |
-| **physics** | A walled crate bay, so a shoved crate stays where it was shoved. |
+| **physics** | A walled crate bay, so a shoved crate stays where it was shoved. Facing the pile, because shooting crates is now half of what it is for. |
 | **netcode** | Targets railed at 3 and 6 m/s, and peek corners. A target at 6 m/s covers 1.5 m during a 250 ms rewind — three body widths — so aiming at where it *looks* and where it *is* become visibly different acts. |
 
 Everything measurable in it is **derived from `MOVE` and the weapon config
@@ -234,6 +234,13 @@ One type, server-simulated, kinematic rather than a rigid body. Its exposed core
 is a ×3 crit zone and it is small, so a drone dies fast to a placed shot and
 slowly to a sprayed one.
 
+**It patrols an area the MAP declares.** The room used to hand every map a
+hardcoded `{-17..17, -11..11}` — the greybox's interior. On the dev room that
+put waypoints inside the physics bay's wall, and a drone flew at one forever,
+pinned at zero speed. On top of the per-map area, a drone abandons any waypoint
+it stops making progress towards: proving a point is reachable is pathfinding,
+and giving up on one is four lines and survives geometry nobody thought about.
+
 **It flies like a machine, not like a cursor.** Three things make that true and
 each replaced an assignment:
 
@@ -291,6 +298,24 @@ are pushing away from yourself.
 A crate at rest is also free on the wire: its transform stops changing, the delta
 mask comes out empty, and it costs **zero bytes**. Only crates in motion are paid
 for.
+
+**Rounds move crates.** A shot carries `impulseNs` — 12 N·s for the VK-9 — landed
+at the impact point rather than the centre of mass, so a corner hit spins a crate
+and a face hit slides it. A crate is 6.1 kg, so one round is a 2 m/s nudge and a
+burst sends it across the bay. The number is in honest units but it is
+deliberately about 3× a real 5.56 round: a true 3.6 N·s moves a 6 kg crate 5 mm
+against floor friction, which is correct and reads as bullets having no power.
+
+Rounds are resolved against **every** crate, not just the solid ones, and that is
+a different set from the one movement uses. Movement may only collide against
+crates both sides agree on, because it is predicted; the server alone decides
+what a round hit. Using the movement set for both would make bullets pass
+straight through any crate already in motion — which is every crate you are in
+the middle of shooting.
+
+Rounds do **not** push players. That would be movement the client cannot
+predict, so every hit would cost a correction, and being shot would shove your
+aim.
 
 Known artifact: props are interpolated 100ms in the past like every other remote
 entity, while collision uses the newest snapshot — so as a crate settles you can
