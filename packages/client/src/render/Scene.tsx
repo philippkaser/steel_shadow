@@ -6,15 +6,21 @@
  * mutates Object3D refs directly. If you find yourself adding `useState` to
  * this file, the thing you want is a ref and a line in `useGameFrame`.
  *
- * No art in M0 — that is the point of M0. Flat materials, a grid, capsules.
+ * M2 added the lighting rig and the post stack. The scene graph is still built
+ * exactly once; the rig syncs four lights from the look store in a priority-0
+ * frame callback, and `<PostStack/>` renders nothing at all — it installs the
+ * pipeline that `useGameFrame` draws through.
  */
 
-import { MOVE, mapById } from "@steel/shared";
+import { useFrame } from "@react-three/fiber";
+import { MOVE, RAMP, mapById } from "@steel/shared";
 import { useRef } from "react";
-import type { Group, InstancedMesh } from "three";
-import { Color } from "three";
+import type { DirectionalLight, Group, HemisphereLight, InstancedMesh } from "three";
+import { Color, Vector3 } from "three";
+import { look } from "../feel/look.ts";
 import { Combat } from "./Combat.tsx";
 import { Greybox } from "./Greybox.tsx";
+import { PostStack } from "./post/PostStack.tsx";
 import {
   DRONE_HEIGHT,
   MAX_DRONES,
@@ -112,22 +118,107 @@ function RemotesAndProps() {
   );
 }
 
+/**
+ * The lighting rig — art-direction §6, and it is a rig rather than three
+ * `<light>` tags because §6's rules are about separation, not illumination.
+ *
+ *   "Silhouette first ... Rim light is the separation mechanism, not fill.
+ *    Hard, narrow, high-contrast ... Few lights, all motivated. The press kit
+ *    runs three practical sources for the whole shot."
+ *
+ * Three sources: a key and two rims, with the hemisphere fill kept deliberately
+ * low. The temptation with a crushed dark end is to lift the ambient until the
+ * corners are visible; §2 proves that cannot work, because `void`, `pitch` and
+ * `slate` are within 1.3:1 of each other and stay indistinguishable however
+ * bright they get. Brightness is not the missing channel — edges are.
+ *
+ * The angles and intensities are live in the look lab, which is the point:
+ * "one image that would be accepted as the target frame" is still missing, so
+ * every number here is a starting position rather than a decision.
+ */
+function Rig() {
+  const ambient = useRef<HemisphereLight>(null);
+  const key = useRef<DirectionalLight>(null);
+  const rim = useRef<DirectionalLight>(null);
+  const backRim = useRef<DirectionalLight>(null);
+
+  // Priority 0, so it runs BEFORE useGameFrame draws — R3F runs callbacks in
+  // ascending priority order and the draw is at 1. Eight float compares and a
+  // couple of `setFromSphericalCoords` when the lab actually moves something;
+  // no allocation, no setState, nothing per-frame in the common case.
+  useFrame(() => {
+    const l = look.lights;
+    if (ambient.current !== null && ambient.current.intensity !== l.ambient) {
+      ambient.current.intensity = l.ambient;
+    }
+    applyLight(key.current, l.key, l.keyAzimuth, l.keyElevation);
+    applyLight(rim.current, l.rim, l.rimAzimuth, l.rimElevation);
+    // The back rim opposes the key exactly. It is the one that separates a
+    // figure from the wall behind it, so it is placed by the key rather than
+    // given its own angles — two independent rims is two things to keep aimed.
+    applyLight(backRim.current, l.backRim, l.keyAzimuth + 180, l.rimElevation);
+  }, 0);
+
+  return (
+    <>
+      <hemisphereLight ref={ambient} args={["#c2c6cc", "#26262b", 0.28]} />
+      <directionalLight ref={key} />
+      <directionalLight ref={rim} />
+      <directionalLight ref={backRim} />
+    </>
+  );
+}
+
+const lightDir = new Vector3();
+
+/** Place a directional light from azimuth/elevation in degrees. */
+function applyLight(
+  light: DirectionalLight | null,
+  intensity: number,
+  azimuthDeg: number,
+  elevationDeg: number,
+): void {
+  if (light === null) return;
+  if (light.intensity !== intensity) light.intensity = intensity;
+  const az = azimuthDeg * DEG;
+  const el = elevationDeg * DEG;
+  // A directional light points from its position at the origin, so the
+  // distance is arbitrary; 30 keeps it clear of any map geometry that might
+  // one day cast into it.
+  lightDir.set(
+    Math.cos(el) * Math.sin(az),
+    Math.sin(el),
+    Math.cos(el) * Math.cos(az),
+  ).multiplyScalar(30);
+  if (!light.position.equals(lightDir)) light.position.copy(lightDir);
+}
+
+const DEG = Math.PI / 180;
+
 export function Scene({ mapId }: { mapId: number }) {
   const map = mapById(mapId);
   return (
     <>
-      {/* Lighting is placeholder and deliberately flat. The real look — GTAO,
-          the colour-pop composite, the grade — is M2, and the palette in
-          docs/art-direction.md is measured, not eyeballed. This is only enough
-          to read shape and depth while watching netcode. */}
-      <color attach="background" args={[new Color("#0d0d0f")]} />
-      <fog attach="fog" args={["#0d0d0f", 30, 95]} />
-      <hemisphereLight args={["#c2c6cc", "#26262b", 1.6]} />
-      <directionalLight position={[12, 18, 8]} intensity={1.9} color="#e8e4dc" />
-      <directionalLight position={[-14, 6, -10]} intensity={0.7} color="#9fb4c4" />
+      {/*
+        The background is `void` and there is NO scene fog.
+
+        M0 and M1 used three's fog for depth. M2 removes it because haze now
+        happens in the composite (art-direction §6, "atmospheric perspective is
+        the primary depth cue"), and it has to happen there rather than here:
+        scene fog is mixed into the base pass BEFORE the grade, so it would be
+        desaturated and split-toned along with everything else and its density
+        would fight the black point. Post-haze is applied to the graded image
+        and tinted to match, which is the only order that reads correctly.
+
+        Running both would be two hazes, and the one you tuned would be fighting
+        the one you forgot about.
+      */}
+      <color attach="background" args={[new Color(RAMP.void)]} />
+      <Rig />
       <Greybox boxes={map.boxes} />
       <RemotesAndProps />
       <Combat />
+      <PostStack />
     </>
   );
 }

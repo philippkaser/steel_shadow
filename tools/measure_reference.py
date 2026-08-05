@@ -280,7 +280,11 @@ def main() -> int:
     ap.add_argument("--verify", action="store_true", help="assert the documented values")
     ap.add_argument("--fixtures", action="store_true", help="write test fixtures")
     ap.add_argument("--json", action="store_true", help="dump raw JSON")
+    ap.add_argument("--frames", metavar="DIR", help="measure frames the game rendered")
     args = ap.parse_args()
+
+    if args.frames:
+        return measure_frames(pathlib.Path(args.frames))
 
     if not REFERENCE.is_dir():
         print(f"no reference/ directory at {REFERENCE}", file=sys.stderr)
@@ -397,6 +401,89 @@ def write_fixtures(results: list[dict]) -> int:
               f"full {f['accentShareFullRes'] * 100:>5.2f}%")
     return 0
 
+
+
+# ── frames the game rendered ────────────────────────────────────────────────
+
+
+def measure_frames(directory: pathlib.Path) -> int:
+    """
+    Measure captured game frames against art-direction §5's budget.
+
+    Driven by `tools/measure-frame.mjs`, which does the browser half. This is
+    the measuring half, and it is here rather than in the JavaScript for one
+    reason: it is the same `accent_share` that measured the reference images,
+    so a frame and a reference are directly comparable. A second implementation
+    in the tool would be a third copy of the metric.
+    """
+    manifest_path = directory / "manifest.json"
+    if not manifest_path.is_file():
+        print(f"no manifest at {manifest_path} — run tools/measure-frame.mjs", file=sys.stderr)
+        return 1
+    manifest = json.loads(manifest_path.read_text())
+
+    caps = manifest["capabilities"]
+    print(f"\ncapabilities: {caps['hdrType']} targets, "
+          f"internal {caps['internal'][0]}x{caps['internal'][1]}, "
+          f"exact division {caps['exactDivision']}")
+    for note in caps["notes"]:
+        print(f"  ! {note}")
+
+    print(f"\n{'station':<10} {'accent%':>8} {'pipeline':>9} {'>V.85':>7} "
+          f"{'<V.10':>7} {'meanV':>7}  verdict")
+    print("-" * 64)
+
+    failed = False
+    for row in manifest["rows"]:
+        path = directory / row["file"]
+        if not path.is_file():
+            print(f"FAIL {row['station']}: {path} missing")
+            failed = True
+            continue
+
+        u8 = load_u8(path)
+        share = accent_share(u8)
+        hsv = to_hsv(u8.reshape(-1, 3).astype(np.float64) / 255.0)
+        above = float((hsv[:, 2] > 0.85).mean())
+        below = float((hsv[:, 2] < 0.10).mean())
+        mean_v = float(hsv[:, 2].mean())
+
+        verdict = "fail" if share > 0.05 else "over" if share > 0.03 else "ok"
+        if verdict == "fail":
+            failed = True
+
+        pipeline = row.get("measured")
+        pipeline_str = "—" if pipeline is None else f"{pipeline * 100:.2f}%"
+        print(f"{row['station']:<10} {share * 100:>7.2f}% {pipeline_str:>9} "
+              f"{above * 100:>6.1f}% {below * 100:>6.1f}% {mean_v:>7.3f}  {verdict}")
+
+        # The pipeline measured the composite target from inside the engine;
+        # this measured the PNG the compositor put on screen. They are the same
+        # metric over the same frame by two different routes, so a disagreement
+        # means one of them is reading the wrong buffer. The tolerance covers
+        # the film pass, which runs AFTER the buffer the pipeline reads back —
+        # grain and dither move a pixel near the threshold across it.
+        if pipeline is not None and abs(pipeline - share) > 0.01:
+            print(f"     FAIL: pipeline read {pipeline * 100:.2f}% but the frame is "
+                  f"{share * 100:.2f}% — the readback and the frame disagree")
+            failed = True
+
+    print("""
+for scale, from docs/art-direction.md §1 and §5:
+  ghost in the shell   0.00% accent   46.6% >V.85   28.5% <V.10   (the tonal model)
+  marathon trailer     2.61% accent    0.2% >V.85   70.1% <V.10   (the colour budget)
+  fps shooter          7.65% accent    0.6% >V.85   34.1% <V.10   (the counterexample)""")
+
+    errors = manifest.get("errors", [])
+    if errors:
+        print(f"\n{len(errors)} console error(s)/warning(s):")
+        for e in errors[:10]:
+            print(f"  {e}")
+        failed = True
+
+    print("\n✗ frame check failed" if failed
+          else "\n✓ every captured frame is inside the colour budget")
+    return 1 if failed else 0
 
 if __name__ == "__main__":
     sys.exit(main())

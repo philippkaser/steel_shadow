@@ -41,6 +41,22 @@ const DEV_OVERRIDE = ((v) => (v === null ? undefined : v === "1"))(
   new URLSearchParams(location.search).get("dev"),
 );
 
+/**
+ * `?hud=0` — draw the world and nothing else.
+ *
+ * The HUD is DOM on glass in front of the frame (art-direction §9), which means
+ * a screenshot of the page is a picture of the world AND the interface. That is
+ * fine to look at and useless to measure: `tools/measure-frame.mjs` checks the
+ * colour budget against what the world renders, and the HUD's own ink would
+ * count toward it. Element screenshots do not help — an overlay above the
+ * canvas is still composited into them.
+ *
+ * The click-to-capture layer stays, because pointer lock is what makes firing
+ * possible and the measurement needs a frame with the gun going off. It just
+ * goes transparent and loses its text.
+ */
+const SHOW_HUD = new URLSearchParams(location.search).get("hud") !== "0";
+
 /** The raid server's HTTP origin, for /health and the feel-lab endpoint. */
 const RAID_HTTP = RAID_URL.replace(/^ws/, "http").replace(/\/ws$/, "");
 
@@ -120,11 +136,16 @@ export function App() {
         <Scene mapId={mapId} />
       </Canvas>
 
-      <NetHud />
-      <CombatHud />
-      {FEEL_LAB && <FeelLab raidHttpUrl={RAID_HTTP} />}
+      {SHOW_HUD && <NetHud />}
+      {SHOW_HUD && <CombatHud />}
+      {SHOW_HUD && FEEL_LAB && <FeelLab raidHttpUrl={RAID_HTTP} />}
       {showDev && (
-        <DevPanel client={client} mapId={mapId} honoured={serverHonoursDev} />
+        <DevPanel
+          client={client}
+          mapId={mapId}
+          honoured={serverHonoursDev}
+          hidden={!SHOW_HUD}
+        />
       )}
 
       {!locked && (
@@ -136,11 +157,12 @@ export function App() {
             display: "grid",
             placeContent: "center",
             textAlign: "center",
-            background: "rgba(10,10,11,0.82)",
+            background: SHOW_HUD ? "rgba(10,10,11,0.82)" : "transparent",
             cursor: "pointer",
             letterSpacing: "0.08em",
           }}
         >
+          {!SHOW_HUD ? null : <>
           <div style={{ fontSize: 22, marginBottom: 10 }}>STEEL SHADOW — M1</div>
           <div style={{ color: "#6f6f74", fontSize: 12, lineHeight: 2 }}>
             click to capture mouse
@@ -153,6 +175,7 @@ export function App() {
             {FEEL_LAB && <span style={{ color: "#8d8d88" }}> · feel lab</span>}
             {showDev && <span style={{ color: "#8d8d88" }}> · dev</span>}
           </div>
+          </>}
         </div>
       )}
     </div>

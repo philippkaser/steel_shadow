@@ -31,6 +31,16 @@ export interface DevPanelProps {
    * leaving you to wonder why nothing happens.
    */
   honoured: boolean;
+  /**
+   * Draw nothing, but keep the key bindings.
+   *
+   * `?hud=0` renders the world alone so a frame can be measured without the
+   * interface in it — but the dev keys are how `tools/measure-frame.mjs`
+   * teleports between the fixed camera positions art-direction §5 asks the
+   * budget to be checked from. Unmounting this component to hide it took the
+   * teleports with it, and every station quietly measured the same frame.
+   */
+  hidden?: boolean;
 }
 
 /** Keys that are not already the game's. `R` is reload, `C` is crouch. */
@@ -40,7 +50,7 @@ const TOGGLE_KEYS: Record<string, number> = {
   KeyP: DEV_STATE.Frozen,
 };
 
-export function DevPanel({ client, mapId, honoured }: DevPanelProps) {
+export function DevPanel({ client, mapId, honoured, hidden = false }: DevPanelProps) {
   const map = mapById(mapId);
   const [flags, setFlags] = useState(0);
   const clientRef = useRef(client);
@@ -88,6 +98,10 @@ export function DevPanel({ client, mapId, honoured }: DevPanelProps) {
 
   const send = (cmd: number, arg = 0) => () => clientRef.current?.sendDev(cmd, arg);
   const on = (bit: number): boolean => (flags & bit) !== 0;
+
+  // After the hooks, never before: bailing out earlier would change the hook
+  // order between renders.
+  if (hidden) return null;
 
   return (
     <div style={panel}>

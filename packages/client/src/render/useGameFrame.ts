@@ -12,6 +12,10 @@
  * priority anyway, because M2's post stack has to render through a composer
  * rather than R3F's default path, and owning the call now means that is a
  * one-line change instead of a restructure.
+ *
+ * M2 cashed that in: the two `gl.render` calls became `renderFrame`, which is
+ * the post stack when one is installed and M0's forward render when it is not.
+ * Nothing else in this file changed.
  */
 
 import { useFrame } from "@react-three/fiber";
@@ -20,6 +24,7 @@ import type { RefObject } from "react";
 import type { Group, InstancedMesh, PerspectiveCamera } from "three";
 import { Euler, Matrix4, Quaternion, Vector3 } from "three";
 import { gameState } from "../game/state.ts";
+import { renderFrame } from "./post/active.ts";
 
 /** Hard cap on rendered remotes. 8 players per raid; the extra is headroom. */
 export const MAX_REMOTES = 16;
@@ -116,7 +121,7 @@ export function useGameFrame(
       coreMesh === null ||
       targetMesh === null
     ) {
-      gl.render(scene, camera);
+      renderFrame(gl, scene, camera);
       return;
     }
 
@@ -247,7 +252,7 @@ export function useGameFrame(
 
     // We own the render because of the priority above. In M2 this becomes the
     // composer's render call and everything else in this function stays put.
-    gl.render(scene, camera);
+    renderFrame(gl, scene, camera);
   }, 1);
 }
 

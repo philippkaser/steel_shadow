@@ -18,6 +18,7 @@
   "devDependencies": {
     "@steel/shared": "workspace:*",
     "@types/bun": "latest",
+    "playwright": "^1.62.1",
     "typescript": "^5.9.2"
   }
 }
