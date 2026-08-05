@@ -220,6 +220,9 @@ export class InputSampler {
     if (this.down.has("Space")) buttons |= 1 << BUTTON.Jump;
     if (this.down.has("ControlLeft") || this.down.has("KeyC")) buttons |= 1 << BUTTON.Crouch;
     if (this.down.has("ShiftLeft")) buttons |= 1 << BUTTON.Sprint;
+    // `Q` uses a health pack. `BUTTON.Use` was already reserved on the wire;
+    // `Interact` stays free for M3's looting and the extraction channel.
+    if (this.down.has("KeyQ")) buttons |= 1 << BUTTON.Use;
 
     let subtick = 0;
     if (this.firePressedAtMs >= 0) {

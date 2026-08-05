@@ -104,6 +104,15 @@ export const ExtractZoneTag = defineComponent();
 export const PropTag = defineComponent();
 /** A dev-room shooting dummy. Server-simulated, damageable, respawning. */
 export const TargetTag = defineComponent();
+/**
+ * A world pickup — ammunition or a health pack.
+ *
+ * Tagged rather than given its own component data: everything a pickup needs to
+ * replicate (where it is, whether it is still there) is already `Position` and
+ * `Health`, and its KIND is carried by the archetype byte the spawn record
+ * already sends.
+ */
+export const PickupTag = defineComponent();
 
 // ---------------------------------------------------------------------------
 // Server-only

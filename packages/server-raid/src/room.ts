@@ -8,6 +8,8 @@
 
 import {
   ARCHETYPE,
+  PICKUP,
+  type MapPickup,
   AIState,
   BinaryWriter,
   DEV_STATE,
@@ -16,6 +18,7 @@ import {
   EventId,
   MAX_PACKET_BYTES,
   PROTO_VERSION,
+  PickupTag,
   TargetTag,
   WELCOME_FLAG,
   HIT_FLAG,
@@ -118,6 +121,17 @@ import {
   reviveTarget,
   type TargetRuntime,
 } from "./dev/targets.ts";
+import {
+  type PickupGrant,
+  type PickupRuntime,
+  pickupArchetype,
+  pickupsOf,
+  stepPickups,
+  takePickups,
+} from "./pickups.ts";
+
+/** Reused every tick — the tick allocates nothing. */
+const pickupGrant: PickupGrant = { ammoRounds: 0, packs: 0 };
 
 /** Brief: 12-minute raid timer. Not enforced until M3; the clock runs from M0. */
 export const RAID_DURATION_TICKS = 12 * 60 * TICK_HZ;
@@ -217,6 +231,16 @@ export class Room {
   readonly droneEids: number[] = [];
   /** Dev-room shooting dummies. Empty on a real map. */
   readonly targets_: TargetRuntime[] = [];
+  readonly pickups_: PickupRuntime[] = [];
+  /**
+   * Which kind each pickup entity is.
+   *
+   * A map rather than a second ECS component: the kind never changes after
+   * spawn and it is only ever asked for when building a spawn record, so
+   * storing it as replicated component data would be paying per tick for
+   * something that is decided once.
+   */
+  private readonly pickupArchetypeByEid = new Map<number, number>();
   private droneRespawnAt = 0;
   private droneTarget = 0;
   /** Crates asked for, so a map change can put the same number in the new room. */
@@ -399,6 +423,90 @@ export class Room {
     this.targets_.push(rt);
   }
 
+  /** Put out the map's pickups. No-op on a map that defines none. */
+  spawnPickups(): void {
+    for (const def of pickupsOf(this.map)) this.spawnOnePickup(def);
+  }
+
+  private spawnOnePickup(def: MapPickup): void {
+    const eid = addEntity(this.world);
+    addComponent(this.world, Position, eid);
+    addComponent(this.world, Health, eid);
+    addComponent(this.world, Team, eid);
+    addComponent(this.world, NetworkId, eid);
+    addComponent(this.world, Replicated, eid);
+    addComponent(this.world, PickupTag, eid);
+
+    Position.x[eid] = def.x;
+    Position.y[eid] = def.y;
+    Position.z[eid] = def.z;
+    // `Health` is availability: 1 on the floor, 0 taken. See pickups.ts.
+    Health.current[eid] = 1;
+    Health.max[eid] = 1;
+    Team.id[eid] = 255;
+    NetworkId.id[eid] = eid;
+    Replicated.mask[eid] = 0xff;
+    // Below players and drones. A pickup that never moves does not need to win
+    // a place in a full snapshot against something that does.
+    Replicated.priority[eid] = 1;
+
+    this.pickupArchetypeByEid.set(eid, pickupArchetype(def));
+    this.pickups_.push({ eid, def, respawnAt: 0 });
+  }
+
+  /** Reflect each pickup's availability into the replicated Health byte. */
+  private stepPickupsRoom(tick: number): void {
+    stepPickups(this.pickups_, tick);
+    for (const p of this.pickups_) {
+      const available = p.respawnAt === 0 ? 1 : 0;
+      if (Health.current[p.eid] !== available) Health.current[p.eid] = available;
+    }
+  }
+
+  /**
+   * Credit anything the player is standing on, and cash in a finished heal.
+   *
+   * Both are server-only. The client predicts the heal CHANNEL — the animation
+   * and the pack leaving the inventory — but not the health it produces, and
+   * not the pickup at all: it cannot know whether the other player got there
+   * first. Same split as a hitscan round, where the tracer is immediate and the
+   * hitmarker waits for `HIT_CONFIRM`.
+   */
+  private grantPickups(
+    client: ClientConn,
+    char: CharacterState,
+    weapon: WeaponState,
+    tick: number,
+  ): void {
+    // A finished channel is worth health even if the player is standing
+    // nowhere near a pickup, so this comes first and unconditionally.
+    if (char.healCompleted) {
+      const max = Health.max[client.eid] ?? 100;
+      const before = Health.current[client.eid] ?? 0;
+      if (before > 0) {
+        Health.current[client.eid] = Math.min(max, before + PICKUP.healAmount);
+      }
+    }
+
+    if (this.pickups_.length === 0) return;
+    if ((char.flags & STATE.Downed) !== 0) return;
+
+    // The weapon's starting reserve IS the cap. A pickup that could push you
+    // past what you spawned with would make resupplying strictly better than
+    // never having fired, and the reserve number in the weapon config would
+    // stop meaning anything.
+    const cfg = this.weaponConfigOf(client.eid);
+    const reserveMax = cfg?.reserve ?? 0;
+    takePickups(this.pickups_, char, weapon.ammoReserve, reserveMax, tick, pickupGrant);
+
+    if (pickupGrant.ammoRounds > 0) {
+      weapon.ammoReserve = Math.min(reserveMax, weapon.ammoReserve + pickupGrant.ammoRounds);
+    }
+    if (pickupGrant.packs > 0) {
+      char.healthPacks = Math.min(PICKUP.maxPacks, char.healthPacks + pickupGrant.packs);
+    }
+  }
+
   private stepTargets(tick: number): void {
     for (let i = 0; i < this.targets_.length; i++) {
       const rt = this.targets_[i]!;
@@ -432,6 +540,9 @@ export class Room {
 
     for (const rt of this.targets_) removeEntity(this.world, rt.eid);
     this.targets_.length = 0;
+    for (const p of this.pickups_) removeEntity(this.world, p.eid);
+    this.pickups_.length = 0;
+    this.pickupArchetypeByEid.clear();
     for (const eid of this.droneEids) {
       this.history.release(eid);
       removeDroneRuntime(eid);
@@ -455,6 +566,7 @@ export class Room {
 
     this.nextSpawnIndex = 0;
     this.spawnTargets();
+    this.spawnPickups();
     if (this.droneTarget > 0) this.spawnDrones(this.droneTarget);
     // Crates come back too, at the new map's `propOrigin` — otherwise switching
     // to the dev room to poke at the physics arrives at an empty crate bay.
@@ -677,6 +789,9 @@ export class Room {
     if (hasComponent(this.world, PropTag, eid)) return ARCHETYPE.Prop;
     if (hasComponent(this.world, DroneTag, eid)) return ARCHETYPE.Drone;
     if (hasComponent(this.world, TargetTag, eid)) return ARCHETYPE.Target;
+    if (hasComponent(this.world, PickupTag, eid)) {
+      return this.pickupArchetypeByEid.get(eid) ?? ARCHETYPE.AmmoPickup;
+    }
     // M3 adds loot and zones here.
     return ARCHETYPE.Player;
   }
@@ -743,6 +858,11 @@ export class Room {
 
       readCharacter(client.eid, scratchChar);
       scratchChar.devFlags = devFlags;
+      // Not persisted by the ECS bridge — see ClientConn.
+      scratchChar.healthPacks = client.healthPacks;
+      scratchChar.healTicks = client.healTicks;
+      scratchChar.lastUse = client.healLastUse;
+      scratchChar.healCompleted = false;
       readWeapon(client.eid, scratchWeapon);
 
       // Usually one command. More than one means the client ran ahead of us —
@@ -791,9 +911,16 @@ export class Room {
           this.pushContactedProps(move);
           this.pushYieldedProp(scratchChar);
         }
+
+        // Pickups and the completed heal, after the move — you take what you
+        // are standing on at the END of the step, not where you started it.
+        this.grantPickups(client, scratchChar, scratchWeapon, tick);
       }
 
       applyWeaponFlags(scratchChar, scratchWeapon, tick);
+      client.healthPacks = scratchChar.healthPacks;
+      client.healTicks = scratchChar.healTicks;
+      client.healLastUse = scratchChar.lastUse;
       writeCharacter(this.world, client.eid, scratchChar);
       writeWeapon(client.eid, scratchWeapon);
 
@@ -810,6 +937,7 @@ export class Room {
     if (running) {
       this.stepTargets(tick);
       this.stepDrones(tick);
+      this.stepPickupsRoom(tick);
     }
     if (this.stepBudget > 0) this.stepBudget--;
 
@@ -1143,6 +1271,15 @@ export class Room {
       Health.current[eid] = Health.max[eid]!;
       this.syncDeathState(eid, tick);
       this.equipM1Weapon(eid, WeaponSlot.seed[eid]!);
+      // A fresh life is a fresh loadout. The weapon is re-equipped with a full
+      // reserve two lines up, so leaving the packs would make dying the cheapest
+      // way to get ammunition without spending the packs you were carrying.
+      const conn = this.connOf(eid);
+      if (conn !== null) {
+        conn.healthPacks = 0;
+        conn.healTicks = 0;
+        conn.healLastUse = 0;
+      }
       this.physics?.setPlayerPosition(eid, spawn.x, spawn.y, spawn.z, false);
     }
 

@@ -330,7 +330,7 @@ server: `m0_room`, no dev, no lab. Dev mode is **opt-in, never "on unless
 production"** — a deployment that forgets an env var has to fail closed.
 
 Raid server env: `PORT`, `STEEL_SEED`, `STEEL_PROPS` (sandbox crate count,
-default 24), `STEEL_DRONES` (default 3), `STEEL_SNAPSHOT_LOSS` (default 0.02
+default 24), `STEEL_DRONES` (default 0 — see the M2 polish notes), `STEEL_SNAPSHOT_LOSS` (default 0.02
 outside production), `STEEL_DEV=1` (dev mode), `STEEL_MAP` (defaults to
 `dev_room` in dev mode and `m0_room` otherwise), `STEEL_FEEL_LAB` (follows
 `STEEL_DEV` unless set). Client query params: `?raid=ws://…`, `?loss=`,

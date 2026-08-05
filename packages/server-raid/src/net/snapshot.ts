@@ -166,6 +166,35 @@ export function buildAndSendSnapshots(room: Room): void {
     currentStates.set(eid, s3);
   }
 
+  // Pickups. Position and availability, and nothing else — they do not rotate,
+  // they have no facing, and their bob and spin are a client-side view effect
+  // derived from the clock rather than something worth a byte a tick.
+  //
+  // `health` is availability: 1 on the floor, 0 taken. A pickup that nobody has
+  // touched quantises to exactly what it did last tick, so `computeChangeMask`
+  // returns 0 and it costs nothing at all until someone takes it.
+  for (let i = 0; i < room.pickups_.length; i++) {
+    const eid = room.pickups_[i]!.eid;
+    const s4 = takeState();
+    s4.eid = eid;
+    s4.qx = quantizePosXZ(Position.x[eid]!);
+    s4.qy = quantizePosY(Position.y[eid]!);
+    s4.qz = quantizePosXZ(Position.z[eid]!);
+    s4.qYaw = 0;
+    s4.qPitch = 0;
+    s4.qvx = 0;
+    s4.qvy = 0;
+    s4.qvz = 0;
+    s4.qOri = 0;
+    s4.stateFlags = 0;
+    s4.health = Math.min(255, Health.current[eid]!);
+    s4.archetype = room.archetypeOf(eid);
+    s4.configId = 0;
+    s4.team = 255;
+    s4.name = "";
+    currentStates.set(eid, s4);
+  }
+
   // Physics props. Position and orientation only — they have no health, no
   // state flags and no name. A sleeping prop quantises to exactly what it
   // quantised to last tick, so `computeChangeMask` returns 0 and it costs
@@ -234,6 +263,8 @@ export function buildAndSendSnapshots(room: Room): void {
     localBlock.shotIndex = WeaponSlot.shotIndex[eid]!;
     localBlock.shotSeq = WeaponSlot.shotSeq[eid]!;
     localBlock.devFlags = client.devFlags;
+    localBlock.healthPacks = client.healthPacks;
+    localBlock.healTicks = client.healTicks;
     writeLocalBlock(w, localBlock);
 
     // The state this client will hold once it applies this packet — which is

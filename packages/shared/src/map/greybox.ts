@@ -58,6 +58,26 @@ export const GREYBOX_M0: GameMap = {
   // by client and server, and nothing engine-dependent belongs in it.
   // The open floor, inset from the walls by more than a drone's hull.
   patrol: { minX: -17, maxX: 17, minZ: -11, maxZ: 11 },
+  /**
+   * Pickups sit AWAY from the spawns and near the contested middle, so
+   * resupplying is a decision to move towards the fight rather than a lap of
+   * the safe edge. The two health packs flank the central divider, which is the
+   * one piece of cover worth fighting over.
+   *
+   * The first pass put four of these inside that divider and inside the raised
+   * platform — exactly the failure the spawns had before `maps.test.ts` started
+   * asserting clearance. A pickup inside a wall is worse than invisible:
+   * `withinPickupRange` is a sphere test with no line of sight in it, so it
+   * would still be taken by someone walking past the far side.
+   */
+  pickups: [
+    { x: -6, y: 0.5, z: -6, kind: "ammo" },
+    { x: 6, y: 0.5, z: 6, kind: "ammo" },
+    { x: -6, y: 0.5, z: 6, kind: "ammo" },
+    { x: 6, y: 0.5, z: -6, kind: "ammo" },
+    { x: -4, y: 0.5, z: 0, kind: "health" },
+    { x: 4, y: 0.5, z: 0, kind: "health" },
+  ],
   spawns: [
     { x: -17, y: 0.05, z: -11, yaw: -2.1446 },
     { x: -17, y: 0.05, z: 11, yaw: -0.997 },

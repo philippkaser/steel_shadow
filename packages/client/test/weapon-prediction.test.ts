@@ -123,6 +123,8 @@ class AuthoritativeSim {
       shotIndex: this.weapon.shotIndex,
       shotSeq: this.weapon.shotSeq,
       devFlags: 0,
+    healthPacks: 0,
+    healTicks: 0,
     };
   }
 }

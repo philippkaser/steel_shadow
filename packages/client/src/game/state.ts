@@ -48,6 +48,10 @@ export interface LocalRenderState {
   downedAtTick: number;
   /** Who put you there, for the death screen. Empty if it was not a player. */
   lastAttackerName: string;
+  /** Health packs carried. Server-owned; arrives in the local block. */
+  healthPacks: number;
+  /** How far through the heal channel, 0..1. Zero when not healing. */
+  healProgress: number;
   reloading: boolean;
   /**
    * How far through the reload, 0..1. Zero when not reloading.
@@ -125,6 +129,8 @@ export const gameState = {
     fov: 90,
     downedAtTick: 0,
     lastAttackerName: "",
+    healthPacks: 0,
+    healProgress: 0,
     reloading: false,
     reloadProgress: 0,
     coneDeg: 0,

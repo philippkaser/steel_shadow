@@ -25,3 +25,4 @@ export * from "./config/content.ts";
 export * from "./art/palette.ts";
 export * from "./art/budget.ts";
 export * from "./art/grade.ts";
+export * from "./sim/heal.ts";

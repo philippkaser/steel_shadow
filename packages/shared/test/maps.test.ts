@@ -93,6 +93,24 @@ describe.each(ALL_MAPS.map((m) => [m.name, m] as const))("%s", (_name, map) => {
     }
   });
 
+  /**
+   * The same failure the spawns had, in a place nobody would check by hand.
+   *
+   * A pickup inside a wall is not merely invisible — `withinPickupRange` is a
+   * sphere test with no line of sight in it, so it would still be TAKEN by
+   * anyone walking past the other side of that wall. A pickup floating out of
+   * reach is the quieter version: it never gets taken and nobody can say why.
+   */
+  test("every pickup is clear of geometry and within reach of the floor", () => {
+    for (const pickup of map.pickups ?? []) {
+      expect(overlapping(map, pickup.x, pickup.y, pickup.z)).toEqual([]);
+      const drop = groundBelow(map, pickup.x, pickup.y, pickup.z);
+      expect(drop).toBeGreaterThanOrEqual(0);
+      // Reachable from standing on whatever is underneath it.
+      expect(drop).toBeLessThan(2);
+    }
+  });
+
   test("every dev station is clear of geometry and standing on something", () => {
     for (const s of map.stations ?? []) {
       expect({ station: s.name, hits: overlapping(map, s.x, s.y, s.z) }).toEqual({

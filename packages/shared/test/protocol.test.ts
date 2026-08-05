@@ -174,7 +174,11 @@ describe("S_SNAPSHOT", () => {
     const before = w.length;
     writeLocalBlock(w, createLocalBlock());
     expect(w.length - before).toBe(LOCAL_BLOCK_BYTES);
-    expect(LOCAL_BLOCK_BYTES).toBe(30);
+    // 30 through v7; 32 from v8, which added `healthPacks` and `healTicks`.
+    // The literal is the point of the test — it makes growing the block a
+    // deliberate act with a version bump attached rather than a side effect of
+    // adding a field, because the block goes out once per snapshot per client.
+    expect(LOCAL_BLOCK_BYTES).toBe(32);
   });
 
   test("entityRecordBytes agrees with what writeEntityRecord actually writes", () => {

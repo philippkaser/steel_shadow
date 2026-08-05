@@ -68,6 +68,7 @@ want them in separate terminals, are `bun run dev:raid` and `bun run dev:client`
 | `LMB` | fire |
 | `RMB` | aim down sights |
 | `R` | reload |
+| `Q` | use a health pack (1 s channel) |
 | `ESC` | release the pointer |
 
 While the mouse is captured the page swallows browser shortcuts, because `CTRL`
@@ -118,7 +119,7 @@ Environment variables on the raid server:
 | `PORT` | Default 8080. |
 | `STEEL_SEED` | Default 1. |
 | `STEEL_PROPS` | Sandbox crates, default 24. |
-| `STEEL_DRONES` | Default 3. |
+| `STEEL_DRONES` | Default **0** — drones get in the way of testing PvP. The dev panel spawns them live, and `STEEL_DRONES=3` restores the old default. |
 | `STEEL_SNAPSHOT_LOSS` | Default 0.02 outside production — see below. |
 
 **The client does not guess what the server will do.** `S_WELCOME` carries a

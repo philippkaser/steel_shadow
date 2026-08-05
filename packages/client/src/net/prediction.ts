@@ -339,6 +339,21 @@ export class Prediction {
           predictedWeapon.shotSeq !== block.shotSeq;
         if (ammoDiverged) this.stats.ammoCorrections++;
       }
+
+      // The health-pack inventory diverging is the same class of problem as the
+      // magazine diverging: the client would go on believing it can start a
+      // channel it cannot afford, and the disagreement never resolves itself
+      // because nothing else in the command stream mentions packs. A pickup the
+      // client could not predict is exactly how it happens.
+      {
+        const predictedChar = this.history[idx]!.state;
+        if (
+          predictedChar.healthPacks !== block.healthPacks ||
+          predictedChar.healTicks !== block.healTicks
+        ) {
+          ammoDiverged = true;
+        }
+      }
     } else {
       // Nothing to compare against — we just joined, or a stall left the server
       // acking a tick we no longer hold. Take the server's word for it.
@@ -413,6 +428,13 @@ export class Prediction {
     // yaw is authoritative because recoil is server-applied, and this becomes
     // an assignment from the block.
     this.state.flags = block.stateFlags;
+    // The heal channel and the pack count come back with the position, at the
+    // acked tick, and the replay below re-runs any commands newer than it. The
+    // client can predict the channel — every input to it is in the command
+    // stream — but it cannot predict a PICKUP, so this is the only way a pack
+    // it just walked over ever reaches it.
+    this.state.healthPacks = block.healthPacks;
+    this.state.healTicks = block.healTicks;
     copyCharacterState(this.state, this.prevState);
   }
 

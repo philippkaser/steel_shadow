@@ -55,6 +55,22 @@ export interface MapTarget {
   label?: string;
 }
 
+/**
+ * A world pickup: ammunition, or a health pack to carry.
+ *
+ * Map data rather than something the server scatters at random, for the same
+ * reason spawns and the patrol area are: a pickup whose position differs
+ * between two clients is a pickup two players disagree about having taken. It
+ * is also a level-design decision — where the ammo is decides where the fights
+ * are — and that belongs next to the geometry.
+ */
+export interface MapPickup {
+  x: number;
+  y: number;
+  z: number;
+  kind: "ammo" | "health";
+}
+
 export interface GameMap {
   /** From `config/ids.lock.json`. Goes on the wire in S_WELCOME. */
   id: number;
@@ -65,6 +81,8 @@ export interface GameMap {
   /** Dev-room furniture. Empty on a real map. */
   stations?: MapStation[];
   targets?: MapTarget[];
+  /** Ammo and health pickups. A map with none simply has none. */
+  pickups?: MapPickup[];
   /**
    * Where physics props spawn, if the map wants them somewhere specific.
    *

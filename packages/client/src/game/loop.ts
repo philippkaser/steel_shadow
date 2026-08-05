@@ -24,6 +24,7 @@ import {
   GREYBOX_M0_WORLD,
   HIT_FLAG,
   M1_WEAPON,
+  PICKUP,
   PROP,
   PROP_STATE,
   RELOAD_PHASE,
@@ -52,6 +53,7 @@ import {
 } from "@steel/shared";
 import { feel } from "../feel/config.ts";
 import { CameraKick, TraumaShake, ViewmodelKick,
+  healPose,
   reloadPose,
   type ReloadPose,
 } from "../feel/recoil.ts";
@@ -575,6 +577,14 @@ export class GameClient {
     local.shakeRoll = this.shake.roll;
     local.ads = (b.flags & STATE.Ads) !== 0;
 
+    // The heal channel is PREDICTED, so this comes from the simulated character
+    // rather than from the local block — the animation starts on the frame the
+    // key went down, not a round trip later. The HEALTH it produces is still
+    // the server's to grant.
+    local.healthPacks = b.healthPacks;
+    local.healProgress =
+      b.healTicks > 0 ? Math.max(0, Math.min(1, 1 - b.healTicks / PICKUP.healTicks)) : 0;
+
     // Reload progress, from the PREDICTED weapon rather than from the replicated
     // flag. The flag says whether, this says how far — and it has to come from
     // prediction or the animation would run a round trip behind the ammo.
@@ -600,7 +610,12 @@ export class GameClient {
     // The reload pose ADDS to the kick rather than replacing it. Being shot at
     // mid-reload should still shake the gun, and a pose that overwrote the
     // spring would freeze the weapon solid for the whole second.
-    const pose = reloadPose(local.reloadProgress, reloadPoseScratch);
+    // Healing wins when both are somehow live: the reload is interrupted by
+    // the pack going up, and drawing both at once folds the gun in half.
+    const pose =
+      local.healProgress > 0
+        ? healPose(local.healProgress, reloadPoseScratch)
+        : reloadPose(local.reloadProgress, reloadPoseScratch);
 
     const vm = gameState.viewmodel;
     vm.offsetX = this.viewmodelKick.offsetX;

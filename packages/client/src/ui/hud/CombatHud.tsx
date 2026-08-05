@@ -40,6 +40,8 @@ export function CombatHud() {
   const healthBar = useRef<HTMLDivElement>(null);
   const hurt = useRef<HTMLDivElement>(null);
   const low = useRef<HTMLDivElement>(null);
+  const packs = useRef<HTMLSpanElement>(null);
+  const healBar = useRef<HTMLDivElement>(null);
   const marks = useRef<(HTMLDivElement | null)[]>([]);
   const state = useRef<HTMLSpanElement>(null);
 
@@ -135,9 +137,39 @@ export function CombatHud() {
         if (healthEl.style.color !== ink) healthEl.style.color = ink;
       }
 
+      // --- health packs and the heal channel -------------------------------
+      //
+      // The pack count is drawn as GLYPHS rather than a number: at a cap of
+      // three, "how many do I have" is a thing to see rather than to read, and
+      // it matches the bracket-and-tick vocabulary art-direction §8 takes from
+      // `ui.jpg`. An empty slot stays on screen at low luminance so the maximum
+      // is legible too.
+      setText(
+        packs.current,
+        local.healthPacks > 0 ? "▮".repeat(local.healthPacks) + "▯".repeat(Math.max(0, 3 - local.healthPacks)) : "▯▯▯",
+      );
+      const pk = packs.current;
+      if (pk !== null) {
+        const ink = local.healthPacks > 0 ? RAMP.bone : RAMP.gunmetal;
+        if (pk.style.color !== ink) pk.style.color = ink;
+      }
+
+      const hbar = healBar.current;
+      if (hbar !== null) {
+        const healing = local.healProgress > 0;
+        const width = healing ? `${Math.round(local.healProgress * 100)}%` : "0%";
+        if (hbar.style.width !== width) hbar.style.width = width;
+        const shown = healing ? "1" : "0";
+        if (hbar.parentElement !== null && hbar.parentElement.style.opacity !== shown) {
+          hbar.parentElement.style.opacity = shown;
+        }
+      }
+
       setText(
         state.current,
-        local.health === 0
+        local.healProgress > 0
+          ? "USING PACK"
+          : local.health === 0
           ? "DOWN"
           : local.reloading
             ? "RELOADING"
@@ -234,7 +266,15 @@ export function CombatHud() {
           <div ref={healthBar} className="fill" />
         </div>
         <span ref={health} className="big" />
+        <span ref={packs} className="packs" />
         <span ref={state} className="state" />
+      </div>
+
+      {/* The heal channel. Centred and low — it is a thing you are DOING, so it
+          belongs where the eye already is rather than in a corner with the
+          numbers you occasionally check. */}
+      <div className="ss-heal" style={{ opacity: 0 }}>
+        <div ref={healBar} className="fill" />
       </div>
     </div>
   );
@@ -333,5 +373,11 @@ const CSS = `
 }
 .ss-ammo .big, .ss-health .big { font-size: 26px; color: #d8d8d2; }
 .ss-ammo .small { font-size: 13px; color: #6f6f74; }
-.ss-health .state { font-size: 11px; color: #8d8d88; }
+.ss-health .state { font-size: 11px; color: ${RAMP.ash}; }
+.ss-health .packs { font-size: 15px; letter-spacing: 0.18em; color: ${RAMP.bone}; }
+.ss-heal {
+  position: absolute; left: 50%; bottom: 27%; transform: translateX(-50%);
+  width: 132px; height: 3px; background: ${RAMP.slate};
+}
+.ss-heal .fill { height: 100%; width: 0%; background: ${RAMP.flare}; }
 `;

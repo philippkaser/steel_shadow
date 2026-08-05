@@ -84,6 +84,22 @@ export class ClientConn {
   /** `DEV_STATE` bits. Always 0 unless the server was started with STEEL_DEV=1. */
   devFlags = 0;
 
+  /**
+   * Heal-channel state, carried between ticks.
+   *
+   * On the connection rather than in the ECS for the same reason `devFlags` is:
+   * `readCharacter`/`writeCharacter` are the bridge for state the RENDERER and
+   * the hitbox history need, and nothing outside this player's own step ever
+   * asks how many health packs they are holding. Adding component arrays for it
+   * would be storage of record for something with exactly one reader.
+   *
+   * It must be restored before the step and saved after, or the channel resets
+   * every tick and the player heals instantly — or never.
+   */
+  healthPacks = 0;
+  healTicks = 0;
+  healLastUse = 0;
+
   /** Unconsumed commands, ascending by client tick. */
   private readonly queue: QueuedCommand[] = [];
   /** Highest client tick ever enqueued — used to reject duplicates from redundancy. */
@@ -237,6 +253,11 @@ export class ClientConn {
     this.stepKind = StepKind.Neutral;
     this.snapshotHistory.clear();
     this.events.reset();
+    // A map change is a re-insertion, so the inventory goes with it — the
+    // pickups on the new map are different pickups.
+    this.healthPacks = 0;
+    this.healTicks = 0;
+    this.healLastUse = 0;
   }
 
   recordSnapshot(tick: number, state: Map<number, EntitySnapshot>): void {

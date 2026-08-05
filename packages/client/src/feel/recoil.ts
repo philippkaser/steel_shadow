@@ -307,6 +307,37 @@ export function reloadPose(progress: number, out: ReloadPose): ReloadPose {
 }
 
 /**
+ * The heal pose.
+ *
+ * Shares `ease` with the reload and nothing else. The reload is down-hold-up
+ * with the magazine beat at the bottom; healing is down, STAY down for as long
+ * as the channel lasts, then up — a different shape, because it is a different
+ * action, and giving them one function with a mode flag would make both harder
+ * to tune than either is worth.
+ */
+export function healPose(progress: number, out: ReloadPose): ReloadPose {
+  const v = feel.view;
+  if (progress <= 0 || progress >= 1) {
+    out.offsetY = 0;
+    out.offsetZ = 0;
+    out.rotX = 0;
+    out.rotZ = 0;
+    return out;
+  }
+  const settle = Math.max(0.001, Math.min(0.49, v.healSettleFrac));
+  let amount: number;
+  if (progress < settle) amount = ease(progress / settle);
+  else if (progress > 1 - settle) amount = ease((1 - progress) / settle);
+  else amount = 1;
+
+  out.offsetY = -v.healDipMetres * amount;
+  out.offsetZ = 0;
+  out.rotX = 0;
+  out.rotZ = -v.healRollDeg * DEG * amount;
+  return out;
+}
+
+/**
  * Trauma-based camera shake.
  *
  * `shake = trauma²` with linear decay, sources add, and the displacement comes

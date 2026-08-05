@@ -42,6 +42,14 @@ export const MAX_DRONES = 24;
 /** Hard cap on rendered dev-room targets. The dev room defines 11. */
 export const MAX_TARGETS = 32;
 
+/** Hard cap on rendered pickups of each kind. */
+export const MAX_PICKUPS = 32;
+
+/** How far a pickup bobs, metres, and how fast. A view effect — nothing replicated. */
+const PICKUP_BOB_METRES = 0.07;
+const PICKUP_BOB_HZ = 0.55;
+const PICKUP_SPIN_RAD_PER_SEC = 0.9;
+
 /** How far a dead drone tips over. */
 const DEAD_ROLL = 1.1;
 /**
@@ -78,6 +86,8 @@ export function useGameFrame(
   drones: RefObject<InstancedMesh | null>,
   droneCores: RefObject<InstancedMesh | null>,
   targets: RefObject<InstancedMesh | null>,
+  ammoPickups: RefObject<InstancedMesh | null>,
+  healthPickups: RefObject<InstancedMesh | null>,
   viewmodel: RefObject<Group | null>,
 ): void {
   useFrame(({ camera, gl, scene }) => {
@@ -114,7 +124,12 @@ export function useGameFrame(
     const droneMesh = drones.current;
     const coreMesh = droneCores.current;
     const targetMesh = targets.current;
+    const ammoMesh = ammoPickups.current;
+    const healthMesh = healthPickups.current;
     if (
+      ammoMesh === null ||
+      healthMesh === null ||
+    
       capsuleMesh === null ||
       facingMesh === null ||
       propMesh === null ||
@@ -130,6 +145,14 @@ export function useGameFrame(
     let p = 0;
     let d = 0;
     let tg = 0;
+    let pa = 0;
+    let ph = 0;
+    // Bob and spin are derived from the clock, not replicated: they are the
+    // only thing that makes a small box on a dark floor catch the eye, and
+    // sending a phase for them would be paying per tick for a sine wave.
+    const now = performance.now() / 1000;
+    const bob = Math.sin(now * PICKUP_BOB_HZ * Math.PI * 2) * PICKUP_BOB_METRES;
+    const spin = now * PICKUP_SPIN_RAD_PER_SEC;
     for (const r of gameState.remotes.values()) {
       if (!r.visible) continue;
 
@@ -144,6 +167,31 @@ export function useGameFrame(
         matrix.compose(position, quaternion, scale.set(1, 1, 1));
         targetMesh.setMatrixAt(tg, matrix);
         tg++;
+        continue;
+      }
+
+      /**
+       * Pickups. Distinguished by SHAPE, never by hue.
+       *
+       * art-direction §4 spends colour in five places and a supply crate is not
+       * one of them, so ammunition is a flat wide box and a health pack is a
+       * tall narrow one — the same argument §8 makes for loot rarity, where the
+       * frame geometry does the work because five luminance steps in that band
+       * do not exist. `health === 0` means taken, so it is simply not drawn.
+       */
+      if (r.archetype === ARCHETYPE.AmmoPickup || r.archetype === ARCHETYPE.HealthPickup) {
+        if (r.health === 0) continue;
+        const ammo = r.archetype === ARCHETYPE.AmmoPickup;
+        const mesh = ammo ? ammoMesh : healthMesh;
+        const slot = ammo ? pa : ph;
+        if (slot >= MAX_PICKUPS) continue;
+        position.set(r.x, r.y + bob, r.z);
+        euler.set(0, spin, 0, "YXZ");
+        quaternion.setFromEuler(euler);
+        matrix.compose(position, quaternion, scale.set(1, 1, 1));
+        mesh.setMatrixAt(slot, matrix);
+        if (ammo) pa++;
+        else ph++;
         continue;
       }
 
@@ -237,6 +285,14 @@ export function useGameFrame(
       matrix.compose(position.set(0, -1000, 0), quaternion.identity(), hidden);
       targetMesh.setMatrixAt(j, matrix);
     }
+    for (let j = pa; j < MAX_PICKUPS; j++) {
+      matrix.compose(position.set(0, -1000, 0), quaternion.identity(), hidden);
+      ammoMesh.setMatrixAt(j, matrix);
+    }
+    for (let j = ph; j < MAX_PICKUPS; j++) {
+      matrix.compose(position.set(0, -1000, 0), quaternion.identity(), hidden);
+      healthMesh.setMatrixAt(j, matrix);
+    }
 
     capsuleMesh.count = MAX_REMOTES;
     facingMesh.count = MAX_REMOTES;
@@ -244,12 +300,16 @@ export function useGameFrame(
     droneMesh.count = MAX_DRONES;
     coreMesh.count = MAX_DRONES;
     targetMesh.count = MAX_TARGETS;
+    ammoMesh.count = MAX_PICKUPS;
+    healthMesh.count = MAX_PICKUPS;
     capsuleMesh.instanceMatrix.needsUpdate = true;
     facingMesh.instanceMatrix.needsUpdate = true;
     propMesh.instanceMatrix.needsUpdate = true;
     droneMesh.instanceMatrix.needsUpdate = true;
     coreMesh.instanceMatrix.needsUpdate = true;
     targetMesh.instanceMatrix.needsUpdate = true;
+    ammoMesh.instanceMatrix.needsUpdate = true;
+    healthMesh.instanceMatrix.needsUpdate = true;
 
     // We own the render because of the priority above. In M2 this becomes the
     // composer's render call and everything else in this function stays put.

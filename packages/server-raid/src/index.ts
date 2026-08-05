@@ -91,6 +91,7 @@ room.devEnabled = DEV;
 room.spawnProps(PROP_COUNT);
 room.spawnDrones(DRONE_COUNT);
 room.spawnTargets();
+room.spawnPickups();
 let nextClientId = 1;
 
 interface SocketData {

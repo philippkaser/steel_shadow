@@ -243,6 +243,17 @@ export const DEV_ROOM: GameMap = {
    * that overlaps geometry is a drone pinned against a wall.
    */
   patrol: { minX: -13, maxX: 15, minZ: -13, maxZ: 21 },
+  /**
+   * Two of each, on the hub floor where they are trivially reachable. The dev
+   * room is a measuring instrument, not a level — these exist so the pickup and
+   * the heal channel can be exercised without playing a match for them.
+   */
+  pickups: [
+    { x: -2, y: 0.5, z: -2, kind: "ammo" },
+    { x: 2, y: 0.5, z: -2, kind: "ammo" },
+    { x: -2, y: 0.5, z: 2, kind: "health" },
+    { x: 2, y: 0.5, z: 2, kind: "health" },
+  ],
 };
 
 export const DEV_ROOM_WORLD = new StaticAabbWorld(DEV_ROOM.boxes);

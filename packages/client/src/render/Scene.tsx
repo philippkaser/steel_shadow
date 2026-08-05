@@ -39,6 +39,7 @@ const PERF = new URLSearchParams(location.search).get("perf") === "1";
 import {
   DRONE_HEIGHT,
   MAX_DRONES,
+  MAX_PICKUPS,
   MAX_PROPS,
   MAX_REMOTES,
   MAX_TARGETS,
@@ -60,8 +61,20 @@ function RemotesAndProps() {
   const drones = useRef<InstancedMesh>(null);
   const droneCores = useRef<InstancedMesh>(null);
   const targets = useRef<InstancedMesh>(null);
+  const ammoPickups = useRef<InstancedMesh>(null);
+  const healthPickups = useRef<InstancedMesh>(null);
   const viewmodel = useRef<Group>(null);
-  useGameFrame(capsules, facings, props, drones, droneCores, targets, viewmodel);
+  useGameFrame(
+    capsules,
+    facings,
+    props,
+    drones,
+    droneCores,
+    targets,
+    ammoPickups,
+    healthPickups,
+    viewmodel,
+  );
 
   return (
     <group>
@@ -112,6 +125,38 @@ function RemotesAndProps() {
       <instancedMesh ref={targets} args={[undefined, undefined, MAX_TARGETS]} frustumCulled={false}>
         <capsuleGeometry args={[MOVE.hullRadius, MOVE.hullHeight - MOVE.hullRadius * 2, 4, 8]} />
         <meshStandardMaterial color="#b4b0a4" roughness={0.85} metalness={0.02} />
+      </instancedMesh>
+
+      {/* Pickups. Shape is the whole channel — art-direction §4 spends colour in
+          five places and a supply crate is not one of them, so ammunition is a
+          flat wide box and a health pack is a tall narrow one. Both are lifted
+          one step off the ramp's floor and slightly emissive so they read
+          against `void` at range without spending any of the accent budget. */}
+      <instancedMesh
+        ref={ammoPickups}
+        args={[undefined, undefined, MAX_PICKUPS]}
+        frustumCulled={false}
+      >
+        <boxGeometry args={[0.34, 0.16, 0.24]} />
+        <meshStandardMaterial
+          color={RAMP.steel}
+          emissive={new Color(RAMP.iron)}
+          roughness={0.55}
+          metalness={0.3}
+        />
+      </instancedMesh>
+      <instancedMesh
+        ref={healthPickups}
+        args={[undefined, undefined, MAX_PICKUPS]}
+        frustumCulled={false}
+      >
+        <boxGeometry args={[0.18, 0.34, 0.18]} />
+        <meshStandardMaterial
+          color={RAMP.bone}
+          emissive={new Color(RAMP.gunmetal)}
+          roughness={0.4}
+          metalness={0.1}
+        />
       </instancedMesh>
 
       {/* PLACEHOLDER VIEWMODEL — one of M1's two blocked assets.

@@ -18,6 +18,13 @@ import type { BinaryReader } from "./reader.ts";
 import type { BinaryWriter } from "./writer.ts";
 
 /**
+ * Bumped to 8: `healthPacks` and `healTicks` in the local block.
+ *
+ * Both are predicted from the command stream, so in the healthy case the client
+ * already has them — and both are also the only way it can resync after a
+ * correction, exactly like the fire credit. Two bytes to the owning client
+ * only, once per snapshot.
+ *
  * Bumped to 7: `shotSeq` in the local block.
  *
  * The random cone was keyed on the spray index, which resets every burst, so
@@ -50,7 +57,7 @@ import type { BinaryWriter } from "./writer.ts";
  * v3: sub-tick fire stamps, the cone seed in S_WELCOME, S_EVENT_BATCH.
  * v2: `inputBacklog` in the snapshot header (client tick steering).
  */
-export const PROTO_VERSION = 7;
+export const PROTO_VERSION = 8;
 
 export const MsgId = {
   // client → server
@@ -295,9 +302,13 @@ export interface LocalBlock {
    * receives this.
    */
   devFlags: number;
+  /** Health packs carried. See `sim/heal.ts`. */
+  healthPacks: number;
+  /** Ticks left in the heal channel, 0 when idle. */
+  healTicks: number;
 }
 
-export const LOCAL_BLOCK_BYTES = 30;
+export const LOCAL_BLOCK_BYTES = 32;
 export const SNAPSHOT_HEADER_BYTES = 13;
 
 export function createLocalBlock(): LocalBlock {
@@ -319,6 +330,8 @@ export function createLocalBlock(): LocalBlock {
     shotIndex: 0,
     shotSeq: 0,
     devFlags: 0,
+    healthPacks: 0,
+    healTicks: 0,
   };
 }
 
@@ -462,7 +475,9 @@ export function writeLocalBlock(w: BinaryWriter, b: LocalBlock): void {
     .u16(b.fireCreditQ8)
     .u16(b.shotIndex)
     .u16(b.shotSeq)
-    .u8(b.devFlags);
+    .u8(b.devFlags)
+    .u8(b.healthPacks)
+    .u8(b.healTicks);
 }
 
 export function writeEntityRecord(w: BinaryWriter, e: EntitySnapshot, mask: number): void {
@@ -542,6 +557,8 @@ export function readSnapshot(r: BinaryReader, out: DecodedSnapshot): DecodedSnap
   b.shotIndex = r.u16();
   b.shotSeq = r.u16();
   b.devFlags = r.u8();
+  b.healthPacks = r.u8();
+  b.healTicks = r.u8();
 
   out.removed.length = 0;
   const removedCount = r.u8();

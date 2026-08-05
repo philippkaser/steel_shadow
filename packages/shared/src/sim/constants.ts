@@ -203,6 +203,16 @@ export const STATE = {
   Extracting: 1 << 4,
   Downed: 1 << 5,
   Sprinting: 1 << 6,
+  /**
+   * Using a health pack. The byte's last bit.
+   *
+   * PREDICTED, not server-owned: it is a pure function of the command stream
+   * plus a pack count the local block already carries, so the client runs the
+   * same channel the server does and the animation starts on the frame the key
+   * went down rather than a round trip later. The HEALTH it produces is
+   * server-owned, like all health — the client predicts the rule, not the result.
+   */
+  Healing: 1 << 7,
 } as const;
 
 /**
@@ -253,4 +263,42 @@ export const ARCHETYPE = {
   Prop: 6,
   /** A dev-room shooting dummy. Server-simulated, damageable, respawning. */
   Target: 7,
+  /** Walk-over ammunition resupply. */
+  AmmoPickup: 8,
+  /** A health pack to carry, not to consume where it lies. */
+  HealthPickup: 9,
+} as const;
+
+/**
+ * Pickups and the health pack.
+ *
+ * ── Why ammo is instant and health is not ───────────────────────────────────
+ *
+ * Walking over ammunition is a movement decision that has already been made by
+ * the time you reach it, so making it a channel would only add a wait. A health
+ * pack is the opposite: it is the decision "I am going to be useless for a
+ * second" and the cost IS the second. Take that away and low health stops being
+ * a state worth avoiding, which is most of what makes a firefight have a shape.
+ *
+ * So a pack is picked up instantly and CARRIED, and spending it is the channel.
+ */
+export const PICKUP = {
+  /**
+   * How close you have to be, metres, measured to the pickup's centre from the
+   * player's centre. Generous on purpose: a pickup you have to stand exactly on
+   * is a pickup you miss while being shot at.
+   */
+  radiusMetres: 1.15,
+  /** Ticks before a taken pickup comes back. 20 s at 30 Hz. */
+  respawnTicks: 600,
+  /** Rounds a single ammo pickup adds to the reserve. */
+  ammoRounds: 60,
+  /** Packs a single health pickup adds. */
+  packsPerPickup: 1,
+  /** Most packs a player may carry. */
+  maxPacks: 3,
+  /** Ticks the heal channel takes. 1 s at 30 Hz — "should take a sec". */
+  healTicks: 30,
+  /** Health restored when the channel COMPLETES. Nothing is granted early. */
+  healAmount: 45,
 } as const;

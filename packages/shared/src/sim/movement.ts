@@ -33,6 +33,7 @@ import {
   type Hull,
   type MoveResult,
 } from "./collision.ts";
+import { stepHeal } from "./heal.ts";
 import { dcos, dsin } from "./trig.ts";
 
 /**
@@ -96,6 +97,32 @@ export interface CharacterState {
    */
   yieldPropEid: number;
   yieldTicks: number;
+  /**
+   * Health packs carried, and the heal channel.
+   *
+   * Both live on the character state, and therefore inside the shared step, for
+   * the same reason `devFlags` and `STATE.Downed` do: a channel the server runs
+   * and the client does not predict is a correction for every tick it is
+   * active, and this one lasts a second. `healTicks` counts DOWN and is zero
+   * when idle.
+   *
+   * `lastUse` is the edge detector. It has to exist because the server may
+   * fabricate a command when its input queue is dry, and a fabricated command
+   * repeats the last button state — without an edge, a held `Use` would start a
+   * fresh channel every tick and drain the whole inventory.
+   */
+  healthPacks: number;
+  healTicks: number;
+  lastUse: number;
+  /**
+   * Set by `stepHeal` on the tick the channel completes. Read by the server.
+   *
+   * Deliberately a field rather than a return value: `stepCharacter` already
+   * returns a `MoveResult` about collision, and threading an unrelated boolean
+   * through it would make every caller that only wants to move care about
+   * healing.
+   */
+  healCompleted: boolean;
 }
 
 export function createCharacterState(x = 0, y = 0, z = 0): CharacterState {
@@ -110,6 +137,10 @@ export function createCharacterState(x = 0, y = 0, z = 0): CharacterState {
     pitch: 0,
     flags: 0,
     coyoteTicks: 0,
+    healthPacks: 0,
+    healTicks: 0,
+    lastUse: 0,
+    healCompleted: false,
     devFlags: 0,
     yieldPropEid: 0,
     yieldTicks: 0,
@@ -130,6 +161,10 @@ export function copyCharacterState(src: CharacterState, dst: CharacterState): Ch
   dst.devFlags = src.devFlags;
   dst.yieldPropEid = src.yieldPropEid;
   dst.yieldTicks = src.yieldTicks;
+  dst.healthPacks = src.healthPacks;
+  dst.healTicks = src.healTicks;
+  dst.lastUse = src.lastUse;
+  dst.healCompleted = src.healCompleted;
   return dst;
 }
 
@@ -323,6 +358,13 @@ export function stepCharacter(
 ): MoveResult {
   s.yaw = cmd.yaw;
   s.pitch = cmd.pitch;
+
+  // The heal channel advances here, inside the shared step, so both prediction
+  // and authority get it without either having to remember to call it — the
+  // same reasoning as gravity being part of the move rather than the caller's
+  // job. `healCompleted` is read by the server, which is the only side that
+  // turns a completed channel into health.
+  s.healCompleted = stepHeal(s, cmd);
 
   /**
    * Death is a SIMULATED state, not a skipped step.

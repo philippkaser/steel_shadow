@@ -127,6 +127,16 @@ export interface ViewFeel {
    */
   reloadHoldFrac: number;
 
+  /**
+   * The heal pose. Deeper than the reload and with no hold-and-return shape:
+   * the gun goes down and stays there for the whole channel, because the hand
+   * that would be holding it is holding a health pack.
+   */
+  healDipMetres: number;
+  healRollDeg: number;
+  /** Fraction of the channel spent lowering. The same again is spent raising. */
+  healSettleFrac: number;
+
   // --- shake ---------------------------------------------------------------
   /**
    * Trauma added per shot.
@@ -246,6 +256,10 @@ function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
     reloadPitchDeg: 26,
     reloadDownFrac: 0.28,
     reloadHoldFrac: 0.34,
+
+    healDipMetres: 0.3,
+    healRollDeg: 46,
+    healSettleFrac: 0.22,
 
     traumaPerShot: cfg.recoil.traumaPerShot,
     traumaPerHitTaken: 0.35,
