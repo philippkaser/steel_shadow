@@ -62,6 +62,7 @@ import {
 } from "three";
 import { look } from "../../feel/look.ts";
 import { AO_FRAG, BLOOM_FRAG, COMPOSITE_FRAG, FINAL_FRAG, FULLSCREEN_VERT } from "./shaders.ts";
+import { postStats } from "./stats.ts";
 
 /**
  * The layer accent-coloured objects live on.
@@ -170,6 +171,8 @@ export class PostPipeline {
   private readonly compositePass: Pass;
   private readonly finalPass: Pass;
 
+  /** Held only so `dispose` can give back the `info.autoReset` it took. */
+  private readonly renderer: WebGLRenderer;
   private readonly previousClear = new Color();
   private readonly quadCamera = new OrthographicCamera(-1, 1, 1, -1, 0, 1);
   private readonly quadScene = new Scene();
@@ -180,7 +183,15 @@ export class PostPipeline {
   lastAccentShare: number | null = null;
 
   constructor(gl: WebGLRenderer) {
+    this.renderer = gl;
     this.capabilities = probeCapabilities(gl);
+
+    // Three resets `info.render` at the start of EVERY `render()` call, and a
+    // frame here is eight of them — two scene renders and six fullscreen
+    // quads. Left alone, the draw-call readout reports whatever the last blit
+    // cost, which is 1, forever, against a budget of 200. Taking ownership of
+    // the reset is what makes the number the frame's total.
+    gl.info.autoReset = false;
     const hdr = this.capabilities.halfFloatTargets ? HalfFloatType : UnsignedByteType;
 
     this.depth = new DepthTexture(1, 1);
@@ -343,6 +354,8 @@ export class PostPipeline {
   }
 
   render(gl: WebGLRenderer, scene: Scene, camera: Camera): void {
+    const startedAt = performance.now();
+    gl.info.reset();
     const previousAutoClear = gl.autoClear;
     this.syncDivisor(look.resolutionDivisor);
 
@@ -352,6 +365,7 @@ export class PostPipeline {
       gl.setRenderTarget(null);
       gl.render(scene, camera);
       gl.autoClear = previousAutoClear;
+      this.publishStats(gl, performance.now() - startedAt);
       return;
     }
 
@@ -484,8 +498,37 @@ export class PostPipeline {
 
     gl.autoClear = previousAutoClear;
 
+    // Stats BEFORE the meter, deliberately. `measureBudget` blocks on a GPU
+    // readback, and folding that stall into `postCpuMs` would make the post
+    // stack look ten times more expensive whenever someone switched the meter
+    // on — which is precisely when they are looking at the number.
+    this.publishStats(gl, performance.now() - startedAt);
+
     this.frame++;
     if (look.budget.enabled) this.measureBudget(gl);
+    else this.lastAccentShare = null;
+    postStats.accentShare = this.lastAccentShare;
+  }
+
+  /**
+   * Hand the frame's cost to the HUD.
+   *
+   * Read from `gl.info` AFTER the passes, so the draw-call count is the whole
+   * frame including the six fullscreen quads. That is the number the 200-call
+   * budget is about — a post stack that is free in the scene and costs eight
+   * calls of its own has still spent eight calls.
+   */
+  private publishStats(gl: WebGLRenderer, cpuMs: number): void {
+    postStats.internalWidth = this.width;
+    postStats.internalHeight = this.height;
+    postStats.exactDivision = this.exactDivision;
+    postStats.hdrType = this.capabilities.hdrTypeName;
+    postStats.notes = this.capabilities.notes;
+    postStats.drawCalls = gl.info.render.calls;
+    postStats.triangles = gl.info.render.triangles;
+    postStats.programs = gl.info.programs?.length ?? 0;
+    postStats.postCpuMs = cpuMs;
+    postStats.accentShare = this.lastAccentShare;
   }
 
   /**
@@ -525,6 +568,9 @@ export class PostPipeline {
   }
 
   dispose(): void {
+    // Hand `info.autoReset` back, or a later forward render accumulates draw
+    // calls across every frame of the session and the readout only climbs.
+    this.renderer.info.autoReset = true;
     for (const rt of [
       this.baseRT,
       this.accentRT,

@@ -21,6 +21,21 @@ import { look } from "../feel/look.ts";
 import { Combat } from "./Combat.tsx";
 import { Greybox } from "./Greybox.tsx";
 import { PostStack } from "./post/PostStack.tsx";
+import { Perf } from "r3f-perf";
+
+/**
+ * `?perf=1` — the brief's "`r3f-perf` HUD wired in".
+ *
+ * Opt-in, and it is worth saying why rather than defaulting it on. `r3f-perf`
+ * drives its own display through React state at frame rate, which is the exact
+ * thing CLAUDE.md forbids in the game loop — "never `setState` at 60Hz". That
+ * is defensible for a dev tool and it does mean the tool perturbs the thing it
+ * measures, so it does not belong in a frame anyone is judging. The numbers
+ * that are always available (draw calls, triangles, programs, the post stack's
+ * own CPU cost) are in `LookHud`, which writes textContent through refs and
+ * costs nothing. Use this one when you want the GPU breakdown and a graph.
+ */
+const PERF = new URLSearchParams(location.search).get("perf") === "1";
 import {
   DRONE_HEIGHT,
   MAX_DRONES,
@@ -219,6 +234,7 @@ export function Scene({ mapId }: { mapId: number }) {
       <RemotesAndProps />
       <Combat />
       <PostStack />
+      {PERF && <Perf position="bottom-left" />}
     </>
   );
 }

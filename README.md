@@ -7,14 +7,30 @@ See `instructions.md` for the brief, `CLAUDE.md` for the working rules,
 `docs/architecture.md` for module boundaries and the wire format, and
 `docs/art-direction.md` for the measured palette.
 
-**Current milestone: M1 — the vertical slice.** One weapon, fully felt:
-lag-compensated hitscan, the complete muzzle event, hit feedback, death, a
-sentry drone, and a `leva` feel lab. Still no art — that is M2.
+**Current milestone: M2 — the look.** The scene renders to a low-res target at
+an integer divisor of the output and comes back through spatial GTAO, the
+measured split-tone grade, depth haze, an accent composite, bloom, ordered
+dither and grain, then a NEAREST upscale. No TAA. M1's vertical slice is
+underneath it: one weapon fully felt, lag-compensated hitscan, the complete
+muzzle event, hit feedback, death, a sentry drone, and the `leva` labs.
 
-**Two things are blocked and neither can be produced here:** the audio (layered
-transient/body/tail with round-robins, plus 3–4 impulse responses) and the M1
-weapon viewmodel. Everything they attach to exists and is tunable; the gun
-cannot be signed off without them, because gun feel is half audio.
+**The colour budget is counted, not asserted.** art-direction §5 caps accent
+pixels at 3% of the frame and fails a frame above 5%, and notes that "a sixth
+colour is a bug" is only enforceable if something is actually counting. Two
+things count it, using one metric:
+
+```bash
+bun run check:palette   # re-derive §5's table from reference/  (needs Pillow)
+bun run check:frame     # drive a browser, measure real frames  (needs a dev server)
+```
+
+**Four things are blocked and none can be produced here:** M1's audio (layered
+transient/body/tail with round-robins, plus 3–4 impulse responses) and weapon
+viewmodel, and M2's font licence and a reference for the data cores. The fifth
+is the one that decides M2: **one image that would be accepted as the target
+frame.** Measurement can say where a frame sits relative to the references; it
+cannot say which of two defensible grades is wanted. Every look constant is a
+live slider for that reason.
 
 ## Running it
 
@@ -62,9 +78,35 @@ not cancelable from script; nothing on the web can intercept those.
 
 Query parameters on the client: `?raid=ws://host:port/ws` to point at another
 raid server, `?loss=0.1` to raise the dev input-loss rate, `?lab=1` to open the
-feel lab, `?debug=1` to expose `window.__steel`, `?dev=0` to hide the dev panel
-on a dev server (and `?dev=1` to force it onto a plain one, where it will say it
-is inert).
+feel lab and the look lab, `?debug=1` to expose `window.__steel` and
+`window.__steelPost`, `?dev=0` to hide the dev panel on a dev server (and
+`?dev=1` to force it onto a plain one, where it will say it is inert).
+
+M2 adds four more, all about the frame rather than the game:
+
+| | |
+|---|---|
+| `?look=1` | The look/perf HUD — internal resolution, target type, draw calls against the 200 budget, the post stack's own CPU cost, and the colour-budget readout. Follows the dev panel otherwise. |
+| `?perf=1` | `r3f-perf`. Opt-in because it drives its own display through React state at frame rate, so it perturbs what it measures. The always-available numbers are in the look HUD, which writes `textContent` through refs. |
+| `?post=0` | Skip the post stack entirely — a plain forward render. Different from the lab's `bypass`, which still runs the pipeline: use this one when the pipeline itself is the suspect. |
+| `?hud=0` | Draw the world and nothing else. The HUD is DOM on glass in front of the frame, and an element screenshot composites it in, so measuring the colour budget with it on measures the interface too. This is what `bun run check:frame` loads. |
+
+### Measuring the look
+
+Nothing about the look is signed off, so the useful thing is not an opinion but
+a position relative to the references:
+
+```bash
+bun run check:palette                  # re-derive art-direction §5 from reference/
+bun run dev                            # in one terminal, then:
+bun run check:frame                    # teleport a browser round the dev room and measure
+```
+
+`check:frame` prints each station's accent share, the share of the frame above
+V=0.85 and below V=0.10, and the same figures for the three reference images, so
+"is this frame in the right place tonally" has an answer that is not an
+adjective. It needs Chromium and Pillow, which is why it is not part of
+`bun run check`.
 
 Environment variables on the raid server:
 

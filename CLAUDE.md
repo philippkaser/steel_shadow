@@ -4,29 +4,32 @@ Browser-based PvPvE extraction shooter. Monochrome cyberpunk, hi-fi pixel art,
 brutal gunplay, permanent gear loss. 8 players, one dense vertical map, 12-minute
 raid timer.
 
-**Current state: M1's systems are in; the gun is not signed off.** M0's netcode
-(monorepo, 30Hz raid server, binary protocol, prediction and reconciliation,
-Rapier crates that are solid to the player) plus the whole of M1 except its two
-blocked assets: a weapon defined entirely in JSON, lag-compensated hitscan on a
-96 KB hitbox ring, sub-tick fire stamps, deterministic spray and cone, the
-reliable event channel, damage, death, respawn, a sentry drone, the muzzle
-event, hit feedback, and a `leva` feel lab that writes authoritative numbers
-through to the server. Plus a **dev room** — a second map with a 90 m range, a
-spray wall, a movement gym, a crate bay and a netcode bay, hot-swappable in
-place from an in-game dev panel that `bun run dev` turns on by itself.
-363 tests. No art — that is M2.
+**Current state: M2's systems are in; the frame is not signed off.** M0's
+netcode and the whole of M1 (see below), plus **M2's look**: the scene renders
+to an integer-divisor low-res target and comes back through spatial GTAO with a
+fixed rotation, the measured split-tone grade, depth haze, an accent composite
+on its own camera layer, bloom that can only see accents, ordered dither, grain
+and a NEAREST upscale. No TAA. The palette is data with the contrast tables
+asserted, `tools/measure_reference.py` makes art-direction §10's method
+runnable, and the colour budget is **counted** — live in the look HUD and
+offline by driving a real browser through the dev room. 410 tests.
 
-**M1 is not finished.** The brief says "don't leave it until I say the gun feels
-right", and the gun cannot be judged without **audio** and a **viewmodel**,
-neither of which can be produced here. Everything they attach to exists and is
-tunable; see "Blocking M1" below.
+**M2 is not finished** for the same shape of reason M1 was not: art-direction
+§11 asks for "one image that would be accepted as the target frame" and there
+isn't one, so every look constant is a live slider rather than a decision. Two
+other M2 blockers stand — the font licence and a reference for the data cores.
+See "Blocking M2" below.
 
-Two post-mortems are recorded in `docs/architecture.md`. §16 covers four bugs
+Three post-mortems are recorded in `docs/architecture.md`. §16 covers four bugs
 caught by tests — the headline being that the humanoid torso capsule swallowed
 the head, so headshots were geometrically impossible. §17 covers the five that
 were **not** caught and reached a play session as constant teleporting; the
 common cause is that `netcode-loop.test.ts` never equipped a weapon, so every M1
-path was dark while the suite stayed green.
+path was dark while the suite stayed green. §21 covers M2's four, which no test
+could have caught because none of the GLSL had ever been compiled — the frame
+was two stops too dark, the accent buffer was cleared to `void` and added to
+every pixel, the greybox was lit brightly enough that accents clamped to white
+and stopped being colour, and the draw-call readout said 1.
 
 Read `README.md` for how to run it.
 
@@ -111,6 +114,28 @@ These are the ones that get violated by accident. Several should be CI checks
 - Internal resolution must stay an **integer divisor** of the output. `640×360` is
   exact for 720p/1080p/1440p/4K; `853×480` and `426×240` are not.
 - **No TAA.** It smears pixel art. Accept aliasing; dithering is a feature.
+- **The accents are a separate RENDER PASS, not a bright colour.** The grade is a
+  pure function of luminance, so anything in the buffer being graded comes out
+  grey — a muzzle flash included. Accent objects go on `ACCENT_LAYER` and are
+  composited after the grade. Putting a grey object on that layer does not make
+  it brighter, it makes it a sixth colour.
+- **A pipeline that owns `gl.render` owns the colour space too.** Three applies
+  its output encoding only when rendering to the default framebuffer, so a
+  custom composer must do the linear→sRGB transfer itself or the frame arrives
+  two stops dark. Do it at the end of the last pass that does physics — which is
+  also where the budget meter needs it, because §5's thresholds were measured on
+  sRGB.
+- **An additive buffer clears to BLACK, explicitly.** A render target inherits
+  the renderer's clear colour, which is the scene background. The composite adds
+  the accent target, so inheriting `void` applies a black-point lift to every
+  pixel in the frame, after the black point.
+- **The world has to be dark enough for the accents to read.** §2's crushed dark
+  end is a mechanism, not a preference: a flash added onto a mid-grey floor
+  clamps to white and stops being colour. If the colour budget reads 0.00% while
+  the gun is firing, the lighting is the bug.
+- **Every look constant is a `leva` value in the look lab**, on the same terms as
+  gun feel, with honest units — AO radius in metres, dither in output
+  quantisation steps. `client/src/feel/look.ts`.
 
 ### Feel
 
@@ -293,6 +318,8 @@ bun run dev:client   # client alone      → http://localhost:3000
 bun test             # unit + integration + end-to-end
 bun run check        # types, module boundaries, config ids, bandwidth budget
 bun run ids:sync     # append ids for new config files
+bun run check:palette  # re-derive art-direction §5 from reference/ (needs Pillow)
+bun run check:frame    # drive a browser, measure real frames against the budget
 ```
 
 `bun run dev` sets `STEEL_DEV=1`, which is one switch with three effects: dev
@@ -307,8 +334,11 @@ default 24), `STEEL_DRONES` (default 3), `STEEL_SNAPSHOT_LOSS` (default 0.02
 outside production), `STEEL_DEV=1` (dev mode), `STEEL_MAP` (defaults to
 `dev_room` in dev mode and `m0_room` otherwise), `STEEL_FEEL_LAB` (follows
 `STEEL_DEV` unless set). Client query params: `?raid=ws://…`, `?loss=`,
-`?lab=1` (feel lab), `?dev=0`/`?dev=1` (override the dev panel, which otherwise
-follows the server), `?debug=1` (exposes `window.__steel`).
+`?lab=1` (feel lab + look lab), `?dev=0`/`?dev=1` (override the dev panel, which
+otherwise follows the server), `?debug=1` (exposes `window.__steel` and
+`window.__steelPost`), `?look=1` (the look/perf HUD, otherwise follows the dev
+panel), `?perf=1` (r3f-perf), `?post=0` (skip the post stack entirely),
+`?hud=0` (draw the world and nothing else — what the frame check measures).
 
 `bun run check` is CI. It enforces the hard rules above mechanically:
 `check:boundaries` fails a build where `shared` imports an engine or where
@@ -400,9 +430,30 @@ round-robins, plus 3–4 impulse responses) and the M1 weapon viewmodel. Neither
 can be generated here. Every system they plug into is built and every timing
 around them is a live slider in the feel lab.
 
-Blocking M2: font licensing (a JP glyph set is a very different cost from Latin-
-only), a reference for the data cores (`core.green` is invented — no supplied image
-contains it), and one image that would be accepted as the target frame.
+Blocking M2 **sign-off**: font licensing (a JP glyph set is a very different cost
+from Latin-only), a reference for the data cores (`core.green` is invented — no
+supplied image contains it, and `UNGROUNDED` in `palette.ts` says so in code),
+and **one image that would be accepted as the target frame**. The last is the
+one that matters: measurement can say where a frame sits relative to the
+references, and `bun run check:frame` prints exactly that, but it cannot say
+which of two defensible grades is wanted. Every look number is a live slider for
+that reason.
+
+### M2 deviations that need a look
+
+- **No SSR, and no planar reflections either.** §11.1 proposed swapping one for
+  the other and is still unaccepted, so neither was built — and the wet floors
+  that would justify either are content the greybox does not have yet. The
+  proposal stands; this is not a decision against it.
+- **No baked lightmaps.** §10.6 is right that this is a content pipeline nobody
+  budgeted. It needs scoping as its own task rather than being absorbed into a
+  rendering milestone. Lighting is three dynamic sources, which is what §6 asks
+  for; the bake is what makes that cheap, not what makes it correct.
+- **No shader warmup pass.** §10.2's 100–400 ms first-draw stall is real and
+  still there. The program count is on the look HUD so it is at least visible.
+- **Chromatic aberration was built and then removed.** It is in neither the brief
+  nor art-direction, and on a real frame it manufactured coloured fringes on a
+  monochrome image. See §21.5.
 
 ---
 

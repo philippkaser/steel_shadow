@@ -1640,3 +1640,161 @@ the system that was supposed to control it.** The new patrol test deliberately
 runs both maps for 30 seconds with nothing held in place and asserts only that
 no drone stalls, which is the weakest possible claim and the one that would have
 caught this.
+
+
+---
+
+## 21. M2 — the look, and the four things only a browser could tell us
+
+M2 is in: the low-res target, the split-tone grade, spatial GTAO, depth haze,
+the accent composite, bloom, ordered dither and grain, then a NEAREST upscale.
+No TAA. Plus the thing art-direction §5 asked for and called "impossible to
+retrofit once there are three weapons and two enemy types" — something that
+actually counts the colour budget.
+
+### 21.1 The measurement came first, and it had to
+
+CLAUDE.md forbids adjusting a palette value without re-measuring, and §10 of
+art-direction described the method but shipped no script. That makes the rule
+unfollowable: a number nobody can reproduce is a number nobody can legitimately
+change. `tools/measure_reference.py` is §10 made runnable, and
+`--verify` re-derives §5's colour-budget table from `reference/` on demand.
+
+It reproduces the document. All four documented shares land within 0.1
+percentage points (0.04%, 2.61%, 2.05%→2.15%, 7.62%→7.65%), and `ui.jpg`'s ink
+comes back at H=60.0 S=0.078 over **exactly** the 66,462 pixels §9 quotes, at
+the same 4.62% coverage. Two entries in §2's table carry the document's own
+rounding — `ash` is quoted at 0.2953 where the hex gives 0.29681, and `flare`
+vs `void` at 18.69 where it gives 18.63 — so `art.test.ts` asserts a relative
+tolerance sized to the document's precision rather than an absolute one, which
+would be meaningless across a table spanning 0.0015 to 18.69.
+
+### 21.2 One metric, three callers, and a one-pixel disagreement
+
+The accent-share metric exists in TypeScript (the runtime meter) and in Python
+(the document, and the frame check). That is the same rule implemented twice,
+which CLAUDE.md says will diverge. It cannot be avoided — Bun has no JPEG
+decoder and the document has to be checkable against its own sources — so the
+mitigation is a fixture: Python exports what it measured and
+`budget-reference.test.ts` asserts TypeScript lands on the same number for the
+same pixels.
+
+It caught them disagreeing immediately, by **one pixel in 9216** on the
+counterexample image. `(mx/255 - mn/255) / (mx/255)` and `(mx - mn) / mx` differ
+in the last ulp, and one pixel in that image sits close enough to S=0.45 for the
+last ulp to decide which side it lands on. The metric is now defined on the
+8-bit integers both implementations actually consume — readback bytes on one
+side, decoded image bytes on the other — where there is no rounding left to
+disagree about.
+
+A one-pixel error does not matter for a 3% budget. It matters as a
+demonstration: "any rule implemented twice will diverge" is not a claim about
+sloppiness, it is a claim about arithmetic.
+
+### 21.3 The accent layer is a render pass, not a shader branch
+
+art-direction §4 says the accents "bypass the desaturate and are composited from
+the colour target". Mechanically that has to be a second scene render, because
+§3's grade is a pure function of luminance — anything sitting in the buffer
+being graded comes out grey, a muzzle flash included.
+
+It is split with a **camera layer** rather than multiple render targets.
+MRT would mean a custom material on every object in the game to write the second
+attachment; the accent objects are two InstancedMeshes. The accent pass shares
+the base pass's depth texture, so a tracer behind a wall is still hidden by the
+wall, and its materials write no depth so the haze term still has the base's.
+
+The list of things on layer 1 is art-direction §4's list and nothing else.
+Impacts stay on layer 0 — they are luminance, not colour — so moving one onto
+the accent layer would not make it brighter, it would make it a sixth colour.
+
+### 21.4 Four faults that only a browser could find
+
+None of the GLSL had ever been compiled by anything. `bun test` cannot parse a
+shader, so M2 got a Playwright harness (`tools/measure-frame.mjs`) that drives a
+real browser through the dev room's stations and measures what the game actually
+drew. Everything below was green in the test suite and wrong on screen.
+
+**The frame was two stops too dark.** This pipeline owns `gl.render`, and
+three's output encoding runs only when rendering to the default framebuffer — so
+it never ran, and the canvas was receiving linear values. The transfer now
+happens at the end of the composite pass, which is also the only place it can
+be: the meter reads that target back, and §5's S>0.45 ∧ V>0.45 thresholds were
+measured on sRGB images. Measuring linear values against them would report a
+fraction of the true share and the budget would have silently always passed.
+
+**The accent target was cleared to `void`, not black.** It inherits the
+renderer's clear colour, which is the scene background. The composite *adds*
+that buffer, so every pixel in the frame was getting a free `void` of extra
+light — a black-point lift applied after the black point, on a look whose entire
+dark end lives inside 1.3:1. It presented as the accent buffer having no zero in
+it anywhere.
+
+**The greybox was lit like a room.** Measured against §1's table it sat at 38%
+below V=0.10 with *no pixels at all* above V=0.85, and that is not just flat —
+it is why the colour budget read 0.00% while the gun was firing. A flash added
+onto a mid-grey floor clamps to white and stops being colour. §2's crushed dark
+end is not a stylistic preference, it is the mechanism that makes a small amount
+of saturated colour legible. Rim-first lighting and a real black point put the
+stations at 43–58% below V=0.10 with 0.4% above V=0.85, and the tracer reads
+amber against the floor.
+
+**The draw-call readout said 1.** Three resets `info.render` at the start of
+every `render()` call and a frame here is eight of them, so the number was
+whatever the last fullscreen blit cost — 1, forever, against a budget of 200.
+The pipeline now owns `info.autoReset`. The real figure in the dev room is 19.
+
+### 21.5 Chromatic aberration was removed, and it was mine
+
+It was in neither the brief's M2 list nor art-direction; it went in because it
+is genre-standard, which is not a reason. On a real frame it did two things
+wrong at once. It **manufactures hue** — splitting R and B on a high-contrast
+edge in an image that is otherwise a pure function of luminance produces visible
+coloured fringes, and "a sixth colour is a bug" has no exception for colour that
+arrives as an artefact. And its config number **could not be honest**: the
+composite is sampled NEAREST, so a sub-texel offset displaces by a whole texel
+or by none, and "0.35 pixels" actually meant "a full texel of fringe on about a
+third of the edges" — a disguised constant of exactly the kind `feel/look.ts`
+exists to prevent.
+
+Both are fixable. Neither is worth fixing for an effect nobody asked for.
+
+### 21.6 Where M2 differs from this document
+
+- **No SSR, and no planar reflections either.** §11.1 proposed replacing SSR
+  with planar reflections and that is still unaccepted, so neither was built.
+  The wet floors that would justify either are M2 content that does not exist
+  yet — the greybox has no authored materials. The proposal stands; this is
+  not a decision against it.
+- **No baked lightmaps.** §10.6 is right that this is "a content pipeline nobody
+  has budgeted" — Blender bake, atlas, second UV set, glTF, and a re-bake every
+  time the greybox changes. It needs scoping as a task, not absorbing into a
+  rendering milestone. The lighting is three dynamic sources, which is what §6
+  asks for anyway ("the press kit runs three practical sources for the whole
+  shot"); the bake is what makes that cheap, not what makes it correct.
+- **No shader warmup pass.** §10.2's stall is real and the fix is scoped there.
+  The program count is on the look HUD so the stall is at least visible, but
+  `KHR_parallel_shader_compile` and an off-screen warmup are not done.
+- **GTAO reconstructs normals from depth** rather than reading a G-buffer.
+  At 640×360 the error on a curved surface is smaller than a texel, and the
+  alternative is MRT and a custom material on everything.
+- **The internal resolution is stored as a DIVISOR**, not a target size. §7's
+  rule is arithmetic — a width can be set to 853, a divisor cannot.
+
+### 21.7 What M2 does not settle
+
+The three things art-direction §11 lists as blocking M2 are all still blocking,
+and none of them can be produced here:
+
+- **The font.** Nothing was chosen. §9's HUD vocabulary is implemented as
+  luminance and layout only.
+- **The data cores.** `core.green` is still invented. `UNGROUNDED` in
+  `palette.ts` names it in code so anything shipping a core glow can say it is
+  running on a colour with no reference behind it.
+- **The target frame.** This is the one that matters. Everything in the look
+  store is a live slider precisely because measurement cannot answer "which of
+  two defensible grades do you want" — it can only say where a frame sits
+  relative to the references, which is what `bun run check:frame` prints.
+
+The numbers now default to something inside the reference's tonal band. They are
+a starting position, not a decision.

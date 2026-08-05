@@ -7,7 +7,9 @@ import { Scene } from "../render/Scene.tsx";
 import { DevPanel } from "./DevPanel.tsx";
 import { FeelLab } from "./FeelLab.tsx";
 import { CombatHud } from "./hud/CombatHud.tsx";
+import { LookHud } from "./hud/LookHud.tsx";
 import { NetHud } from "./hud/NetHud.tsx";
+import { LookLab } from "./LookLab.tsx";
 
 const RAID_URL =
   new URLSearchParams(location.search).get("raid") ??
@@ -56,6 +58,21 @@ const DEV_OVERRIDE = ((v) => (v === null ? undefined : v === "1"))(
  * goes transparent and loses its text.
  */
 const SHOW_HUD = new URLSearchParams(location.search).get("hud") !== "0";
+
+/**
+ * `?look=1` — the post stack's own readout.
+ *
+ * art-direction §5 asks for the colour-budget coverage to be on the perf HUD,
+ * and CLAUDE.md asks for the perf HUD to be checked after any rendering change.
+ * It is opt-in rather than always-on for one reason: the budget METER stalls
+ * the pipeline to read the frame back, so a readout that were always visible
+ * would invite leaving the meter on, and the meter is not free. The panel is
+ * shown by `?look=1` and follows the dev panel otherwise — a dev server is
+ * already a server where you are looking at numbers.
+ */
+const LOOK_HUD_OVERRIDE = ((v) => (v === null ? undefined : v === "1"))(
+  new URLSearchParams(location.search).get("look"),
+);
 
 /** The raid server's HTTP origin, for /health and the feel-lab endpoint. */
 const RAID_HTTP = RAID_URL.replace(/^ws/, "http").replace(/\/ws$/, "");
@@ -138,7 +155,12 @@ export function App() {
 
       {SHOW_HUD && <NetHud />}
       {SHOW_HUD && <CombatHud />}
+      {SHOW_HUD && (LOOK_HUD_OVERRIDE ?? showDev) && <LookHud />}
       {SHOW_HUD && FEEL_LAB && <FeelLab raidHttpUrl={RAID_HTTP} />}
+      {/* The look lab shares the feel lab's leva panel — leva merges
+          `useControls` across components into one store, and the gun and the
+          frame get judged in the same sitting. */}
+      {SHOW_HUD && FEEL_LAB && <LookLab />}
       {showDev && (
         <DevPanel
           client={client}
