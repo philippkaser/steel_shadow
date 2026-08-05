@@ -225,18 +225,85 @@ export class ViewmodelKick {
     this.offsetY += (this.targetY - this.offsetY) * rise;
     this.rotX += (this.targetRotX - this.rotX) * rise;
 
-    // Sway lags the turn, so the gun trails behind a fast flick and settles.
+    // Sway LAGS the turn: the gun trails behind a fast flick and settles.
+    //
+    // The horizontal sign was wrong and it made the gun LEAD the turn instead,
+    // which reads as the weapon pulling the camera rather than being carried by
+    // it. Yaw is a rotation about +Y, so turning right DECREASES it — a right
+    // flick gives a negative `lookDeltaYaw`, and the gun has to end up on the
+    // negative (left) side of the view to be trailing. Negating it put the gun
+    // on the right, leading. Vertical was already correct, which is why only
+    // the horizontal looked wrong.
     const rate = dt > 0 ? 1 / dt : 0;
-    const wantX = clamp(-lookDeltaYaw * rate * v.vmSwayPerRadPerSec, -v.vmSwayMax, v.vmSwayMax);
+    const wantX = clamp(lookDeltaYaw * rate * v.vmSwayPerRadPerSec, -v.vmSwayMax, v.vmSwayMax);
     const wantY = clamp(-lookDeltaPitch * rate * v.vmSwayPerRadPerSec, -v.vmSwayMax, v.vmSwayMax);
     const swayK = Math.min(1, v.vmSwayReturnPerSec * dt);
     this.swayX += (wantX - this.swayX) * swayK;
     this.swayY += (wantY - this.swayY) * swayK;
+
+    // Rotation is expressed as the angle AT THE SWAY LIMIT, so the config
+    // numbers are degrees rather than a radians-per-metre coefficient with a
+    // multiplier hidden in this line.
+    const swayFrac = v.vmSwayMax > 0 ? this.swayX / v.vmSwayMax : 0;
     this.offsetX = this.swayX;
-    this.rotY = -this.swayX * 2.2;
-    this.rotZ = this.swayX * 1.4;
+    this.rotY = -swayFrac * v.vmSwayYawDeg * DEG;
+    this.rotZ = swayFrac * v.vmSwayRollDeg * DEG;
     this.offsetY += this.swayY;
   }
+}
+
+/**
+ * The reload pose: where the gun sits at a given point in the reload.
+ *
+ * A pure function of progress, not a spring, and that is the point — the
+ * reload has a fixed duration the sim already decided, so the animation must
+ * be a function of how far through it is rather than something that settles at
+ * its own rate. A spring would drift out of step with the ammo on the reload
+ * that matters most, the empty one, which is the longest.
+ *
+ * Three phases, from the config's two fractions: down, hold (the magazine
+ * change), and up. `reloadProgress` is 0..1 across the whole thing.
+ */
+export interface ReloadPose {
+  offsetY: number;
+  offsetZ: number;
+  rotX: number;
+  rotZ: number;
+}
+
+/** Smoothstep. Eases both ends so the dip has no corner in it. */
+function ease(t: number): number {
+  const c = Math.max(0, Math.min(1, t));
+  return c * c * (3 - 2 * c);
+}
+
+export function reloadPose(progress: number, out: ReloadPose): ReloadPose {
+  const v = feel.view;
+  if (progress <= 0 || progress >= 1) {
+    out.offsetY = 0;
+    out.offsetZ = 0;
+    out.rotX = 0;
+    out.rotZ = 0;
+    return out;
+  }
+
+  const down = Math.max(0.001, v.reloadDownFrac);
+  const hold = Math.max(0, v.reloadHoldFrac);
+  // Whatever is left after down and hold is the return. Clamped so a config
+  // where the two fractions sum past 1 degrades to "no return time" rather
+  // than to a negative duration and a pose that flips inside out.
+  const up = Math.max(0.001, 1 - down - hold);
+
+  let amount: number;
+  if (progress < down) amount = ease(progress / down);
+  else if (progress < down + hold) amount = 1;
+  else amount = 1 - ease((progress - down - hold) / up);
+
+  out.offsetY = -v.reloadDipMetres * amount;
+  out.offsetZ = v.reloadPullMetres * amount;
+  out.rotX = -v.reloadPitchDeg * DEG * amount;
+  out.rotZ = v.reloadRollDeg * DEG * amount;
+  return out;
 }
 
 /**

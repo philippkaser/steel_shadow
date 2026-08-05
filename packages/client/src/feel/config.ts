@@ -73,6 +73,59 @@ export interface ViewFeel {
   vmSwayPerRadPerSec: number;
   vmSwayMax: number;
   vmSwayReturnPerSec: number;
+  /**
+   * How far the gun turns and rolls AT FULL SWAY, in degrees.
+   *
+   * These were `rotY = -swayX * 2.2` and `rotZ = swayX * 1.4` inline in the
+   * spring — two multipliers bolted onto a config value to make its units work,
+   * which CLAUDE.md calls "a hardcoded feel number wearing a disguise". A
+   * radians-per-metre coefficient is also not a number anyone can picture. The
+   * angle at the sway limit is: at 6.3° the gun visibly turns into the corner
+   * on a fast flick, at 0 it stays rigid and slides.
+   */
+  vmSwayYawDeg: number;
+  vmSwayRollDeg: number;
+  /**
+   * Resting viewmodel offset from the eye, metres, view space (+x right, +y up,
+   * +z back). Lived in `useGameFrame` as three constants commented "a feel
+   * number in waiting"; this is that wait being over.
+   */
+  vmRestX: number;
+  vmRestY: number;
+  vmRestZ: number;
+
+  // --- reload ---------------------------------------------------------------
+  /**
+   * The reload animation, as a pose the gun moves through.
+   *
+   * Driven by `local.reloadProgress`, which is derived from the PREDICTED
+   * weapon, so the animation is on the same clock as the ammo — a reload that
+   * finishes visibly before or after the magazine refills is worse than no
+   * animation at all.
+   *
+   * Deliberately expressed as a target pose plus two timing fractions rather
+   * than as a keyframe list. There is no rigged model yet (one of M1's two
+   * blocked assets), so what exists is a box that dips out of frame, tilts, and
+   * comes back — and every one of those is a number somebody will want to argue
+   * about once a real viewmodel arrives.
+   */
+  /** How far the gun drops out of frame at the bottom of the reload, metres. */
+  reloadDipMetres: number;
+  /** How far it pulls back towards the camera at the same moment, metres. */
+  reloadPullMetres: number;
+  /** How far it rolls over, degrees — the wrist turning the weapon to the mag. */
+  reloadRollDeg: number;
+  /** How far it pitches down, degrees. */
+  reloadPitchDeg: number;
+  /** Fraction of the reload spent going down. The rest is the return. */
+  reloadDownFrac: number;
+  /**
+   * Fraction of the reload the gun sits at the bottom before coming back.
+   *
+   * This is the beat the magazine change happens on. Without it the pose is a
+   * single smooth dip and the reload reads as one motion rather than as three.
+   */
+  reloadHoldFrac: number;
 
   // --- shake ---------------------------------------------------------------
   /**
@@ -111,6 +164,24 @@ export interface ViewFeel {
   damageIndicatorSeconds: number;
   /** Seconds of red vignette after taking damage. */
   hurtFlashSeconds: number;
+
+  // --- health legibility ----------------------------------------------------
+  /**
+   * Fractions of maximum health at which the HUD changes state.
+   *
+   * Two thresholds, not one, because "hurt" and "one more round kills you" are
+   * different decisions: the first says take cover soon, the second says do not
+   * peek. art-direction §9 puts health on a SHAPE, and §2 rules out doing this
+   * with shadow detail — so what changes across these is stroke weight, segment
+   * count and pulse rate, with luminance supporting rather than carrying.
+   */
+  lowHealthFrac: number;
+  criticalHealthFrac: number;
+  /** Pulse rate of the low-health edge, Hz, at each threshold. */
+  lowHealthPulseHz: number;
+  criticalHealthPulseHz: number;
+  /** Peak opacity of the low-health edge. Kept small — it must not blind you. */
+  lowHealthEdge: number;
 
   // --- aim ------------------------------------------------------------------
   /** Mouse sensitivity multiplier while ADS. */
@@ -163,6 +234,18 @@ function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
     vmSwayPerRadPerSec: 0.018,
     vmSwayMax: 0.05,
     vmSwayReturnPerSec: 9,
+    vmSwayYawDeg: 6.3,
+    vmSwayRollDeg: 4,
+    vmRestX: 0.16,
+    vmRestY: -0.14,
+    vmRestZ: -0.34,
+
+    reloadDipMetres: 0.17,
+    reloadPullMetres: 0.06,
+    reloadRollDeg: 34,
+    reloadPitchDeg: 26,
+    reloadDownFrac: 0.28,
+    reloadHoldFrac: 0.34,
 
     traumaPerShot: cfg.recoil.traumaPerShot,
     traumaPerHitTaken: 0.35,
@@ -183,6 +266,12 @@ function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
     killmarkerSeconds: 0.45,
     damageIndicatorSeconds: 1.2,
     hurtFlashSeconds: 0.35,
+
+    lowHealthFrac: 0.4,
+    criticalHealthFrac: 0.16,
+    lowHealthPulseHz: 1.1,
+    criticalHealthPulseHz: 2.6,
+    lowHealthEdge: 0.42,
 
     adsSensitivityMult: 0.62,
     fovHip: 90,

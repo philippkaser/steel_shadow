@@ -51,7 +51,10 @@ import {
   type WireCommand,
 } from "@steel/shared";
 import { feel } from "../feel/config.ts";
-import { CameraKick, TraumaShake, ViewmodelKick } from "../feel/recoil.ts";
+import { CameraKick, TraumaShake, ViewmodelKick,
+  reloadPose,
+  type ReloadPose,
+} from "../feel/recoil.ts";
 import { Connection } from "../net/connection.ts";
 import { Interpolator } from "../net/interpolation.ts";
 import { Prediction } from "../net/prediction.ts";
@@ -60,6 +63,9 @@ import { TransportState } from "../net/transport.ts";
 import { effects } from "./effects.ts";
 import { InputSampler } from "./input.ts";
 import { gameState } from "./state.ts";
+
+/** Reused every frame — the frame allocates nothing. */
+const reloadPoseScratch: ReloadPose = { offsetY: 0, offsetZ: 0, rotX: 0, rotZ: 0 };
 
 const RAD_TO_DEG = 57.29577951308232;
 const quatScratch = { x: 0, y: 0, z: 0, w: 1 };
@@ -332,6 +338,16 @@ export class GameClient {
     }
   }
 
+  /**
+   * Total ticks of the reload in flight, captured when it starts.
+   *
+   * Latched rather than recomputed because the two reload durations differ —
+   * `reloadTacticalTicks` vs `reloadEmptyTicks` — and dividing by the wrong one
+   * makes the animation finish early on an empty mag, which is the reload the
+   * player is actually watching.
+   */
+  private reloadTotalTicks = 0;
+
   private onLocalWeaponEvent(result: WeaponStepResult, _tick: number): void {
     if (result.reloadPhase === RELOAD_PHASE.Start) gameState.local.reloading = true;
     if (result.reloadPhase === RELOAD_PHASE.Finish) gameState.local.reloading = false;
@@ -395,6 +411,12 @@ export class GameClient {
         // Victim only.
         readDamageTaken(reader, damageTakenEvent);
         const e = damageTakenEvent;
+        // Remembered on every hit rather than only on the fatal one: the
+        // killing blow's event and the health hitting zero arrive in the same
+        // snapshot, and nothing says which of the two the client processes
+        // first. The last thing that hurt you is the right answer either way.
+        const attacker = gameState.remotes.get(e.attacker);
+        gameState.local.lastAttackerName = attacker?.name ?? "";
         effects.tookDamage(e.dirYaw);
         this.shake.add(feel.view.traumaPerHitTaken);
         return;
@@ -436,6 +458,14 @@ export class GameClient {
       this.cameraKick.reset();
       this.viewmodelKick.reset();
       this.shake.add(0.6);
+    }
+    // Latch the tick death was OBSERVED on, and clear it on revival. The
+    // countdown has to run off the server's clock or it drifts by a round trip.
+    if (block.health === 0 && local.downedAtTick === 0) {
+      local.downedAtTick = decoded.header.serverTick;
+    } else if (block.health > 0 && local.downedAtTick !== 0) {
+      local.downedAtTick = 0;
+      local.lastAttackerName = "";
     }
     local.health = block.health;
     local.ammoMag = block.ammoMag;
@@ -544,6 +574,21 @@ export class GameClient {
     local.shakeYaw = this.shake.yaw;
     local.shakeRoll = this.shake.roll;
     local.ads = (b.flags & STATE.Ads) !== 0;
+
+    // Reload progress, from the PREDICTED weapon rather than from the replicated
+    // flag. The flag says whether, this says how far — and it has to come from
+    // prediction or the animation would run a round trip behind the ammo.
+    const reloadEnd = this.prediction.weapon.reloadEndTick;
+    if (reloadEnd > this.clientTick) {
+      if (this.reloadTotalTicks === 0) this.reloadTotalTicks = reloadEnd - this.clientTick;
+      local.reloadProgress = Math.max(
+        0,
+        Math.min(1, 1 - (reloadEnd - this.clientTick) / this.reloadTotalTicks),
+      );
+    } else {
+      this.reloadTotalTicks = 0;
+      local.reloadProgress = 0;
+    }
     local.coneDeg =
       currentCone(
         M1_WEAPON,
@@ -552,13 +597,18 @@ export class GameClient {
         Math.sqrt(b.vx * b.vx + b.vz * b.vz),
       ) * RAD_TO_DEG;
 
+    // The reload pose ADDS to the kick rather than replacing it. Being shot at
+    // mid-reload should still shake the gun, and a pose that overwrote the
+    // spring would freeze the weapon solid for the whole second.
+    const pose = reloadPose(local.reloadProgress, reloadPoseScratch);
+
     const vm = gameState.viewmodel;
     vm.offsetX = this.viewmodelKick.offsetX;
-    vm.offsetY = this.viewmodelKick.offsetY;
-    vm.offsetZ = this.viewmodelKick.offsetZ;
-    vm.rotX = this.viewmodelKick.rotX;
+    vm.offsetY = this.viewmodelKick.offsetY + pose.offsetY;
+    vm.offsetZ = this.viewmodelKick.offsetZ + pose.offsetZ;
+    vm.rotX = this.viewmodelKick.rotX + pose.rotX;
     vm.rotY = this.viewmodelKick.rotY;
-    vm.rotZ = this.viewmodelKick.rotZ;
+    vm.rotZ = this.viewmodelKick.rotZ + pose.rotZ;
 
     const wantFov = local.ads ? feel.view.fovAds : feel.view.fovHip;
     const fovStep = feel.view.fovLerpPerSec * dt;

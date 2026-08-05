@@ -37,7 +37,28 @@ export interface LocalRenderState {
   ads: boolean;
   /** Current camera FOV, degrees, lerping between hip and ADS. */
   fov: number;
+  /**
+   * Server tick at which the local player went down, or 0 while alive.
+   *
+   * The respawn countdown is derived from this and `RESPAWN_TICKS` rather than
+   * from a wall clock started on the client: the server decides when you come
+   * back, and a local timer drifts against it by exactly the latency it took to
+   * find out you were dead.
+   */
+  downedAtTick: number;
+  /** Who put you there, for the death screen. Empty if it was not a player. */
+  lastAttackerName: string;
   reloading: boolean;
+  /**
+   * How far through the reload, 0..1. Zero when not reloading.
+   *
+   * A boolean is enough to write "RELOADING" on the HUD and useless for
+   * animating one: the animation has to land its magazine-out and
+   * magazine-in beats against the REAL duration, which differs between a
+   * tactical reload and an empty one. Derived from the predicted weapon's
+   * `reloadEndTick`, so it is the same clock the ammo actually arrives on.
+   */
+  reloadProgress: number;
   /**
    * The weapon's current random-cone half-angle, degrees.
    *
@@ -102,7 +123,10 @@ export const gameState = {
     shakeRoll: 0,
     ads: false,
     fov: 90,
+    downedAtTick: 0,
+    lastAttackerName: "",
     reloading: false,
+    reloadProgress: 0,
     coneDeg: 0,
     dryFireAt: 0,
   } as LocalRenderState,

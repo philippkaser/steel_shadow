@@ -20,12 +20,13 @@
  * afterwards.
  */
 
-import { STATE } from "@steel/shared";
+import { ACCENT, RAMP, STATE, hexToRgb } from "@steel/shared";
 import { useEffect, useRef } from "react";
 import { feel } from "../../feel/config.ts";
 import { gameState } from "../../game/state.ts";
 
 const RAD_TO_DEG = 57.29577951308232;
+const TAU = 6.283185307179586;
 /** Pixels of crosshair gap per degree of cone. Tuned against a 90° hip FOV. */
 const PIXELS_PER_DEGREE = 9;
 
@@ -38,6 +39,7 @@ export function CombatHud() {
   const health = useRef<HTMLSpanElement>(null);
   const healthBar = useRef<HTMLDivElement>(null);
   const hurt = useRef<HTMLDivElement>(null);
+  const low = useRef<HTMLDivElement>(null);
   const marks = useRef<(HTMLDivElement | null)[]>([]);
   const state = useRef<HTMLSpanElement>(null);
 
@@ -85,15 +87,67 @@ export function CombatHud() {
         const pct = `${Math.max(0, Math.min(100, local.health))}%`;
         if (bar.style.width !== pct) bar.style.width = pct;
       }
+      // --- low health -----------------------------------------------------
+      //
+      // art-direction §9 puts health on a shape and §2 forbids carrying
+      // anything on shadow detail, so what actually changes here is the bar's
+      // SEGMENT COUNT and stroke, with an edge pulse supporting it. The pulse
+      // rate is the real signal: at 1.1 Hz it reads as a warning, at 2.6 Hz as
+      // an emergency, and a player can tell the two apart without reading a
+      // number or distinguishing a hue.
+      const frac = Math.max(0, Math.min(1, local.health / 100));
+      const critical = local.health > 0 && frac <= feel.view.criticalHealthFrac;
+      const lowHp = local.health > 0 && frac <= feel.view.lowHealthFrac;
+
+      const lowEl = low.current;
+      if (lowEl !== null) {
+        let opacity = 0;
+        if (lowHp) {
+          const hz = critical
+            ? feel.view.criticalHealthPulseHz
+            : feel.view.lowHealthPulseHz;
+          // A raised sine: never fully off, so the edge is a constant presence
+          // that breathes rather than a flash that can be missed between beats.
+          const pulse = 0.5 + 0.5 * Math.sin(performance.now() * 0.001 * hz * TAU);
+          const depth = critical ? 1 : 0.6;
+          opacity = feel.view.lowHealthEdge * depth * (0.45 + 0.55 * pulse);
+        }
+        const next = opacity.toFixed(3);
+        if (lowEl.style.opacity !== next) lowEl.style.opacity = next;
+      }
+
+      if (bar !== null) {
+        // Segments, not a smooth bar — the same argument art-direction §9 makes
+        // for the extraction channel: a countable shape is readable in
+        // peripheral vision and a continuous one is not. It only segments when
+        // it matters, so the shape change is itself the alarm.
+        const seg = critical ? "4px" : lowHp ? "7px" : "0px";
+        setVar(bar, "--seg", seg);
+      }
+      const hb = healthBar.current?.parentElement ?? null;
+      if (hb !== null) {
+        const weight = critical ? "2px" : "1px";
+        if (hb.style.borderWidth !== weight) hb.style.borderWidth = weight;
+      }
+      const healthEl = health.current;
+      if (healthEl !== null) {
+        const ink = critical ? RAMP.flare : lowHp ? RAMP.bone : RAMP.ash;
+        if (healthEl.style.color !== ink) healthEl.style.color = ink;
+      }
+
       setText(
         state.current,
         local.health === 0
           ? "DOWN"
           : local.reloading
             ? "RELOADING"
-            : (local.flags & STATE.Ads) !== 0
-              ? "ADS"
-              : "",
+            : critical
+              ? "CRITICAL"
+              : lowHp
+                ? "LOW"
+                : (local.flags & STATE.Ads) !== 0
+                  ? "ADS"
+                  : "",
       );
 
       // --- hurt vignette --------------------------------------------------
@@ -131,6 +185,13 @@ export function CombatHud() {
       {/* Hurt vignette. Luminance and a very low-saturation warm tint — the
           blood accent is spent in the world, not on a full-screen wash. */}
       <div ref={hurt} className="ss-hurt" style={{ opacity: 0 }} />
+
+      {/* Low-health edge. Blood is one of the five accents, so this is the one
+          full-screen element allowed a hue at all — and it is `blood.pool`,
+          which measures 1.38:1 against `void`. It is deliberately almost
+          invisible as colour: the PULSE is the signal, the tint only says which
+          kind of alarm it is. */}
+      <div ref={low} className="ss-low" style={{ opacity: 0 }} />
 
       {/* Crosshair: four ticks around a centre gap driven by the cone. */}
       <div ref={crosshair} className="ss-cross">
@@ -193,7 +254,22 @@ function setVar(el: HTMLElement, name: string, value: string): void {
  * the game has and keeping it in one file makes it possible to read at once.
  * M2 replaces the whole thing against the measured palette.
  */
+/**
+ * `blood.pool` as an rgba string.
+ *
+ * Derived from the palette rather than typed as a literal, so a re-measured
+ * accent reaches the HUD too. CLAUDE.md: do not substitute your own hex values.
+ */
+function lowEdgeRgba(): string {
+  const [r, g, b] = hexToRgb(ACCENT.bloodPool);
+  return `rgba(${Math.round(r * 255)},${Math.round(g * 255)},${Math.round(b * 255)},0.92)`;
+}
+
 const CSS = `
+.ss-low {
+  position: absolute; inset: 0; pointer-events: none;
+  background: radial-gradient(ellipse at center, rgba(0,0,0,0) 46%, ${lowEdgeRgba()} 100%);
+}
 .ss-hurt {
   position: absolute; inset: 0; pointer-events: none;
   background: radial-gradient(ellipse at center, rgba(0,0,0,0) 42%, rgba(90,26,26,0.9) 100%);
@@ -241,9 +317,20 @@ const CSS = `
   align-items: baseline; gap: 10px; letter-spacing: 0.06em;
 }
 .ss-health .bar {
-  width: 96px; height: 3px; background: #26262a; align-self: center;
+  width: 96px; height: 3px; background: ${RAMP.slate}; align-self: center;
+  border: 0 solid ${RAMP.gunmetal}; box-sizing: content-box;
 }
-.ss-health .fill { height: 100%; background: #c8c8c4; width: 100%; }
+/* The segmenting is a repeating hard-stop gradient over the fill, so the bar
+   turns from a continuous strip into a countable row without the DOM changing
+   shape. --seg is 0 at healthy, which makes the gradient a no-op. */
+.ss-health .fill {
+  height: 100%; width: 100%; background: ${RAMP.bone};
+  --seg: 0px;
+  -webkit-mask-image: repeating-linear-gradient(
+    to right, #000 0 calc(var(--seg) * 2), transparent calc(var(--seg) * 2) calc(var(--seg) * 2 + var(--seg)));
+  mask-image: repeating-linear-gradient(
+    to right, #000 0 calc(var(--seg) * 2), transparent calc(var(--seg) * 2) calc(var(--seg) * 2 + var(--seg)));
+}
 .ss-ammo .big, .ss-health .big { font-size: 26px; color: #d8d8d2; }
 .ss-ammo .small { font-size: 13px; color: #6f6f74; }
 .ss-health .state { font-size: 11px; color: #8d8d88; }

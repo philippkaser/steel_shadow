@@ -35,7 +35,17 @@ const SEED = Number(process.env.STEEL_SEED ?? 1);
 /** Sandbox crates. Set to 0 for a bare room. */
 const PROP_COUNT = Number(process.env.STEEL_PROPS ?? 24);
 /** M1 target practice. Set to 0 for an empty room. */
-const DRONE_COUNT = Number(process.env.STEEL_DRONES ?? 3);
+/**
+ * Sentry drones. **Zero by default** — the raid is PvPvE, but the E gets in the
+ * way of testing the P.
+ *
+ * A drone that shoots you while you are trying to work out whether the netcode
+ * between two players is right is noise in the measurement, and M1's drones are
+ * good enough at their job to be a real distraction. The dev panel spawns them
+ * back live (`0 / 1 / 3 / 8`) and `STEEL_DRONES=3` restores the old default, so
+ * nothing was removed — it just stopped being on by default.
+ */
+const DRONE_COUNT = Number(process.env.STEEL_DRONES ?? 0);
 
 /**
  * Dev mode. `bun run dev` sets it; `bun run start` does not.

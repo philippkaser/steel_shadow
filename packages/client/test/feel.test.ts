@@ -16,7 +16,7 @@
 
 import { beforeEach, describe, expect, test } from "bun:test";
 import { M1_WEAPON } from "@steel/shared";
-import { CameraKick, TraumaShake, ViewmodelKick } from "../src/feel/recoil.ts";
+import { CameraKick, TraumaShake, ViewmodelKick, reloadPose } from "../src/feel/recoil.ts";
 import { feel, resetFeel } from "../src/feel/config.ts";
 
 const DT = 1 / 120;
@@ -253,10 +253,131 @@ describe("viewmodel kick", () => {
     expect(Math.abs(vm.offsetX)).toBeLessThan(Math.abs(swaying) * 0.1);
   });
 
+  /**
+   * The direction, not just the magnitude.
+   *
+   * Every sway test above this one wraps its assertion in `Math.abs`, which is
+   * how the horizontal sign stayed wrong through M1 and M2 while the suite
+   * stayed green: the gun LED the turn instead of trailing it, and "the weapon
+   * sways the wrong way" is a thing a player notices immediately and a test
+   * measuring only magnitude cannot see at all.
+   *
+   * Yaw is a rotation about +Y, so turning RIGHT decreases it.
+   */
+  test("turning right leaves the gun on the LEFT of the view — it trails", () => {
+    const vm = new ViewmodelKick();
+    for (let i = 0; i < 30; i++) vm.update(DT, 0, -0.02);
+    expect(vm.offsetX).toBeLessThan(0);
+  });
+
+  test("turning left leaves the gun on the RIGHT of the view", () => {
+    const vm = new ViewmodelKick();
+    for (let i = 0; i < 30; i++) vm.update(DT, 0, 0.02);
+    expect(vm.offsetX).toBeGreaterThan(0);
+  });
+
+  test("looking up drops the gun, looking down raises it", () => {
+    const up = new ViewmodelKick();
+    for (let i = 0; i < 30; i++) up.update(DT, 0.02, 0);
+    expect(up.offsetY).toBeLessThan(0);
+
+    const down = new ViewmodelKick();
+    for (let i = 0; i < 30; i++) down.update(DT, -0.02, 0);
+    expect(down.offsetY).toBeGreaterThan(0);
+  });
+
+  test("the gun rolls and turns INTO the sway, not against it", () => {
+    const vm = new ViewmodelKick();
+    for (let i = 0; i < 30; i++) vm.update(DT, 0, -0.02);
+    // Trailing left, so the muzzle swings back towards centre (+yaw) and the
+    // model rolls the other way. Opposite signs is the whole shape of it.
+    expect(vm.rotY).toBeGreaterThan(0);
+    expect(vm.rotZ).toBeLessThan(0);
+  });
+
+  test("sway rotation is bounded by its configured angle at full sway", () => {
+    const vm = new ViewmodelKick();
+    for (let i = 0; i < 200; i++) vm.update(DT, 0, 5);
+    const DEG = Math.PI / 180;
+    // The config says degrees AT THE LIMIT, so the limit is what it must hit —
+    // this is what stops a multiplier creeping back into the spring.
+    expect(Math.abs(vm.rotY)).toBeLessThanOrEqual(feel.view.vmSwayYawDeg * DEG + 1e-9);
+    expect(Math.abs(vm.rotZ)).toBeLessThanOrEqual(feel.view.vmSwayRollDeg * DEG + 1e-9);
+  });
+
   test("sway is clamped, so a flick does not throw the gun off screen", () => {
     const vm = new ViewmodelKick();
     for (let i = 0; i < 200; i++) vm.update(DT, 0, 5);
     expect(Math.abs(vm.offsetX)).toBeLessThanOrEqual(feel.view.vmSwayMax + 1e-9);
+  });
+});
+
+describe("the reload pose", () => {
+  const pose = () => ({ offsetY: 0, offsetZ: 0, rotX: 0, rotZ: 0 });
+
+  test("is exactly neutral at both ends", () => {
+    for (const p of [0, 1]) {
+      const r = reloadPose(p, pose());
+      expect(r.offsetY).toBe(0);
+      expect(r.offsetZ).toBe(0);
+      expect(r.rotX).toBe(0);
+      expect(r.rotZ).toBe(0);
+    }
+  });
+
+  test("the gun is all the way down through the magazine change", () => {
+    const v = feel.view;
+    // Anywhere inside the hold phase is the bottom of the dip.
+    const mid = v.reloadDownFrac + v.reloadHoldFrac * 0.5;
+    const r = reloadPose(mid, pose());
+    expect(r.offsetY).toBeCloseTo(-v.reloadDipMetres, 6);
+    expect(r.offsetZ).toBeCloseTo(v.reloadPullMetres, 6);
+  });
+
+  test("it goes down, holds, and comes back — three phases, not one dip", () => {
+    const v = feel.view;
+    const early = reloadPose(v.reloadDownFrac * 0.5, pose()).offsetY;
+    const bottom = reloadPose(v.reloadDownFrac + v.reloadHoldFrac * 0.5, pose()).offsetY;
+    const late = reloadPose(1 - (1 - v.reloadDownFrac - v.reloadHoldFrac) * 0.5, pose()).offsetY;
+    expect(bottom).toBeLessThan(early);
+    expect(late).toBeGreaterThan(bottom);
+    expect(late).toBeLessThan(0);
+  });
+
+  /**
+   * The animation is a function of PROGRESS, so it cannot drift out of step
+   * with the ammo however long the reload is. A tactical and an empty reload
+   * differ by about half a second and both have to land their return on the
+   * frame the magazine refills.
+   */
+  test("is continuous — no jump anywhere across the reload", () => {
+    let previous = reloadPose(0, pose()).offsetY;
+    for (let i = 1; i <= 200; i++) {
+      const now = reloadPose(i / 200, pose()).offsetY;
+      expect(Math.abs(now - previous)).toBeLessThan(feel.view.reloadDipMetres * 0.2);
+      previous = now;
+    }
+  });
+
+  test("survives a config whose phase fractions sum past 1", () => {
+    const v = feel.view;
+    const down = v.reloadDownFrac;
+    const hold = v.reloadHoldFrac;
+    v.reloadDownFrac = 0.8;
+    v.reloadHoldFrac = 0.8;
+    try {
+      // Degrades to "no time to return", never to a negative duration and a
+      // pose that flips inside out.
+      for (let i = 0; i <= 20; i++) {
+        const r = reloadPose(i / 20, pose());
+        expect(Number.isFinite(r.offsetY)).toBe(true);
+        expect(r.offsetY).toBeLessThanOrEqual(0);
+        expect(r.offsetY).toBeGreaterThanOrEqual(-v.reloadDipMetres - 1e-9);
+      }
+    } finally {
+      v.reloadDownFrac = down;
+      v.reloadHoldFrac = hold;
+    }
   });
 });
 

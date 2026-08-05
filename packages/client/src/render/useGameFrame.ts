@@ -23,6 +23,7 @@ import { ARCHETYPE, M1_DRONE, MOVE, STATE } from "@steel/shared";
 import type { RefObject } from "react";
 import type { Group, InstancedMesh, PerspectiveCamera } from "three";
 import { Euler, Matrix4, Quaternion, Vector3 } from "three";
+import { feel } from "../feel/config.ts";
 import { gameState } from "../game/state.ts";
 import { renderFrame } from "./post/active.ts";
 
@@ -275,18 +276,14 @@ const offsetForward = new Matrix4().makeTranslation(0, 0, -0.35);
 function updateViewmodel(group: Group | null, camera: { quaternion: Quaternion; position: Vector3 }): void {
   if (group === null) return;
   const kick = gameState.viewmodel;
-  vmOffset.set(BASE_VM_X + kick.offsetX, BASE_VM_Y + kick.offsetY, BASE_VM_Z + kick.offsetZ);
+  const v = feel.view;
+  vmOffset.set(v.vmRestX + kick.offsetX, v.vmRestY + kick.offsetY, v.vmRestZ + kick.offsetZ);
   vmOffset.applyQuaternion(camera.quaternion);
   group.position.copy(camera.position).add(vmOffset);
   vmEuler.set(kick.rotX, kick.rotY, kick.rotZ, "YXZ");
   vmQuat.setFromEuler(vmEuler);
   group.quaternion.copy(camera.quaternion).multiply(vmQuat);
 }
-
-/** Resting viewmodel offset from the eye, view space. A feel number in waiting. */
-const BASE_VM_X = 0.16;
-const BASE_VM_Y = -0.14;
-const BASE_VM_Z = -0.34;
 
 const vmOffset = new Vector3();
 const vmEuler = new Euler(0, 0, 0, "YXZ");
