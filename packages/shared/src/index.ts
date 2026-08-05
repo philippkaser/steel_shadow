@@ -22,3 +22,6 @@ export * from "./map/devroom.ts";
 export * from "./map/registry.ts";
 export * from "./config/registry.ts";
 export * from "./config/content.ts";
+export * from "./art/palette.ts";
+export * from "./art/budget.ts";
+export * from "./art/grade.ts";
