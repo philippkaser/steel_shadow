@@ -335,7 +335,8 @@ export class Prediction {
           predictedWeapon.ammoMag !== block.ammoMag ||
           predictedWeapon.ammoReserve !== block.ammoReserve ||
           predictedWeapon.fireCreditQ8 !== block.fireCreditQ8 ||
-          predictedWeapon.shotIndex !== block.shotIndex;
+          predictedWeapon.shotIndex !== block.shotIndex ||
+          predictedWeapon.shotSeq !== block.shotSeq;
         if (ammoDiverged) this.stats.ammoCorrections++;
       }
     } else {
@@ -440,6 +441,10 @@ export class Prediction {
     // diverge again, and correct again, forever.
     this.weapon.fireCreditQ8 = block.fireCreditQ8;
     this.weapon.shotIndex = block.shotIndex;
+    // And the monotonic counter, which keys the random cone: a client replaying
+    // from a different `shotSeq` draws its tracer down a different line from
+    // the one the server resolved the hit along.
+    this.weapon.shotSeq = block.shotSeq;
   }
 
   /** Decay the visual correction offset. Called once per rendered frame. */

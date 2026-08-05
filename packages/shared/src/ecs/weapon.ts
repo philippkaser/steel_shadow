@@ -16,6 +16,7 @@ export function readWeapon(eid: number, out: WeaponState): WeaponState {
   out.ammoReserve = WeaponSlot.ammoReserve[eid]!;
   out.fireCreditQ8 = WeaponSlot.fireCreditQ8[eid]!;
   out.shotIndex = WeaponSlot.shotIndex[eid]!;
+  out.shotSeq = WeaponSlot.shotSeq[eid]!;
   out.lastFireTick = WeaponSlot.lastFireTick[eid]!;
   out.reloadEndTick = WeaponSlot.reloadEndTick[eid]!;
   out.bloom = WeaponSlot.bloom[eid]!;
@@ -30,6 +31,7 @@ export function writeWeapon(eid: number, src: WeaponState): void {
   WeaponSlot.ammoReserve[eid] = src.ammoReserve;
   WeaponSlot.fireCreditQ8[eid] = src.fireCreditQ8;
   WeaponSlot.shotIndex[eid] = src.shotIndex;
+  WeaponSlot.shotSeq[eid] = src.shotSeq;
   WeaponSlot.lastFireTick[eid] = src.lastFireTick;
   WeaponSlot.reloadEndTick[eid] = src.reloadEndTick;
   WeaponSlot.bloom[eid] = src.bloom;

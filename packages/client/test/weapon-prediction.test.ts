@@ -22,6 +22,7 @@ import {
   createFiredShot,
   createWeaponState,
   createWeaponStepResult,
+  equipWeapon,
   dequantizeMoveAxis,
   dequantizePitch,
   dequantizeYaw,
@@ -70,9 +71,11 @@ class AuthoritativeSim {
 
   constructor() {
     this.char.yaw = SPAWN.yaw;
-    this.weapon.ammoMag = M1_WEAPON.magazine;
-    this.weapon.ammoReserve = M1_WEAPON.reserve;
-    this.weapon.fireCreditQ8 = M1_WEAPON.fireIntervalQ8;
+    // Through `equipWeapon`, not by assigning the fields — that is the whole
+    // point of §17.1. A test that builds weapon state by hand is a second equip
+    // path, and the first time there were two of those they disagreed about one
+    // integer and put every firing player in a permanent correction loop.
+    equipWeapon(this.weapon, M1_WEAPON, SEED);
   }
 
   apply(tick: number, c: WireCommand): void {
@@ -118,6 +121,7 @@ class AuthoritativeSim {
       ammoReserve: this.weapon.ammoReserve,
       fireCreditQ8: this.weapon.fireCreditQ8,
       shotIndex: this.weapon.shotIndex,
+      shotSeq: this.weapon.shotSeq,
       devFlags: 0,
     };
   }

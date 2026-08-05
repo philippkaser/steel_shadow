@@ -183,7 +183,7 @@ const stations: MapStation[] = [
     y: 0.05,
     z: 0,
     yaw: HALF_PI,
-    note: "Crate bay. Shove with E, or walk into them.",
+    note: "Crate bay. Walk into a crate and it yields; lean on it and it keeps going.",
   },
   {
     name: "netcode",

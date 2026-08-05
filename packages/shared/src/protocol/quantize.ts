@@ -82,14 +82,6 @@ export function dequantizeMoveAxis(q: number): number {
   return clamp(q / 127, -1, 1);
 }
 
-/** Normalised scalar: u8 over 0…1 → 1/255. */
-export function quantizeUnit(v: number): number {
-  return Math.round(clamp(v, 0, 1) * 255);
-}
-export function dequantizeUnit(q: number): number {
-  return q / 255;
-}
-
 /** Sub-tick offset: u8 over 0…TICK_MS → 0.13 ms. See architecture.md §3. */
 export function quantizeSubtick(ms: number): number {
   return Math.round((clamp(ms, 0, TICK_MS) / TICK_MS) * 255);

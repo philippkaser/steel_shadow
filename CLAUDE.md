@@ -14,7 +14,7 @@ event, hit feedback, and a `leva` feel lab that writes authoritative numbers
 through to the server. Plus a **dev room** — a second map with a 90 m range, a
 spray wall, a movement gym, a crate bay and a netcode bay, hot-swappable in
 place from an in-game dev panel that `bun run dev` turns on by itself.
-339 tests. No art — that is M2.
+357 tests. No art — that is M2.
 
 **M1 is not finished.** The brief says "don't leave it until I say the gun feels
 right", and the gun cannot be judged without **audio** and a **viewmodel**,
@@ -132,6 +132,19 @@ These are the ones that get violated by accident. Several should be CI checks
 - Recoil is two independent systems: camera kick (returns to ~70%) and viewmodel
   kick (faster, more travel).
 - Spray patterns are deterministic and seeded per weapon. Random cone sits on top.
+- **A derived random value must be keyed on something MONOTONIC.** The cone was
+  `hash32(seed, shotIndex)` and `shotIndex` resets every burst, so every burst
+  drew the identical sequence and the first round was always thrown the same
+  way. A repeating "random" offset is a per-player aiming bias.
+- **A decay that races its own accumulation is a system that does nothing.**
+  Bloom decayed every tick, so the config had to satisfy
+  `bloomPerShot × shotsPerSecond > decayPerSec` — and it did not, by a small
+  margin, so bloom sat at zero while reading as a tuned feature. Decay only
+  while the thing is not accumulating, and assert the cap is reachable.
+- **The AI must pay for its reactions in the same currency the player does.** A
+  drone whose facing is assigned rather than slewed can acquire and fire in one
+  tick from any angle. Turn rates, an aim-tolerance gate on the trigger, and
+  being destabilised by hits are what make an enemy readable.
 - Camera shake is a trauma model: `shake = trauma²`, linear decay, sources add.
   Never drive a sine directly.
 

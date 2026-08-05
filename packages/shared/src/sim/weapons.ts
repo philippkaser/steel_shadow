@@ -63,6 +63,23 @@ export interface WeaponState {
   fireCreditQ8: number;
   /** Index into the spray pattern. Reset by a long enough pause. */
   shotIndex: number;
+  /**
+   * Rounds this weapon has fired, ever. Wraps at 65536. NEVER reset.
+   *
+   * The random cone is derived from this and not from `shotIndex`, and the
+   * difference is the whole of a bug that read as "the gun does not shoot where
+   * the crosshair is". `shotIndex` returns to 0 after every pause, so
+   * `hash32(seed, shotIndex)` produced the SAME cone sequence for every burst
+   * of the raid — the first round of every burst landed up to a full cone
+   * off-centre, in the same direction, all match. That is not randomness, it is
+   * a fixed per-player bias, and it is exactly the thing a player would call
+   * broken aim.
+   *
+   * It has to be command-stream derived (so the two sides agree) and monotonic
+   * (so it does not repeat), which is why it is a counter and not the tick —
+   * the client's tick and the server's tick are different numbers.
+   */
+  shotSeq: number;
   lastFireTick: number;
   /** 0 when not reloading. */
   reloadEndTick: number;
@@ -89,6 +106,7 @@ export function createWeaponState(configId = 0, seed = 0): WeaponState {
     ammoReserve: 0,
     fireCreditQ8: 0,
     shotIndex: 0,
+    shotSeq: 0,
     lastFireTick: -1000,
     reloadEndTick: 0,
     bloom: 0,
@@ -123,6 +141,7 @@ export function equipWeapon(s: WeaponState, cfg: WeaponConfig, seed: number): We
   s.ammoReserve = cfg.reserve;
   s.fireCreditQ8 = cfg.fireIntervalQ8;
   s.shotIndex = 0;
+  s.shotSeq = 0;
   s.lastFireTick = -1000;
   s.reloadEndTick = 0;
   s.bloom = 0;
@@ -136,6 +155,7 @@ export function copyWeaponState(src: WeaponState, dst: WeaponState): WeaponState
   dst.ammoReserve = src.ammoReserve;
   dst.fireCreditQ8 = src.fireCreditQ8;
   dst.shotIndex = src.shotIndex;
+  dst.shotSeq = src.shotSeq;
   dst.lastFireTick = src.lastFireTick;
   dst.reloadEndTick = src.reloadEndTick;
   dst.bloom = src.bloom;
@@ -230,19 +250,24 @@ export function sprayOffset(cfg: WeaponConfig, shotIndex: number): readonly [num
  *
  * Derived, not drawn: it has to come out identical on the client that predicts
  * the tracer and the server that resolves the hit, and passing it on the wire
- * would be four bytes per shot for something both sides can compute. Two
- * independent hashes give a square distribution; rejecting the corners would
- * cost a loop, so the radius is taken from a third hash and the angle from the
- * first two — a disc, uniform by area.
+ * would be four bytes per shot for something both sides can compute.
+ *
+ * Keyed on `shotSeq` — the MONOTONIC counter — and not on `shotIndex`. Keying
+ * it on the spray index made the cone a fixed function of "which round of the
+ * burst this is", so every burst in the raid drew the identical sequence and
+ * the first round was always thrown the same way. See `WeaponState.shotSeq`.
+ *
+ * Two hashes: one for the radius, one for the angle. `sqrt` on the radius makes
+ * it uniform by area, otherwise shots crowd the centre.
  */
 export function coneOffset(
   seed: number,
-  shotIndex: number,
+  shotSeq: number,
   cone: number,
   out: [number, number],
 ): [number, number] {
-  const h1 = hash32(seed, shotIndex, 0x51ed);
-  const h2 = hash32(seed, shotIndex, 0x9e37);
+  const h1 = hash32(seed, shotSeq, 0x51ed);
+  const h2 = hash32(seed, shotSeq, 0x9e37);
   // Uniform by area: sqrt of a uniform radius, otherwise shots crowd the centre.
   const r = cone * Math.sqrt((h1 >>> 8) / 16777216);
   const theta = ((h2 >>> 8) / 16777216) * 6.283185307179586;
@@ -296,13 +321,7 @@ export function stepWeapon(
     result.reloadPhase = RELOAD_PHASE.Finish;
   }
 
-  // 2. Bloom decays whether or not anything else happens this tick.
-  if (s.bloom > 0) {
-    s.bloom -= cfg.cone.decayPerSec * TICK_DT;
-    if (s.bloom < 0) s.bloom = 0;
-  }
-
-  // 3. The spray pattern resets after a long enough pause. This is the entire
+  // 2. The spray pattern resets after a long enough pause. This is the entire
   //    reason burst discipline is a skill, so it is a config number.
   if (s.shotIndex !== 0 && tick - s.lastFireTick > cfg.sprayResetTicks) {
     s.shotIndex = 0;
@@ -312,19 +331,19 @@ export function stepWeapon(
   const reloadPressed =
     (buttons & (1 << BUTTON.Reload)) !== 0 && (prevButtons & (1 << BUTTON.Reload)) === 0;
 
-  // 4. Reload requests. Edge-triggered, so holding R does not restart it every
+  // 3. Reload requests. Edge-triggered, so holding R does not restart it every
   //    tick, and refused when there is nothing to gain.
   if (!reloading && reloadPressed && s.ammoMag < cfg.magazine && s.ammoReserve > 0) {
     s.reloadEndTick = tick + reloadTicks(cfg, s.ammoMag);
     result.reloadPhase = RELOAD_PHASE.Start;
     // Fire credit is NOT reset: a reload interrupted by nothing still leaves the
     // weapon ready the instant it finishes, which is what players expect.
-    return finishStep(s, cfg, result);
+    return finishStep(s, cfg, tick, result);
   }
 
-  if (isReloading(s, tick)) return finishStep(s, cfg, result);
+  if (isReloading(s, tick)) return finishStep(s, cfg, tick, result);
 
-  // 5. Fire.
+  // 4. Fire.
   const auto = cfg.fireMode === FireMode.Auto;
   const held = (buttons & (1 << BUTTON.Fire)) !== 0;
   const pressed = held && (prevButtons & (1 << BUTTON.Fire)) === 0;
@@ -341,10 +360,10 @@ export function stepWeapon(
       s.reloadEndTick = tick + reloadTicks(cfg, 0);
       result.reloadPhase = RELOAD_PHASE.Start;
     }
-    return finishStep(s, cfg, result);
+    return finishStep(s, cfg, tick, result);
   }
 
-  if (!wantsFire) return finishStep(s, cfg, result);
+  if (!wantsFire) return finishStep(s, cfg, tick, result);
 
   const speed = Math.sqrt(char.vx * char.vx + char.vz * char.vz);
 
@@ -360,7 +379,7 @@ export function stepWeapon(
 
     const cone = currentCone(cfg, s, char.flags, speed);
     const [sprayYaw, sprayPitch] = sprayOffset(cfg, shotIndex);
-    const [coneYaw, conePitch] = coneOffset(s.seed, shotIndex, cone, coneScratch);
+    const [coneYaw, conePitch] = coneOffset(s.seed, s.shotSeq, cone, coneScratch);
 
     let pitch = cmd.pitch + sprayPitch + conePitch;
     if (pitch > 1.5707963267948966) pitch = 1.5707963267948966;
@@ -378,6 +397,7 @@ export function stepWeapon(
 
     s.ammoMag--;
     s.shotIndex++;
+    s.shotSeq = (s.shotSeq + 1) & 0xffff;
     s.lastFireTick = tick;
     s.fireCreditQ8 -= cfg.fireIntervalQ8;
     s.bloom += cfg.cone.bloomPerShot;
@@ -387,7 +407,7 @@ export function stepWeapon(
   }
 
   result.shotCount = fired;
-  return finishStep(s, cfg, result);
+  return finishStep(s, cfg, tick, result);
 }
 
 /**
@@ -414,17 +434,37 @@ function subtickFor(
 }
 
 /**
- * Never bank more than one shot's worth of credit.
+ * Close the tick: cool the cone, and never bank more than one shot of credit.
  *
- * Without this a weapon idle for two seconds would fire its first four rounds
- * on consecutive ticks. During sustained fire the loop above has already left
- * credit below the interval, so this is a no-op exactly when it should be.
+ * **Bloom decays only while the weapon is not firing**, and that is a
+ * correction, not a preference. Decaying every tick puts the cooling rate in a
+ * race against the heating rate, and at 680 RPM — 11.3 shots per second — the
+ * config then has to satisfy `bloomPerShot × 11.3 > decayPerSec` or bloom never
+ * accumulates at all. Both the original numbers and the first pass of the
+ * retune failed that inequality by a small margin, so the whole bloom system
+ * did nothing in either, silently, while reading as a tuned feature in the feel
+ * lab. A gun does not cool down while you are holding the trigger.
+ *
+ * The credit clamp stops a weapon idle for two seconds firing its first four
+ * rounds on consecutive ticks. During sustained fire the loop above has already
+ * left credit below the interval, so it is a no-op exactly when it should be.
  */
 function finishStep(
   s: WeaponState,
   cfg: WeaponConfig,
+  tick: number,
   result: WeaponStepResult,
 ): WeaponStepResult {
+  // "Not firing" is measured from the last round out of the barrel, not from
+  // this tick's shot count. At 680 RPM a round leaves every 1.6 ticks, so
+  // roughly a third of the ticks in a sustained burst produce nothing — gating
+  // on shotCount alone would cool the gun on those and reintroduce the same
+  // race in weaker form. One fire interval of silence, plus a tick of slack.
+  const intervalTicks = cfg.fireIntervalQ8 / CREDIT_PER_TICK;
+  if (tick - s.lastFireTick > intervalTicks + 1 && s.bloom > 0) {
+    s.bloom -= cfg.cone.decayPerSec * TICK_DT;
+    if (s.bloom < 0) s.bloom = 0;
+  }
   if (s.fireCreditQ8 > cfg.fireIntervalQ8) s.fireCreditQ8 = cfg.fireIntervalQ8;
   return result;
 }

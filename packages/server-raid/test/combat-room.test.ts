@@ -20,15 +20,12 @@ import {
   Health,
   M1_DRONE,
   M1_WEAPON,
-  MOVE,
   PLAYER_HEALTH,
   Position,
   RESPAWN_TICKS,
   Rotation,
   WeaponSlot,
   BinaryReader,
-  BinaryWriter,
-  MAX_PACKET_BYTES,
   MsgId,
   createDecodedEventBatch,
   eyeHeight,
@@ -525,8 +522,3 @@ describe("drones shoot back", () => {
     expect(Health.current[player]!).toBe(before);
   });
 });
-
-/** Unused, but keeps the writer import honest if the file grows. */
-void BinaryWriter;
-void MAX_PACKET_BYTES;
-void MOVE;

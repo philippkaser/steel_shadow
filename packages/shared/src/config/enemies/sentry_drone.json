@@ -4,15 +4,34 @@
   "health": 70,
   "hitbox": "drone_std",
   "hoverHeight": 1.35,
-  "speed": { "patrol": 2.1, "engage": 3.4, "accel": 9.0 },
+  "speed": { "patrol": 2.1, "engage": 3.4, "accel": 5.5 },
   "perception": { "fovDeg": 150, "rangeM": 26, "loseTargetTicks": 60 },
+  "flight": {
+    "turnRateDeg": 190,
+    "pitchRateDeg": 150,
+    "hoverStiffness": 30,
+    "hoverDamping": 5.4,
+    "bobAmplitude": 0.045,
+    "bobPerSec": 1.35
+  },
+  "stability": {
+    "aimToleranceDeg": 5.5,
+    "knockPerDamage": 0.05,
+    "knockUpFrac": 0.35,
+    "instabilityPerDamage": 0.055,
+    "recoverPerSec": 0.85,
+    "fireThreshold": 0.3,
+    "wobbleDeg": 22,
+    "spreadAddDeg": 5,
+    "breakOffAbove": 0.55
+  },
   "weapon": {
-    "damage": 9,
-    "intervalTicks": 12,
+    "damage": 7,
+    "intervalTicks": 26,
     "burst": 3,
-    "burstGapTicks": 4,
+    "burstGapTicks": 5,
     "spreadDeg": 1.8,
     "rangeM": 30,
-    "windUpTicks": 9
+    "windUpTicks": 20
   }
 }

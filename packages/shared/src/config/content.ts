@@ -12,7 +12,7 @@
  * table) are computed once here so no hot-path code ever converts units.
  */
 
-import { TICK_HZ, TICK_MS } from "../sim/constants.ts";
+import { TICK_HZ } from "../sim/constants.ts";
 import { hitboxByName, type HitboxConfig } from "../sim/hitbox.ts";
 import { RAW_ENEMIES, RAW_WEAPONS } from "./index.generated.ts";
 import { idOf } from "./registry.ts";
@@ -126,6 +126,54 @@ export interface DroneWeaponConfig {
   readonly windUpTicks: number;
 }
 
+/**
+ * How a drone flies. Every one of these is a feel number.
+ *
+ * The load-bearing one is `turnRateDeg`: a drone whose facing snaps to its
+ * target can shoot the instant it acquires you, from any angle, which is what
+ * "it reacts too fast" actually is. Making it turn first gives the player the
+ * half-second of warning a physical machine would.
+ */
+export interface DroneFlightConfig {
+  readonly turnRateRad: number;
+  readonly pitchRateRad: number;
+  /** Vertical spring towards the hover height, and its damping. */
+  readonly hoverStiffness: number;
+  readonly hoverDamping: number;
+  /** Idle bob, so a hovering drone is never perfectly still. */
+  readonly bobAmplitude: number;
+  readonly bobPerSec: number;
+}
+
+/**
+ * What being shot does to a drone.
+ *
+ * A drone that takes a burst and keeps firing through it reads as a turret with
+ * a model attached. Hits knock it off its line, and it has to recover before it
+ * can shoot again — so a player who opens first keeps the initiative, which is
+ * the whole reason to shoot first.
+ */
+export interface DroneStabilityConfig {
+  /** Radians of aim error above which it will not pull the trigger. */
+  readonly aimToleranceRad: number;
+  /** Metres per second of knockback per point of damage. */
+  readonly knockPerDamage: number;
+  /** Fraction of the knock redirected upward — a hit lifts as well as shoves. */
+  readonly knockUpFrac: number;
+  /** Instability (0..1) added per point of damage. */
+  readonly instabilityPerDamage: number;
+  /** Instability shed per second. */
+  readonly recoverPerSec: number;
+  /** Above this instability it cannot fire at all. */
+  readonly fireThreshold: number;
+  /** Radians of attitude wobble at full instability. */
+  readonly wobbleRad: number;
+  /** Extra weapon spread at full instability, radians. */
+  readonly spreadAddRad: number;
+  /** Above this instability it breaks off and backs away instead of closing. */
+  readonly breakOffAbove: number;
+}
+
 export interface EnemyConfig {
   readonly id: number;
   readonly key: string;
@@ -141,6 +189,8 @@ export interface EnemyConfig {
   readonly fovCos: number;
   readonly rangeM: number;
   readonly loseTargetTicks: number;
+  readonly flight: DroneFlightConfig;
+  readonly stability: DroneStabilityConfig;
   readonly weapon: DroneWeaponConfig;
 }
 
@@ -293,6 +343,8 @@ function parseEnemy(key: string, raw: unknown): EnemyConfig {
   const e = obj(key, raw, "root");
   const speed = obj(key, e.speed, "speed");
   const perception = obj(key, e.perception, "perception");
+  const flight = obj(key, e.flight, "flight");
+  const stability = obj(key, e.stability, "stability");
   const weapon = obj(key, e.weapon, "weapon");
 
   const fovDeg = num(key, perception.fovDeg, "perception.fovDeg", 1, 360);
@@ -312,6 +364,32 @@ function parseEnemy(key: string, raw: unknown): EnemyConfig {
     fovCos: Math.cos((fovDeg * 0.5) * DEG_TO_RAD),
     rangeM: num(key, perception.rangeM, "perception.rangeM", 0, 512),
     loseTargetTicks: num(key, perception.loseTargetTicks, "perception.loseTargetTicks", 0, 65535),
+    flight: {
+      turnRateRad: num(key, flight.turnRateDeg, "flight.turnRateDeg", 1, 3600) * DEG_TO_RAD,
+      pitchRateRad: num(key, flight.pitchRateDeg, "flight.pitchRateDeg", 1, 3600) * DEG_TO_RAD,
+      hoverStiffness: num(key, flight.hoverStiffness, "flight.hoverStiffness", 0, 512),
+      hoverDamping: num(key, flight.hoverDamping, "flight.hoverDamping", 0, 512),
+      bobAmplitude: num(key, flight.bobAmplitude, "flight.bobAmplitude", 0, 4),
+      bobPerSec: num(key, flight.bobPerSec, "flight.bobPerSec", 0, 32),
+    },
+    stability: {
+      aimToleranceRad:
+        num(key, stability.aimToleranceDeg, "stability.aimToleranceDeg", 0, 180) * DEG_TO_RAD,
+      knockPerDamage: num(key, stability.knockPerDamage, "stability.knockPerDamage", 0, 16),
+      knockUpFrac: num(key, stability.knockUpFrac, "stability.knockUpFrac", 0, 4),
+      instabilityPerDamage: num(
+        key,
+        stability.instabilityPerDamage,
+        "stability.instabilityPerDamage",
+        0,
+        4,
+      ),
+      recoverPerSec: num(key, stability.recoverPerSec, "stability.recoverPerSec", 0.01, 64),
+      fireThreshold: num(key, stability.fireThreshold, "stability.fireThreshold", 0, 4),
+      wobbleRad: num(key, stability.wobbleDeg, "stability.wobbleDeg", 0, 180) * DEG_TO_RAD,
+      spreadAddRad: num(key, stability.spreadAddDeg, "stability.spreadAddDeg", 0, 180) * DEG_TO_RAD,
+      breakOffAbove: num(key, stability.breakOffAbove, "stability.breakOffAbove", 0, 4),
+    },
     weapon: {
       damage: num(key, weapon.damage, "weapon.damage", 0, 255),
       intervalTicks: num(key, weapon.intervalTicks, "weapon.intervalTicks", 1, 65535),
@@ -397,11 +475,6 @@ export function damageAtRange(cfg: WeaponConfig, distanceM: number): number {
 /** Reload duration for the current magazine — empty reloads are slower. */
 export function reloadTicks(cfg: WeaponConfig, ammoInMag: number): number {
   return ammoInMag > 0 ? cfg.reloadTacticalTicks : cfg.reloadEmptyTicks;
-}
-
-/** Milliseconds, for anything that reports in time rather than ticks. */
-export function ticksToMs(ticks: number): number {
-  return ticks * TICK_MS;
 }
 
 /**

@@ -47,6 +47,20 @@ export interface RemoteRenderState {
   team: number;
   name: string;
   archetype: number;
+  /**
+   * Velocity of the two samples being interpolated between, m/s.
+   *
+   * NOT replicated — see the M0 deviation in CLAUDE.md, where sending velocity
+   * for remotes was measured at ~30% of the snapshot budget for something
+   * snapshot interpolation never reads. This is derived from the pair of
+   * positions the interpolator already holds, so it costs nothing on the wire
+   * and it exists for one job: letting the render layer bank a drone into its
+   * turn. A view effect, computed from replicated data, exactly like camera
+   * kick — never fed back into anything the sim reads.
+   */
+  vx: number;
+  vy: number;
+  vz: number;
   /** True while the entity has a sample at the current render time. */
   visible: boolean;
 }
@@ -188,6 +202,9 @@ export class Interpolator {
           team: 0,
           name: "",
           archetype: 0,
+          vx: 0,
+          vy: 0,
+          vz: 0,
           visible: false,
         };
         this.remotes.set(eid, out);
@@ -203,6 +220,12 @@ export class Interpolator {
       out.x = ax + (bx - ax) * alpha;
       out.y = ay + (by - ay) * alpha;
       out.z = az + (bz - az) * alpha;
+      // Straight from the pair being blended: `span` ticks apart, so this is
+      // exact for the segment rather than a smoothed estimate.
+      const perSec = span > 0 ? TICK_HZ / span : 0;
+      out.vx = (bx - ax) * perSec;
+      out.vy = (by - ay) * perSec;
+      out.vz = (bz - az) * perSec;
       out.yaw = lerpAngle(dequantizeYaw(sa.qYaw), dequantizeYaw(sb.qYaw), alpha);
       out.pitch = lerpAngle(dequantizePitch(sa.qPitch), dequantizePitch(sb.qPitch), alpha);
       out.health = sb.health;

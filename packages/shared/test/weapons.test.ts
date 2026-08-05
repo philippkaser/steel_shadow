@@ -226,6 +226,32 @@ describe("spray and cone", () => {
     expect(currentCone(cfg, s, 0, 0)).toBeGreaterThan(still);
   });
 
+  test("sustained fire actually reaches the bloom cap", () => {
+    // The bug this guards is a whole SYSTEM being inert without anyone
+    // noticing. Bloom used to decay every tick, which put the cooling rate in a
+    // race against the heating rate — and at 680 RPM the config lost that race
+    // by a small margin, so bloom sat at zero for the entire life of the
+    // weapon while reading as a tuned feature in the feel lab.
+    const s = fresh();
+    s.ammoMag = 10_000;
+    run(s, 60, 1 << BUTTON.Fire);
+    expect(s.bloom).toBeCloseTo(cfg.cone.bloomMax, 6);
+  });
+
+  test("a gun does not cool down while the trigger is held", () => {
+    // Bloom must rise monotonically through a burst. At 680 RPM a round leaves
+    // every 1.6 ticks, so a third of the ticks in a sustained burst fire
+    // nothing — if any of those cooled the gun this walks backwards.
+    const s = fresh();
+    s.ammoMag = 10_000;
+    let last = 0;
+    for (let t = 1; t <= 40; t++) {
+      run(s, 1, 1 << BUTTON.Fire, t);
+      expect(s.bloom).toBeGreaterThanOrEqual(last);
+      last = s.bloom;
+    }
+  });
+
   test("bloom accumulates while firing and decays while not", () => {
     const s = fresh();
     s.ammoMag = 10_000;
@@ -244,6 +270,37 @@ describe("spray and cone", () => {
     expect(s.bloom).toBeLessThanOrEqual(cfg.cone.bloomMax);
   });
 
+  test("the cone does NOT repeat itself every burst", () => {
+    // The bug this guards: the cone used to be keyed on `shotIndex`, which
+    // resets to 0 after every pause. So every burst in the raid drew the
+    // identical cone sequence, and the first round of each was thrown the same
+    // way, by the same amount, all match. At the old 2.4° hip cone that was up
+    // to a metre off the crosshair at 25 m — every single time you opened fire.
+    // It is not randomness if it repeats; it is a per-player aiming bias.
+    const s = fresh();
+    const firstRounds: string[] = [];
+    for (let burst = 0; burst < 6; burst++) {
+      const start = 1 + burst * 100;
+      const shots = run(s, 4, 1 << BUTTON.Fire, start);
+      run(s, cfg.sprayResetTicks + 4, 0, start + 4); // long enough to reset the spray
+      expect(shots.length).toBeGreaterThan(0);
+      // The spray index HAS reset — that part is deliberate and stays.
+      expect(shots[0]!.shot.shotIndex).toBe(0);
+      firstRounds.push(`${shots[0]!.shot.dirX},${shots[0]!.shot.dirY}`);
+    }
+    expect(new Set(firstRounds).size).toBe(firstRounds.length);
+  });
+
+  test("the monotonic counter survives a magazine and does not reset with the spray", () => {
+    const s = fresh();
+    run(s, 40, 1 << BUTTON.Fire);
+    const afterBurst = s.shotSeq;
+    expect(afterBurst).toBeGreaterThan(0);
+    run(s, cfg.sprayResetTicks + 4, 0, 100);
+    expect(s.shotIndex).toBe(0); // spray reset
+    expect(s.shotSeq).toBe(afterBurst); // counter did not
+  });
+
   test("the spray index resets after a long enough pause", () => {
     const s = fresh();
     s.ammoMag = 10_000;
@@ -251,6 +308,67 @@ describe("spray and cone", () => {
     expect(s.shotIndex).toBeGreaterThan(0);
     run(s, cfg.sprayResetTicks + 2, 0, 100);
     expect(s.shotIndex).toBe(0);
+  });
+});
+
+describe("where the rounds actually land", () => {
+  /**
+   * The spray pattern is learnable — you pull down against it — so the honest
+   * measure of "how accurate is this gun" is the residual AFTER perfect
+   * compensation, which is the random cone alone. These are the numbers the
+   * weapon was tuned against; a retune that breaks them is a design change and
+   * should have to say so.
+   *
+   * Reference widths: a torso is ~0.5 m across, a head ~0.27 m.
+   */
+  function residualM(distance: number, ads: boolean, shots: number, samples = 200): number {
+    const flags = STATE.Grounded | (ads ? STATE.Ads : 0);
+    const out: [number, number] = [0, 0];
+    let sum = 0;
+    for (let sample = 0; sample < samples; sample++) {
+      const s = fresh(1234 + sample * 977);
+      for (let i = 0; i < shots; i++) {
+        const cone = currentCone(cfg, s, flags, 0);
+        coneOffset(s.seed, i, cone, out);
+        if (i === shots - 1) sum += Math.hypot(Math.tan(out[0]), Math.tan(out[1])) * distance;
+        s.bloom = Math.min(cfg.cone.bloomMax, s.bloom + cfg.cone.bloomPerShot);
+      }
+    }
+    return sum / samples;
+  }
+
+  test("an aimed first round goes where the crosshair is", () => {
+    // Inside a head at 25 m, and near-exact at 10 m. This is the property the
+    // monotonic-counter fix restored: it used to be a fixed per-player offset
+    // of up to a metre at this range, identical on every burst of the match.
+    expect(residualM(10, true, 1)).toBeLessThan(0.02);
+    expect(residualM(25, true, 1)).toBeLessThan(0.05);
+  });
+
+  test("an aimed eight-round burst stays on a torso at 25 m", () => {
+    expect(residualM(25, true, 8)).toBeLessThan(0.25);
+  });
+
+  test("sustained aimed fire stops being reliable, which is the point", () => {
+    // Half a torso by round 30: suppression, not a kill. If this ever drops
+    // below a torso width the weapon has no reason to be burst-fired.
+    expect(residualM(25, true, 30)).toBeGreaterThan(0.25);
+  });
+
+  test("hip fire is a close-range tool and says so at range", () => {
+    // On a torso at 10 m, off one at 25 m. That gap IS the ADS button.
+    expect(residualM(10, false, 1)).toBeLessThan(0.25);
+    expect(residualM(25, false, 1)).toBeGreaterThan(0.35);
+    expect(residualM(25, false, 1)).toBeGreaterThan(residualM(25, true, 1) * 10);
+  });
+
+  test("the spray climb is compensatable, not a coin toss", () => {
+    // Monotonic for the first third: the climb has to be learnable before the
+    // horizontal wander starts, or there is nothing to learn.
+    const climb = cfg.spray.map((p) => p[1]);
+    for (let i = 1; i < 8; i++) expect(climb[i]!).toBeGreaterThan(climb[i - 1]!);
+    // And bounded: 2.55° is 1.1 m at 25 m, which a player can pull through.
+    expect(Math.max(...climb) * (180 / Math.PI)).toBeLessThan(3);
   });
 });
 

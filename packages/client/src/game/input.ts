@@ -220,7 +220,6 @@ export class InputSampler {
     if (this.down.has("Space")) buttons |= 1 << BUTTON.Jump;
     if (this.down.has("ControlLeft") || this.down.has("KeyC")) buttons |= 1 << BUTTON.Crouch;
     if (this.down.has("ShiftLeft")) buttons |= 1 << BUTTON.Sprint;
-    if (this.down.has("KeyE")) buttons |= 1 << BUTTON.Interact;
 
     let subtick = 0;
     if (this.firePressedAtMs >= 0) {

@@ -150,26 +150,6 @@ export class PhysicsWorld {
   }
 
   /**
-   * Shove a prop at a world-space point. Off-centre hits produce torque, which
-   * is the difference between a crate sliding and a crate tumbling — and the
-   * whole reason a physics sandbox is interesting to poke at.
-   */
-  applyImpulseAtPoint(
-    eid: number,
-    ix: number,
-    iy: number,
-    iz: number,
-    px: number,
-    py: number,
-    pz: number,
-  ): void {
-    const prop = this.props.get(eid);
-    if (prop === undefined) return;
-    prop.body.wakeUp();
-    prop.body.applyImpulseAtPoint({ x: ix, y: iy, z: iz }, { x: px, y: py, z: pz }, true);
-  }
-
-  /**
    * Push a prop towards a target speed along a direction, rather than adding a
    * fixed impulse. This is what "leaning on a crate" is: it accelerates until
    * it is moving with you and then stops gaining speed, instead of being

@@ -36,6 +36,25 @@ export const MAX_DRONES = 24;
 /** Hard cap on rendered dev-room targets. The dev room defines 11. */
 export const MAX_TARGETS = 32;
 
+/** How far a dead drone tips over. */
+const DEAD_ROLL = 1.1;
+/**
+ * Drone attitude, view only.
+ *
+ * Banking is what separates "a hovering machine" from "a sphere sliding along a
+ * rail", and it is free: the roll is derived from the interpolated velocity the
+ * render layer already has. The pitch is scaled down because the drone aims
+ * with a gun that is not modelled — nosing fully onto a target at 3 m reads as
+ * a faceplant rather than as aiming.
+ */
+const DRONE_BANK_PER_MPS = 0.11;
+const DRONE_BANK_MAX = 0.42;
+const DRONE_PITCH_VISUAL = 0.55;
+
+function clamp(v: number, lo: number, hi: number): number {
+  return v < lo ? lo : v > hi ? hi : v;
+}
+
 /** Drone body size, from the enemy config's hitbox reference height. */
 export const DRONE_HEIGHT = M1_DRONE.hitbox.referenceHeight;
 
@@ -130,14 +149,28 @@ export function useGameFrame(
       if (r.archetype === ARCHETYPE.Drone) {
         if (d >= MAX_DRONES) continue;
         const dead = r.health === 0;
-        position.set(r.x, r.y + DRONE_HEIGHT * 0.42, r.z);
-        euler.set(0, r.yaw, dead ? 1.1 : 0, "YXZ");
+        // Pitch is drawn, not discarded. The server has been replicating it
+        // since M1 and this used to pass a hard 0 for the X euler — two bytes a
+        // tick a drone, paid for and thrown away, and a drone that noses down
+        // at you is most of what says it has noticed you.
+        //
+        // Roll is a pure VIEW effect: a hovering machine banks into its
+        // acceleration, and the amount is derived from the velocity the
+        // interpolator already has between its two samples. Nothing about it
+        // goes on the wire and nothing reads it back.
+        const bank = dead
+          ? DEAD_ROLL
+          : clamp(
+              (-r.vx * Math.cos(r.yaw) + r.vz * Math.sin(r.yaw)) * DRONE_BANK_PER_MPS,
+              -DRONE_BANK_MAX,
+              DRONE_BANK_MAX,
+            );
+        euler.set(dead ? 0 : r.pitch * DRONE_PITCH_VISUAL, r.yaw, bank, "YXZ");
         quaternion.setFromEuler(euler);
-        matrix.compose(position, quaternion, scale.set(1, 1, 1));
+        matrix.compose(position.set(r.x, r.y + DRONE_HEIGHT * 0.42, r.z), quaternion, scale.set(1, 1, 1));
         droneMesh.setMatrixAt(d, matrix);
 
-        position.set(r.x, r.y + DRONE_HEIGHT * 0.55, r.z);
-        matrix.compose(position, quaternion, scale.set(1, 1, 1));
+        matrix.compose(position.set(r.x, r.y + DRONE_HEIGHT * 0.55, r.z), quaternion, scale.set(1, 1, 1));
         coreMesh.setMatrixAt(d, matrix);
         d++;
         continue;

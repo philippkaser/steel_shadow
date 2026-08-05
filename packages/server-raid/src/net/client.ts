@@ -99,12 +99,8 @@ export class ClientConn {
   /** Consecutive ticks with no command available. Reset by every real command. */
   starvedTicks = 0;
 
-  /** Previous tick's buttons, so presses can be edge-triggered. */
-  lastButtons = 0;
-
   /** Set by `advance()`; read by the room's tick. */
   stepKind: StepKind = StepKind.Neutral;
-  stepCommand: QueuedCommand | null = null;
   /**
    * Commands to run this tick, in order. Usually exactly one. More than one
    * means the client ran ahead and we are catching up without losing input.
@@ -188,12 +184,10 @@ export class ClientConn {
       }
       this.starvedTicks = 0;
       this.stepKind = StepKind.Apply;
-      this.stepCommand = this.stepCommands[this.stepCommands.length - 1] ?? null;
       return;
     }
 
     this.starvedTicks++;
-    this.stepCommand = null;
 
     if (this.lastCommand === null) {
       // Never heard from them: they just joined and prediction has not started,
@@ -208,8 +202,7 @@ export class ClientConn {
     // Sustained silence. Simulate with their last intent, fire masked off so a
     // dead connection can never burn ammo.
     this.stepKind = StepKind.Neutral;
-    this.stepCommand = { ...this.lastCommand, buttons: this.lastCommand.buttons & ~(1 << 0) };
-    this.stepCommands.push(this.stepCommand);
+    this.stepCommands.push({ ...this.lastCommand, buttons: this.lastCommand.buttons & ~(1 << 0) });
   }
 
   /**
@@ -240,9 +233,7 @@ export class ClientConn {
     this.lastAckedServerTick = 0;
     this.lastCommand = null;
     this.starvedTicks = 0;
-    this.lastButtons = 0;
     this.stepCommands.length = 0;
-    this.stepCommand = null;
     this.stepKind = StepKind.Neutral;
     this.snapshotHistory.clear();
     this.events.reset();

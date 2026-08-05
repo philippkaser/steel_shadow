@@ -232,6 +232,7 @@ export function buildAndSendSnapshots(room: Room): void {
     localBlock.ammoReserve = WeaponSlot.ammoReserve[eid]!;
     localBlock.fireCreditQ8 = WeaponSlot.fireCreditQ8[eid]!;
     localBlock.shotIndex = WeaponSlot.shotIndex[eid]!;
+    localBlock.shotSeq = WeaponSlot.shotSeq[eid]!;
     localBlock.devFlags = client.devFlags;
     writeLocalBlock(w, localBlock);
 

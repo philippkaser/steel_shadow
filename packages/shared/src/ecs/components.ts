@@ -71,6 +71,8 @@ export const WeaponSlot = defineComponent({
   fireCreditQ8: Types.ui16,
   /** Drives the deterministic spray pattern. */
   shotIndex: Types.ui16,
+  /** Monotonic rounds-fired counter; keys the random cone. See sim/weapons.ts. */
+  shotSeq: Types.ui16,
   lastFireTick: Types.i32,
   reloadEndTick: Types.ui32,
   /** Accumulated random-cone bloom, radians. */
@@ -127,8 +129,6 @@ export const PatrolRoute = defineComponent({
   waitUntilTick: Types.ui32,
 });
 
-export const PhysicsHandle = defineComponent({ body: Types.ui32, collider: Types.ui32 });
-
 export const LootTable = defineComponent({
   tableId: Types.ui16,
   seed: Types.ui32,
@@ -141,18 +141,6 @@ export const LootTable = defineComponent({
 
 /** Index into a plain JS array of Object3D. `shared` never sees the Object3D. */
 export const RenderRef = defineComponent({ index: Types.ui32 });
-
-/** Feeds the interpolation buffer. Ring of 4 samples. */
-export const InterpBuffer = defineComponent({
-  tick: [Types.ui32, 4],
-  x: [Types.f32, 4],
-  y: [Types.f32, 4],
-  z: [Types.f32, 4],
-  yaw: [Types.f32, 4],
-  pitch: [Types.f32, 4],
-  head: Types.ui8,
-  count: Types.ui8,
-});
 
 /** Previous transform, for render-time smoothing between sim ticks. */
 export const PrevTransform = defineComponent({

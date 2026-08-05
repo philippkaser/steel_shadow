@@ -52,7 +52,6 @@ want them in separate terminals, are `bun run dev:raid` and `bun run dev:client`
 | `LMB` | fire |
 | `RMB` | aim down sights |
 | `R` | reload |
-| `E` | shove the crate you are looking at |
 | `ESC` | release the pointer |
 
 While the mouse is captured the page swallows browser shortcuts, because `CTRL`
@@ -156,6 +155,14 @@ at 256 per tick and a shot costs `fireIntervalQ8`, so the rate is exact in the
 long run and the arithmetic stays integer, which is what keeps client and
 server bit-equal.
 
+**The random cone is keyed on a monotonic counter, not the spray index.** It
+used to be `hash32(seed, shotIndex)`, and `shotIndex` resets after every pause —
+so every burst of the match drew the *identical* cone sequence and the first
+round of each was thrown the same way by the same amount. At the old 2.4° hip
+cone that was up to a metre off the crosshair at 25 m, every single time you
+opened fire. That is not randomness, it is a per-player aiming bias, and it is
+what "the gun does not shoot where I am pointing" was.
+
 **Recoil is split, and the split is the load-bearing decision.** The spray
 pattern and the random cone are applied to the BULLET, on both sides, derived
 from state that is a pure function of the command stream. The camera kick is a
@@ -168,6 +175,25 @@ the two. That trade is written down in `shared/sim/weapons.ts`.
 **Commands carry a sub-tick fire stamp.** A 30 Hz tick quantises fire time to
 33 ms, which at a 250–400 ms TTK is 8–13% of a kill. One byte per command
 removes it.
+
+### What it actually does
+
+The spray pattern is learnable — you pull down against it — so the honest
+measure of accuracy is the residual *after* perfect compensation, which is the
+random cone alone. A torso is ~0.5 m across and a head ~0.27 m:
+
+| | shot 1 | shot 8 | shot 30 |
+|---|---|---|---|
+| **ADS @ 10 m** | 0.7 cm | 8 cm | 14 cm |
+| **ADS @ 25 m** | 1.7 cm | 20 cm | 34 cm |
+| **hip @ 10 m** | 17 cm | 24 cm | 31 cm |
+| **hip @ 25 m** | 44 cm | 61 cm | 76 cm |
+
+An aimed first round is on the crosshair, an aimed eight-round burst stays on a
+torso at 25 m, and sustained fire stops being reliable — which is the point.
+Hip fire is a close-range tool and says so at range: that gap is the ADS button.
+`weapons.test.ts` asserts all four of those, so a retune that breaks one is a
+design change that has to say so.
 
 ## Lag compensation
 
@@ -208,6 +234,31 @@ One type, server-simulated, kinematic rather than a rigid body. Its exposed core
 is a ×3 crit zone and it is small, so a drone dies fast to a placed shot and
 slowly to a sprayed one.
 
+**It flies like a machine, not like a cursor.** Three things make that true and
+each replaced an assignment:
+
+- **It has to turn before it can shoot.** Yaw and pitch slew at a rate and the
+  trigger is gated on actually being pointed at you. Facing snapped instantly
+  before, so acquiring somebody behind it and killing them were the same tick —
+  which is what "it reacts too fast" is, mechanically.
+- **Its height is a damped spring, not a clamp.** It settles, it bobs, and it
+  can be knocked off its hover and have to climb back. The old form recomputed
+  the whole vertical velocity every tick, so a hit was erased before it could be
+  seen.
+- **Being shot destabilises it.** Hits knock it bodily off its line and add
+  instability that widens its spread, wobbles its aim, blocks its trigger, and
+  past a threshold makes it break off and back away.
+
+Measured, one drone, eight seconds in the open: **100 damage if you never shoot
+back, 28 if you put aimed single shots into it, 91 if you hold the trigger and
+let the spray walk over its head.** Shooting first is worth something, and
+aiming is worth more than volume.
+
+All of it is server-side. Nothing new goes on the wire — the client sees a drone
+lurch, dip, and stop firing, and infers the rest, which is also the anti-ESP
+position. The visible bank into a turn is a pure view effect derived from the
+velocity the interpolator already has between its two samples.
+
 **A drone is not solid to player movement in M1.** `architecture.md` §15 lists
 three ways to make it solid and recommends server-side rewind for
 player-vs-drone, with a prerequisite that is real work and is scoped to M3.
@@ -223,10 +274,11 @@ cross-engine determinism that player movement does — which is exactly why play
 movement stays on the swept-AABB solver in `shared/sim/collision.ts`.
 
 Crates are **solid**: they stop you, you can stand on them, and walking into one
-shoves it along at the speed you are pushing. Pushing responds in one simulation
-tick (33ms) no matter what your latency is — the client cannot predict where a
-crate ends up, but it predicts that contact makes it yield, which is enough. Press `E` to shove the one you are
-looking at — the impulse lands off-centre, so crates topple rather than slide.
+shoves it along at the speed you are pushing. The impulse lands off-centre and at
+chest height, so leaning on a stack topples it rather than sliding the whole
+tower. Pushing responds in one simulation tick (33 ms) no matter what your
+latency is — the client cannot predict where a crate ends up, but it predicts
+that contact makes it yield, which is enough.
 
 The rule that makes this work over a network is that **a crate is solid only
 while it is asleep and unoccupied**, and that flag is replicated. An asleep crate

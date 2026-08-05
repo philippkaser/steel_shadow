@@ -95,12 +95,16 @@ describe("physics props", () => {
     const r = await room(6);
     for (let i = 0; i < 200; i++) r.tick();
     const eid = r.propEids[0]!;
-    // Off-centre, so it tumbles rather than merely sliding.
-    r.physics!.applyImpulseAtPoint(
+    // Through the same call a player leaning on a crate makes, landed
+    // off-centre near the top face — which is why walking into a stack topples
+    // it rather than sliding the whole tower.
+    r.physics!.pushTowardsSpeed(
       eid,
-      30,
-      20,
-      18,
+      0.8,
+      0,
+      0.6,
+      9,
+      1,
       Position.x[eid]! - 0.28,
       Position.y[eid]! + 0.28,
       Position.z[eid]! - 0.28,

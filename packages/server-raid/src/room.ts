@@ -94,6 +94,7 @@ import {
   DroneBehaviour,
   removeDroneRuntime,
   spawnDroneRuntime,
+  staggerDrone,
   stepDrone,
   type DroneTargetInfo,
 } from "./ai/drone.ts";
@@ -122,10 +123,6 @@ export const RAID_DURATION_TICKS = 12 * 60 * TICK_HZ;
 
 /** Half-extent of a sandbox crate. Shared, because the client collides too. */
 const PROP_HALF = PROP.half;
-/** How hard the interact key shoves a prop, and how far it reaches. */
-const SHOVE_IMPULSE = 26;
-const SHOVE_RANGE = 3.2;
-
 /**
  * Ticks before a dead drone is replaced.
  *
@@ -771,11 +768,6 @@ export class Room {
         if (this.physics !== null) {
           this.pushContactedProps(move);
           this.pushYieldedProp(scratchChar);
-          // Edge-triggered, so holding the key does not fire an impulse a tick.
-          const pressed = (scratchCmd.buttons & (1 << BUTTON.Interact)) !== 0;
-          const wasPressed = (client.lastButtons & (1 << BUTTON.Interact)) !== 0;
-          if (pressed && !wasPressed) this.shove(scratchChar);
-          client.lastButtons = scratchCmd.buttons;
         }
       }
 
@@ -1005,6 +997,12 @@ export class Room {
       this.hitsRegistered++;
 
       const isAi = hasComponent(this.world, DroneTag, victimEid);
+      // A hit drone is knocked off its line and has to stabilise before it can
+      // shoot again. Applied here, after the flight step, so it is felt on the
+      // next tick — the same order the player's own damage takes.
+      if (isAi) {
+        staggerDrone(victimEid, p.shot.dirX, p.shot.dirY, p.shot.dirZ, outcome.applied);
+      }
       if (shooter !== null) {
         sendHitConfirm(shooter, resolution, outcome, isAi);
       }
@@ -1375,56 +1373,5 @@ export class Room {
       Orientation.z[eid] = r.z;
       Orientation.w[eid] = r.w;
     }
-  }
-
-  /** Shove the nearest prop the player is looking at. The sandbox's poke stick. */
-  private shove(from: { x: number; y: number; z: number; yaw: number; pitch: number }): void {
-    const physics = this.physics;
-    if (physics === null) return;
-
-    const cp = dcos(from.pitch);
-    const dirX = -dsin(from.yaw) * cp;
-    const dirY = dsin(from.pitch);
-    const dirZ = -dcos(from.yaw) * cp;
-
-    const eyeY = from.y + MOVE.hullHeight * MOVE.eyeHeightFrac;
-    let bestEid = -1;
-    let bestScore = 0.55; // require it to be roughly in front, not merely near
-
-    for (let i = 0; i < this.propEids.length; i++) {
-      const eid = this.propEids[i]!;
-      const dx = Position.x[eid]! - from.x;
-      const dy = Position.y[eid]! - eyeY;
-      const dz = Position.z[eid]! - from.z;
-      const dist = Math.sqrt(dx * dx + dy * dy + dz * dz);
-      if (dist > SHOVE_RANGE || dist < 1e-4) continue;
-      const dot = (dx * dirX + dy * dirY + dz * dirZ) / dist;
-      if (dot > bestScore) {
-        bestScore = dot;
-        bestEid = eid;
-      }
-    }
-
-    if (bestEid === -1) return;
-
-    // Land the impulse on the near face at roughly where the player is looking,
-    // not at the centre of mass. A centre hit only ever slides the crate; an
-    // off-centre one tips it over, which is what makes the sandbox worth poking.
-    const cx = Position.x[bestEid]!;
-    const cy = Position.y[bestEid]!;
-    const cz = Position.z[bestEid]!;
-    const hitX = cx - dirX * PROP_HALF;
-    const hitY = Math.max(cy - PROP_HALF, Math.min(cy + PROP_HALF, eyeY - 0.35));
-    const hitZ = cz - dirZ * PROP_HALF;
-
-    physics.applyImpulseAtPoint(
-      bestEid,
-      dirX * SHOVE_IMPULSE,
-      (dirY + 0.35) * SHOVE_IMPULSE,
-      dirZ * SHOVE_IMPULSE,
-      hitX,
-      hitY,
-      hitZ,
-    );
   }
 }

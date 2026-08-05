@@ -18,7 +18,15 @@ import type { BinaryReader } from "./reader.ts";
 import type { BinaryWriter } from "./writer.ts";
 
 /**
- * Bumped to 6: a capability byte in `S_WELCOME`.
+ * Bumped to 7: `shotSeq` in the local block.
+ *
+ * The random cone was keyed on the spray index, which resets every burst, so
+ * every burst drew the identical cone sequence and the first round of each was
+ * thrown the same way all match. The fix keys it on a monotonic counter, and a
+ * monotonic counter has to be reconciled like the rest of the weapon or a
+ * replay would put the two sides on different lines.
+ *
+ * v6: a capability byte in `S_WELCOME`.
  *
  * The client used to be told what the server can do by a query parameter, which
  * is the client guessing. `?dev=1` against a production server produced a panel
@@ -42,7 +50,7 @@ import type { BinaryWriter } from "./writer.ts";
  * v3: sub-tick fire stamps, the cone seed in S_WELCOME, S_EVENT_BATCH.
  * v2: `inputBacklog` in the snapshot header (client tick steering).
  */
-export const PROTO_VERSION = 6;
+export const PROTO_VERSION = 7;
 
 export const MsgId = {
   // client → server
@@ -276,6 +284,8 @@ export interface LocalBlock {
    */
   fireCreditQ8: number;
   shotIndex: number;
+  /** Monotonic rounds-fired counter. Keys the random cone — see sim/weapons.ts. */
+  shotSeq: number;
   /**
    * `DEV_STATE` bits — noclip, god, frozen.
    *
@@ -287,7 +297,7 @@ export interface LocalBlock {
   devFlags: number;
 }
 
-export const LOCAL_BLOCK_BYTES = 28;
+export const LOCAL_BLOCK_BYTES = 30;
 export const SNAPSHOT_HEADER_BYTES = 13;
 
 export function createLocalBlock(): LocalBlock {
@@ -307,6 +317,7 @@ export function createLocalBlock(): LocalBlock {
     ammoReserve: 0,
     fireCreditQ8: 0,
     shotIndex: 0,
+    shotSeq: 0,
     devFlags: 0,
   };
 }
@@ -450,6 +461,7 @@ export function writeLocalBlock(w: BinaryWriter, b: LocalBlock): void {
     .u16(b.ammoReserve)
     .u16(b.fireCreditQ8)
     .u16(b.shotIndex)
+    .u16(b.shotSeq)
     .u8(b.devFlags);
 }
 
@@ -528,6 +540,7 @@ export function readSnapshot(r: BinaryReader, out: DecodedSnapshot): DecodedSnap
   b.ammoReserve = r.u16();
   b.fireCreditQ8 = r.u16();
   b.shotIndex = r.u16();
+  b.shotSeq = r.u16();
   b.devFlags = r.u8();
 
   out.removed.length = 0;

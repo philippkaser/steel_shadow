@@ -13,9 +13,6 @@
 import { StaticAabbWorld } from "../sim/collision.ts";
 import { box, type GameMap } from "./types.ts";
 
-/** Kept as an alias: M0 code and docs refer to this name. */
-export type GreyboxMap = GameMap;
-
 const HALF_X = 20;
 const HALF_Z = 14;
 const WALL = 1;

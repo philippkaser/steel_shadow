@@ -20,6 +20,31 @@
  * A drone IS solid to hitscan, from the moment it spawns, through the same
  * lag-compensated resolver players use. It shoots through that resolver too,
  * with zero rewind, because the server has no past to reconcile with itself.
+ *
+ * ── Why it flies the way it does ─────────────────────────────────────────────
+ *
+ * The first version steered like a cursor: its facing snapped to the target, it
+ * held a fixed height with a stiff proportional controller, and being shot did
+ * nothing to it at all. That reads as a turret with a model attached, and it
+ * reacts unfairly fast — it can acquire and fire in the same tick from any
+ * angle, because pointing at you costs it nothing.
+ *
+ * Three changes make it read as a machine instead:
+ *
+ *  1. **It has to turn before it can shoot.** Yaw and pitch slew at a rate, and
+ *     the trigger is gated on actually being pointed at the target within
+ *     `aimToleranceRad`. Rounding a corner now costs it the half second a
+ *     physical thing would take to swing round.
+ *  2. **Height is a damped spring, not a clamp.** It settles, it overshoots
+ *     slightly, and it can be knocked off its hover and have to recover.
+ *  3. **Being shot destabilises it.** Hits knock it bodily off its line, add
+ *     instability that widens its spread and blocks its trigger, and past a
+ *     threshold make it break off and back away. Shooting first is therefore
+ *     worth something, which is the entire point of shooting first.
+ *
+ * All of it is server-side and none of it is replicated beyond the position and
+ * rotation that were already going out: the client sees a drone lurch, dip, and
+ * stop firing, and infers the rest. That is also the anti-ESP position.
  */
 
 import {
@@ -33,7 +58,7 @@ import {
   TICK_DT,
   Velocity,
   aimDirection,
-  createFiredShot,
+  dsin,
   eyeHeight,
   moveAndSlide,
   raycastWorld,
@@ -78,6 +103,16 @@ interface DroneRuntime {
   nextShotTick: number;
   /** Set when a target is first acquired; the drone cannot fire before it. */
   readyTick: number;
+  /**
+   * How badly it has been knocked about, 0..1.
+   *
+   * Rises with damage taken, sheds at `recoverPerSec`. Gates the trigger,
+   * widens the spread, wobbles the attitude, and past `breakOffAbove` sends it
+   * backwards. This is the whole of "you have to stabilise when you get shot".
+   */
+  instability: number;
+  /** Phase offset for the idle bob, so a flight of drones does not pulse in unison. */
+  bobPhase: number;
   lastSeenTick: number;
   lastSeenX: number;
   lastSeenY: number;
@@ -124,6 +159,8 @@ export function spawnDroneRuntime(
     burstLeft: 0,
     nextShotTick: 0,
     readyTick: 0,
+    instability: 0,
+    bobPhase: rng.range(0, 6.283185307179586),
     lastSeenTick: -100000,
     lastSeenX: 0,
     lastSeenY: 0,
@@ -133,14 +170,6 @@ export function spawnDroneRuntime(
 
 export function removeDroneRuntime(eid: number): void {
   runtimes.delete(eid);
-}
-
-export function resetDroneRuntimes(): void {
-  runtimes.clear();
-}
-
-export function droneConfigOf(eid: number): EnemyConfig | undefined {
-  return runtimes.get(eid)?.cfg;
 }
 
 /**
@@ -166,6 +195,15 @@ export function stepDrone(
   const y = Position.y[eid]!;
   const z = Position.z[eid]!;
   const eyeY = y + cfg.hitbox.referenceHeight * 0.55;
+
+  // --- stability ------------------------------------------------------------
+  // Sheds first, so everything below reads this tick's value and a drone that
+  // took a hit last tick is already a little better off than it was.
+  if (rt.instability > 0) {
+    rt.instability -= cfg.stability.recoverPerSec * TICK_DT;
+    if (rt.instability < 0) rt.instability = 0;
+  }
+  const shaken = rt.instability;
 
   // --- perception -----------------------------------------------------------
   const target = acquire(rt, world, x, eyeY, z, Rotation.yaw[eid]!, targets, tick);
@@ -214,6 +252,10 @@ export function stepDrone(
       let along = 0;
       if (dist > STANDOFF_M) along = 1;
       else if (dist < TOO_CLOSE_M) along = -1;
+      // Badly shaken: break off. It keeps facing the threat — it is backing
+      // away, not fleeing — but it stops closing and it stops being an easy
+      // second target in the same place.
+      if (shaken > cfg.stability.breakOffAbove) along = -1;
       const strafe = along === 0 ? 1 : 0.35;
       desiredX = (dx / dist) * along + (-dz / dist) * strafe;
       desiredZ = (dz / dist) * along + (dx / dist) * strafe;
@@ -260,10 +302,20 @@ export function stepDrone(
   // --- hover ---------------------------------------------------------------
   // A drone holds a height above whatever is under it rather than above y=0, so
   // it rises over crates instead of clipping through them. One downward cast.
+  //
+  // A damped SPRING, not the stiff `(wantY - y) * k` this used to be. The old
+  // form is a position clamp wearing a velocity's clothes: it cannot overshoot,
+  // cannot settle, and — the part that matters — cannot be knocked off its
+  // hover, because it recomputes the whole vertical velocity from scratch every
+  // tick and throws away whatever a hit just did to it.
   const groundT = raycastWorld(world, x, y, z, 0, -1, 0, 12);
   const floorY = groundT >= 0 ? y - groundT : 0;
-  const wantY = floorY + cfg.hoverHeight;
-  const vy = (wantY - y) * 6;
+  const bob = cfg.flight.bobAmplitude * dsin(rt.bobPhase + tick * TICK_DT * cfg.flight.bobPerSec);
+  const wantY = floorY + cfg.hoverHeight + bob;
+  const vy =
+    Velocity.y[eid]! +
+    ((wantY - y) * cfg.flight.hoverStiffness - Velocity.y[eid]! * cfg.flight.hoverDamping) *
+      TICK_DT;
 
   const move = moveAndSlide(x, y, z, vx, vy, vz, TICK_DT, DRONE_HULL, world);
   Position.x[eid] = move.x;
@@ -273,19 +325,32 @@ export function stepDrone(
   Velocity.y[eid] = move.vy;
   Velocity.z[eid] = move.vz;
 
-  // Face the way it is going, or the target if it has one. Snapped rather than
-  // smoothed: yaw is replicated and a lerp here would be a second opinion about
-  // where the drone is looking.
+  // --- attitude -------------------------------------------------------------
+  // Slewed at a rate, not snapped. This is the single change that stops a drone
+  // reacting faster than anything physical could: acquiring a target behind it
+  // now costs the time to swing round, and the trigger below is gated on
+  // actually being pointed at the thing.
+  //
+  // The wobble is deliberately folded into the REPLICATED angles rather than
+  // left as a client-side effect: it has to move the drone's actual aim, or a
+  // destabilised drone would look shaken and shoot straight.
+  const wobble = shaken * cfg.stability.wobbleRad;
   if (faceX !== 0 || faceZ !== 0) {
-    Rotation.yaw[eid] = Math.atan2(-faceX, -faceZ);
+    const wantYaw = Math.atan2(-faceX, -faceZ) + (wobble > 0 ? rt.rng.range(-wobble, wobble) : 0);
+    Rotation.yaw[eid] = slew(Rotation.yaw[eid]!, wantYaw, cfg.flight.turnRateRad * TICK_DT);
   }
+  let wantPitch = 0;
   if (behaviour === DroneBehaviour.Engage && target !== null) {
     const dy = target.y + eyeHeight(target.flags) * 0.85 - eyeY;
     const flat = Math.sqrt(faceX * faceX + faceZ * faceZ);
-    Rotation.pitch[eid] = Math.atan2(dy, flat);
-  } else {
-    Rotation.pitch[eid] = 0;
+    wantPitch = Math.atan2(dy, flat);
   }
+  if (wobble > 0) wantPitch += rt.rng.range(-wobble, wobble) * 0.5;
+  Rotation.pitch[eid] = slewAngle(
+    Rotation.pitch[eid]!,
+    wantPitch,
+    cfg.flight.pitchRateRad * TICK_DT,
+  );
 
   // --- firing ---------------------------------------------------------------
   if (behaviour !== DroneBehaviour.Engage || target === null) {
@@ -294,20 +359,39 @@ export function stepDrone(
   }
   if (tick < rt.readyTick || tick < rt.nextShotTick) return 0;
 
-  if (rt.burstLeft === 0) rt.burstLeft = cfg.weapon.burst;
+  // Too shaken to shoot. The burst is abandoned rather than paused: a drone
+  // that soaks three rounds and then calmly resumes mid-burst is the turret
+  // behaviour this is here to remove.
+  if (shaken > cfg.stability.fireThreshold) {
+    rt.burstLeft = 0;
+    return 0;
+  }
 
-  const shot = out[0]!;
   const aimX = target.x - move.x;
   const aimY = target.y + eyeHeight(target.flags) * 0.75 - eyeY;
   const aimZ = target.z - move.z;
   const yaw = Math.atan2(-aimX, -aimZ);
   const pitch = Math.atan2(aimY, Math.sqrt(aimX * aimX + aimZ * aimZ));
 
+  // It has to actually be pointed at you. Without this the turn rate above is
+  // cosmetic — the drone would shoot down its aim line while its model was
+  // still swinging round, which is the same instant reaction with extra steps.
+  if (
+    Math.abs(angleDelta(Rotation.yaw[eid]!, yaw)) > cfg.stability.aimToleranceRad ||
+    Math.abs(angleDelta(Rotation.pitch[eid]!, pitch)) > cfg.stability.aimToleranceRad
+  ) {
+    return 0;
+  }
+
+  if (rt.burstLeft === 0) rt.burstLeft = cfg.weapon.burst;
+
+  const shot = out[0]!;
+
   // Spread is drawn from the drone's own seeded stream. Nothing predicts a
   // drone's shot, so a stateful RNG is safe here in a way it never is for a
   // player's weapon — but it is still seeded, because "no Math.random in sim
   // code" is not a rule with exceptions for the easy cases.
-  const spread = cfg.weapon.spreadRad;
+  const spread = cfg.weapon.spreadRad + shaken * cfg.stability.spreadAddRad;
   const dir = aimDirection(
     yaw + rt.rng.range(-spread, spread),
     pitch + rt.rng.range(-spread, spread),
@@ -328,6 +412,71 @@ export function stepDrone(
     tick + (rt.burstLeft > 0 ? cfg.weapon.burstGapTicks : cfg.weapon.intervalTicks);
   return 1;
 }
+
+/**
+ * A drone took a hit: knock it off its line and destabilise it.
+ *
+ * Called from the shot resolver, so it lands AFTER this tick's flight step and
+ * is felt on the next one — which is the right order, and the same one the
+ * player's own damage takes.
+ *
+ * The knock goes into `Velocity` directly rather than into a separate impulse
+ * field, because the hover spring integrates velocity now: a drone shoved
+ * downward dips and climbs back rather than teleporting to its hover height.
+ * That only works because the spring replaced the old position clamp.
+ */
+export function staggerDrone(
+  eid: number,
+  dirX: number,
+  dirY: number,
+  dirZ: number,
+  damage: number,
+): void {
+  const rt = runtimes.get(eid);
+  if (rt === undefined) return;
+  const st = rt.cfg.stability;
+
+  const knock = damage * st.knockPerDamage;
+  Velocity.x[eid] = Velocity.x[eid]! + dirX * knock;
+  Velocity.z[eid] = Velocity.z[eid]! + dirZ * knock;
+  // Lifted as well as shoved: a round into a hovering machine unloads its
+  // rotors, and a purely horizontal knock reads as a shopping trolley.
+  Velocity.y[eid] = Velocity.y[eid]! + (Math.abs(dirY) + st.knockUpFrac) * knock;
+
+  rt.instability += damage * st.instabilityPerDamage;
+  if (rt.instability > 1) rt.instability = 1;
+}
+
+/** Instability of a drone, 0..1. Diagnostics and tests; nothing replicates it. */
+export function droneInstability(eid: number): number {
+  return runtimes.get(eid)?.instability ?? 0;
+}
+
+/** Shortest signed difference between two angles, in (-π, π]. */
+function angleDelta(from: number, to: number): number {
+  let d = (to - from) % TWO_PI;
+  if (d > Math.PI) d -= TWO_PI;
+  else if (d < -Math.PI) d += TWO_PI;
+  return d;
+}
+
+/** Move `from` towards `to` by at most `maxStep`, the short way round. */
+function slew(from: number, to: number, maxStep: number): number {
+  const d = angleDelta(from, to);
+  if (d > maxStep) return from + maxStep;
+  if (d < -maxStep) return from - maxStep;
+  return to;
+}
+
+/** Same, for an angle that does not wrap — pitch is clamped, not cyclic. */
+function slewAngle(from: number, to: number, maxStep: number): number {
+  const d = to - from;
+  if (d > maxStep) return from + maxStep;
+  if (d < -maxStep) return from - maxStep;
+  return to;
+}
+
+const TWO_PI = 6.283185307179586;
 
 /**
  * Nearest visible living target, or null.
@@ -376,8 +525,4 @@ function acquire(
     bestDistSq = distSq;
   }
   return best;
-}
-
-export function createDroneShotBuffer(): FiredShot[] {
-  return [createFiredShot()];
 }

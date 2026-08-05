@@ -497,7 +497,7 @@ budget 4096 (id fits `u16` with room for generation bits).
 | `Health` | `current: ui16, max: ui16, lastDamageTick: ui32` | |
 | `Team` | `id: ui8` | |
 | `MoveState` | `flags: ui8, coyoteTicks: ui8, lastGroundTick: ui32` | grounded/crouch/ads/sprint |
-| `WeaponSlot` | `configId: ui16, ammoMag: ui16, ammoReserve: ui16, nextFireTick: ui32, shotIndex: ui16, reloadEndTick: ui32` | `shotIndex` drives the deterministic spray |
+| `WeaponSlot` | `configId: ui16, ammoMag: ui16, ammoReserve: ui16, nextFireTick: ui32, shotIndex: ui16, shotSeq: ui16, reloadEndTick: ui32` | `shotIndex` drives the spray; `shotSeq` is monotonic and keys the cone (§19.1) |
 | `Hitbox` | `configId: ui16` | *dimensions live in config, not per-entity* |
 | `Extracting` | `zoneId: ui8, startTick: ui32, progressTicks: ui16` | |
 | `Corpse` | `ownerClientId: ui16, despawnTick: ui32` | |
@@ -511,7 +511,6 @@ Tags (zero-size): `PlayerTag`, `DroneTag`, `LootTag`, `ContainerTag`, `ExtractZo
 | `AIState` | `behaviour: ui8, targetEid: ui16, alertLevel: ui8, lastSeenTick: ui32, nodeIndex: ui8` |
 | `Perception` | `fovCos: f32, rangeSq: f32, lastLosTick: ui32` |
 | `PatrolRoute` | `routeId: ui16, nodeIndex: ui8, waitUntilTick: ui32` |
-| `RapierHandle` | `body: ui32, collider: ui32` |
 | `LootTable` | `tableId: ui16, seed: ui32, opened: ui8` |
 
 ### Client-only
@@ -519,7 +518,6 @@ Tags (zero-size): `PlayerTag`, `DroneTag`, `LootTag`, `ContainerTag`, `ExtractZo
 | Component | Fields |
 |---|---|
 | `RenderRef` | `index: ui32` — into a plain JS array of `Object3D` |
-| `InterpBuffer` | ring of 4 `{tick, pos, rot}` — feeds the 100 ms buffer |
 | `PrevTransform` | `x,y,z,yaw,pitch: f32` — for render-time smoothing |
 | `Predicted` | tag — the local player only |
 | `AudioEmitter` | `busId: ui8, lastPlayTick: ui32` |
@@ -1429,3 +1427,136 @@ It stays **opt-in**. The tempting shape is "dev unless NODE_ENV=production",
 which fails open: a deployment that forgets to set the variable becomes a public
 server where any client can fly, noclip, and freeze the world. Failing closed
 costs one word in one npm script.
+
+
+---
+
+## 19. The feel pass: spray, the shove, and drones that fly
+
+Three complaints from a play session, and one of them turned out to be a bug
+rather than a tuning problem.
+
+### 19.1 "The spray is unaligned from the crosshair"
+
+It was, and not by accident. The random cone was
+`hash32(seed, shotIndex)` — and `shotIndex` is the SPRAY index, which resets to
+zero after `sprayResetTicks` of not firing. So every burst of the match drew the
+identical cone sequence, and the first round of every burst was thrown in the
+same direction by the same amount for the entire raid. Measured at the old
+2.4° hip cone, that was 0.4–1.0 m off the crosshair at 25 m depending on the
+player's seed, forever.
+
+That is not randomness. It is a fixed per-player aiming bias that happens to be
+computed with a hash, and it is exactly what a player would describe as the gun
+not shooting where they are pointing.
+
+The fix is a monotonic counter, `WeaponState.shotSeq`, which never resets. It
+has to be command-stream derived so both sides agree, and it has to be
+replicated so a reconciliation replay resumes on the same line the server
+resolved against — hence protocol v7 and two more bytes in the local block.
+The tick cannot be used for this: the client's tick and the server's tick are
+different numbers.
+
+The general rule, which is worth more than the fix: **a derived random value
+must be keyed on something monotonic.** Key it on a cyclic counter and you have
+built a lookup table with extra steps.
+
+### 19.2 Bloom was inert, in both configs
+
+Found while retuning. Bloom decayed every tick, unconditionally, which puts the
+cooling rate in a race against the heating rate: the config has to satisfy
+`bloomPerShot × shotsPerSecond > decayPerSec` or bloom never accumulates at all.
+At 680 RPM that is 11.3 shots a second, and the shipped numbers — 0.22° per shot
+against 3.1°/s — lost that race. So the entire bloom system did nothing,
+silently, while appearing in the feel lab as a tuned feature with four sliders.
+
+Decay now runs only while the weapon is not firing, measured from the last round
+out of the barrel rather than from this tick's shot count (at 680 RPM a third of
+the ticks in a sustained burst fire nothing, and gating on those reintroduces
+the same race in weaker form). `weapons.test.ts` asserts the cap is actually
+reachable, which is the test that was missing.
+
+### 19.3 What the retune actually did
+
+The random cone is the part a player cannot do anything about, so it took the
+larger cut; the spray pattern is learnable, so it was reduced rather than
+gutted, and its horizontal wander — the hardest part to compensate — was halved
+while the climb came down 40%.
+
+Residual after perfect spray compensation, which is the cone alone:
+
+| | shot 1 | shot 8 | shot 30 |
+|---|---|---|---|
+| ADS @ 25 m, before | 4.0 cm (fixed bias) | 2.16 m | 3.17 m |
+| ADS @ 25 m, after | 1.7 cm | 20 cm | 34 cm |
+
+The four design intents are now assertions rather than adjectives: an aimed
+first round is on the crosshair, an aimed eight-round burst holds a torso at
+25 m, sustained fire stops being reliable, and hip fire is a close-range tool.
+
+### 19.4 The shove is gone
+
+`E` applied an off-centre impulse to the nearest crate. It was a sandbox toy
+from M0 and it duplicated something the movement solver already does better —
+walking into a crate shoves it, at the speed you are walking, predicted, with
+the impulse landed at chest height so a stack topples. Two ways to push a crate
+is two things to keep agreeing.
+
+`BUTTON.Interact` stays in the protocol. It is wire-visible and append-only, and
+M3 needs it for looting and the extraction channel.
+
+### 19.5 Drones flew like cursors
+
+The first drone steered by assignment: `Rotation.yaw = atan2(...)` every tick,
+height held by a stiff proportional controller, and being shot did nothing to it
+whatsoever. Every one of those is invisible in a screenshot and obvious in a
+fight.
+
+**Facing snapped, so reacting cost nothing.** A drone could acquire a target
+behind it and shoot them in the same tick. That is what "it reacts too fast" is,
+mechanically — not the fire rate, the fact that pointing at you was free. Yaw
+and pitch now slew at a configured rate, and the trigger is gated on the drone
+actually being pointed at the target within `aimToleranceRad`. The gate is not
+optional: without it the turn rate is cosmetic, because the drone would shoot
+down its aim line while its model was still swinging round.
+
+**The hover was a position clamp wearing a velocity's clothes.**
+`vy = (wantY - y) * k` recomputes the whole vertical velocity from scratch every
+tick, so it cannot overshoot, cannot settle, and — the part that matters —
+cannot be knocked off its hover, because whatever a hit did to it is discarded
+before anyone sees it. It is a damped spring now, which is what made the
+knockback possible at all.
+
+**Being shot destabilises it.** Hits knock it bodily off its line (into
+`Velocity`, so the spring integrates it), and add instability that widens its
+spread, wobbles the replicated aim angles, blocks its trigger, and past
+`breakOffAbove` sends it backwards instead of closing. The wobble goes into the
+replicated angles deliberately rather than staying a client effect: a
+destabilised drone that looked shaken and shot straight would be a lie.
+
+Measured, one drone, eight seconds in the open: **100 damage if you never shoot
+back, 28 with aimed single shots, 91 if you hold the trigger.** Shooting first
+is worth something and aiming is worth more than volume, which is the same claim
+the weapon makes.
+
+None of it is replicated beyond the position and rotation that were already
+going out. The client sees a drone lurch, dip and stop firing, and infers the
+rest — the anti-ESP position, and free.
+
+### 19.6 Two things the drone tests taught
+
+Both were tests measuring something other than what they claimed, and both would
+have passed a review.
+
+**A drone's patrol heading is seeded from its entity id**, and bitECS recycles
+ids across the `Room`s a test file creates. So a drone left to itself faces a
+different way depending on which tests ran before it, and its 150° field of view
+then decides whether it ever notices the player. A test about reaction time was
+silently a test about test ordering; the drone's facing is now set explicitly.
+
+**A test that aims at a drone's live position measures lag compensation, not
+aim.** The server rewinds one interpolation buffer, so a strafing drone is 34 cm
+from where the test was pointing — a clean miss against a 26 cm chassis. The
+first version of the suppression test did this and reported a 9% effect for a
+mechanic worth 72%. It aims where the drone *was* now, which is what a real
+client renders.

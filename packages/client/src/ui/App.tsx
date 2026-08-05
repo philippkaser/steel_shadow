@@ -145,7 +145,7 @@ export function App() {
           <div style={{ color: "#6f6f74", fontSize: 12, lineHeight: 2 }}>
             click to capture mouse
             <br />
-            WASD move · SPACE jump · CTRL crouch · SHIFT sprint · E shove
+            WASD move · SPACE jump · CTRL crouch · SHIFT sprint
             <br />
             LMB fire · RMB aim · R reload · ESC release
             <br />
