@@ -221,11 +221,15 @@ describe("death", () => {
       command: standAndFire,
       killAtTick: 10,
     });
-    // 60 ticks is ~22 rounds, comfortably inside one magazine, so the counts
-    // are a direct comparison rather than a point in an auto-reload cycle.
+    // 60 ticks is comfortably inside one magazine at any rate this weapon has
+    // shipped with, so the counts are a direct comparison rather than a point
+    // in an auto-reload cycle.
     const aliveSpent = M1_WEAPON.magazine - alive.clientAmmo;
     const deadSpent = M1_WEAPON.magazine - dead.clientAmmo;
-    expect(aliveSpent).toBeGreaterThan(10);
+    // Derived from the rate. Hardcoding "> 10" made this a test about 680 RPM
+    // rather than about death, and it failed on a retune instead of on a bug.
+    const roundsIn60Ticks = Math.floor(60 / ((30 * 60) / M1_WEAPON.rpm));
+    expect(aliveSpent).toBeGreaterThanOrEqual(roundsIn60Ticks);
     expect(deadSpent).toBeLessThan(aliveSpent);
     expect(dead.clientAmmo).toBe(dead.serverAmmo);
   });
@@ -241,6 +245,24 @@ describe("death", () => {
       command: walkAndFire,
       killAtTick: 60,
     });
-    expect(r.clientAmmo).toBe(r.serverAmmo);
+
+    /**
+     * The client may be AHEAD by rounds it has predicted and the server has not
+     * consumed yet. It may never be behind, and the gap may never grow.
+     *
+     * This asserted exact equality and was a rate-dependent coin toss: the loop
+     * runs the client at 1.005x, so after 300 ticks it is a tick and a half
+     * ahead, and whether that straddles a shot boundary depends entirely on how
+     * many ticks a shot takes. It passed at 680 RPM and at 240, and failed at
+     * 220, 260 and 300 — which looked like a desync the retune had introduced
+     * and was in fact the test measuring in-flight prediction as if it were
+     * divergence.
+     *
+     * The real property is that prediction runs ahead by a BOUNDED amount and
+     * never falls behind. A genuine desync breaks both halves of that: it grows,
+     * and it goes in whichever direction the bug points.
+     */
+    expect(r.clientAmmo).toBeLessThanOrEqual(r.serverAmmo);
+    expect(r.serverAmmo - r.clientAmmo).toBeLessThanOrEqual(1);
   });
 });

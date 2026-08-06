@@ -260,9 +260,14 @@ export class Effects {
     for (let i = 0; i < this.tracers.length; i++) {
       const t = this.tracers[i]!;
       if (!t.active) continue;
-      t.travelled = Math.min(t.distance, t.travelled + speed * dt);
+      t.travelled += speed * dt;
       t.life -= t.decayPerSec * dt;
-      if (t.life <= 0) t.active = false;
+      // Retired when the round ARRIVES, not when its timer runs out. Clamping
+      // `travelled` to `distance` left the streak parked on the impact point
+      // for the rest of `tracerSeconds` — a static beam stuck to a wall, which
+      // is the third way these read as buggy. The impact effect takes over from
+      // here; that is what marks where the round went.
+      if (t.life <= 0 || t.travelled >= t.distance) t.active = false;
     }
     for (let i = 0; i < this.impacts.length; i++) {
       const p = this.impacts[i]!;

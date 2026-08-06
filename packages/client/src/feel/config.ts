@@ -178,6 +178,19 @@ export interface ViewFeel {
   tracerSeconds: number;
   /** Fraction of shots that draw a tracer. 1 is a laser show. */
   tracerFraction: number;
+  /**
+   * How far along the ray the visible streak BEGINS, metres.
+   *
+   * Without this the streak is anchored at the muzzle, and the muzzle is at the
+   * camera — so a 90° FOV renders the first frame of every tracer as a bright
+   * bar across the middle of the screen. Starting it a few metres out is what
+   * makes a tracer read as a round leaving rather than as something happening
+   * to your face.
+   *
+   * Short shots keep a proportional streak instead of losing it entirely; see
+   * `useCombatFrame`.
+   */
+  tracerStartMetres: number;
   impactSeconds: number;
 
   // --- feedback ------------------------------------------------------------
@@ -258,11 +271,11 @@ function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
     vmSwayReturnPerSec: 9,
     vmSwayYawDeg: 6.3,
     vmSwayRollDeg: 4,
-    vmRestX: 0.16,
-    vmRestY: -0.14,
-    vmRestZ: -0.34,
+    vmRestX: 0.13,
+    vmRestY: -0.12,
+    vmRestZ: -0.25,
     vmModelLengthMetres: 0.22,
-    vmModelYawDeg: 90,
+    vmModelYawDeg: -90,
     vmModelPitchDeg: 0,
     vmModelRollDeg: 0,
 
@@ -289,7 +302,12 @@ function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
     tracerSpeed: 340,
     tracerLength: 6,
     tracerSeconds: 0.35,
-    tracerFraction: 0.34,
+    // Every shot, now that the gun fires 3.7 rounds a second rather than 11.
+    // The fraction existed because a tracer per round at 680 RPM is eleven
+    // accent-coloured lines a second per shooter, which is a laser show and a
+    // colour-budget problem. At this cadence it is neither.
+    tracerFraction: 1,
+    tracerStartMetres: 3.5,
     impactSeconds: 0.35,
 
     hitmarkerSeconds: 0.18,

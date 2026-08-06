@@ -92,7 +92,17 @@ describe("fire timing", () => {
     // 12–32% error in rate of fire.
     const ticksPerShot = (TICK_HZ * 60) / cfg.rpm;
     expect(Number.isInteger(ticksPerShot)).toBe(false);
-    expect(Math.abs((TICK_HZ * 60) / Math.round(ticksPerShot) - cfg.rpm)).toBeGreaterThan(75);
+
+    // Measured as DRIFT OVER A MAGAZINE rather than as instantaneous RPM error.
+    //
+    // At 680 RPM the rounding error was 80 RPM and the argument made itself. At
+    // 220 it is about 5 RPM, which sounds harmless — and is not, because the
+    // error is cumulative and the two sides have to stay bit-identical. Half a
+    // tick per shot is a whole magazine ending several ticks apart, and the
+    // question is never "is the rate close" but "do client and server fire the
+    // same round on the same tick".
+    const driftTicks = Math.abs(ticksPerShot - Math.round(ticksPerShot)) * cfg.magazine;
+    expect(driftTicks).toBeGreaterThan(1);
   });
 
   test("holding the trigger through an empty magazine never over-fires", () => {
@@ -120,7 +130,10 @@ describe("fire timing", () => {
     const s = fresh();
     s.ammoMag = 10_000;
     const held = run(s, 30, 1 << BUTTON.Fire);
-    expect(held.length).toBeGreaterThan(5);
+    // Derived from the rate rather than hardcoded, so retuning the weapon does
+    // not silently turn this into an assertion about nothing.
+    const expected = Math.floor(30 / ((TICK_HZ * 60) / cfg.rpm));
+    expect(held.length).toBeGreaterThanOrEqual(expected);
   });
 });
 

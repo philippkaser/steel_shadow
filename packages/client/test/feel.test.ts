@@ -96,6 +96,13 @@ describe("camera kick", () => {
       kick.addShot(i);
       kick.update(DT, 0, 0, true);
     }
+    // Let the spring catch up to what those eight shots asked for BEFORE
+    // measuring. `pitchDeg` chases its target at `risePerSec`, so sampling it
+    // one frame after the last shot measures a transient — and how big that
+    // transient is depends on the ratio of kick-per-shot to rise rate, which
+    // made this test fail the moment the weapon was retuned rather than when
+    // the property it names actually broke.
+    for (let i = 0; i < 30; i++) kick.update(DT, 0, 0, true);
     const climbed = kick.pitchDeg;
     expect(climbed).toBeGreaterThan(0);
 

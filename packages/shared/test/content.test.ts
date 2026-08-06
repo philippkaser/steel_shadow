@@ -190,9 +190,9 @@ describe("validation is loud", () => {
 });
 
 describe("the shipped M1 content", () => {
-  test("the VK-9 is auto, 680 RPM, and its rate is not tick-expressible", () => {
+  test("the VK-9 is auto, 220 RPM, and its rate is not tick-expressible", () => {
     expect(M1_WEAPON.fireMode).toBe(FireMode.Auto);
-    expect(M1_WEAPON.rpm).toBe(680);
+    expect(M1_WEAPON.rpm).toBe(220);
     expect(Number.isInteger((TICK_HZ * 60) / M1_WEAPON.rpm)).toBe(false);
   });
 

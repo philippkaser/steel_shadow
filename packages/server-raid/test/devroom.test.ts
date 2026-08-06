@@ -471,7 +471,11 @@ describe("targets are entities, not decals", () => {
   });
 
   test("a target dies and comes back on its own", () => {
-    const { room, eid } = shootTheTenMetreTarget(90);
+    // 40 ticks, not 90. The weapon kills a 100 hp target in two rounds now, so
+    // a 90-tick burst killed it, waited out TARGET_RESPAWN_TICKS (45), and
+    // watched it come back — leaving the assertion looking at a live target and
+    // reporting "it never died". Shoot for less time than it takes to respawn.
+    const { room, eid } = shootTheTenMetreTarget(40);
     expect(Health.current[eid]!).toBe(0);
     for (let i = 0; i < TARGET_RESPAWN_TICKS + 5; i++) room.tick();
     expect(Health.current[eid]!).toBe(PLAYER_HEALTH);

@@ -90,8 +90,19 @@ export function useCombatFrame(
 
       // The visible segment is the last `tracerLength` metres of travel, so a
       // tracer reads as a streak moving away rather than as a static beam.
+      //
+      // It starts `tracerStartMetres` ALONG the ray, not at the muzzle. The
+      // muzzle is the camera, so a streak anchored there renders as a bright
+      // bar across the middle of the screen for the frame or two before it
+      // clears the near plane — which is the "tracers appearing right in front
+      // of the player" this used to do on every single shot.
+      //
+      // A short shot keeps a proportional streak rather than losing it: at a
+      // wall three metres away a fixed 3.5 m start would mean no tracer at all,
+      // and "sometimes they aren't visible" is the other half of the same bug.
+      const start = Math.min(feel.view.tracerStartMetres, tr.distance * 0.4);
       const head = tr.travelled;
-      const tail = Math.max(0, head - feel.view.tracerLength);
+      const tail = Math.max(start, head - feel.view.tracerLength);
       const length = head - tail;
       if (length <= 0.01) continue;
 

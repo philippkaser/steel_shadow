@@ -170,7 +170,11 @@ describe("the client predicts the same rounds the server authorises", () => {
     }
 
     expect(r.predicted.length).toBe(r.server.fired.length);
-    expect(r.predicted.length).toBeGreaterThan(15);
+    // Rate-derived: the claim is "a held burst is many rounds and every one
+    // agrees", not "a held burst is sixteen rounds".
+    expect(r.predicted.length).toBeGreaterThanOrEqual(
+      Math.floor(60 / ((30 * 60) / M1_WEAPON.rpm)),
+    );
     for (let i = 0; i < r.predicted.length; i++) {
       const p = r.predicted[i]!.shot;
       const s = r.server.fired[i]!;
@@ -207,7 +211,10 @@ describe("the client predicts the same rounds the server authorises", () => {
     }
 
     // Every round the server authorised was predicted, in the same order.
-    expect(r.server.fired.length).toBeGreaterThan(20);
+    // Rate-derived, for the same reason as the burst above.
+    expect(r.server.fired.length).toBeGreaterThanOrEqual(
+      Math.floor(90 / ((30 * 60) / M1_WEAPON.rpm)),
+    );
     for (let i = 0; i < r.server.fired.length; i++) {
       expect(r.predicted[i]!.shot.shotIndex).toBe(r.server.fired[i]!.shotIndex);
       expect(r.predicted[i]!.shot.dirX).toBe(r.server.fired[i]!.dirX);
