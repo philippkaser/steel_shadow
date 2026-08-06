@@ -15,7 +15,13 @@
 import { useFrame } from "@react-three/fiber";
 import { MOVE, RAMP, mapById } from "@steel/shared";
 import { useRef } from "react";
-import type { DirectionalLight, Group, HemisphereLight, InstancedMesh } from "three";
+import type {
+  DirectionalLight,
+  Group,
+  HemisphereLight,
+  InstancedMesh,
+  PointLight,
+} from "three";
 import { Color, Vector3 } from "three";
 import { look } from "../feel/look.ts";
 import { Combat } from "./Combat.tsx";
@@ -65,6 +71,7 @@ function RemotesAndProps() {
   const ammoPickups = useRef<InstancedMesh>(null);
   const healthPickups = useRef<InstancedMesh>(null);
   const viewmodel = useRef<Group>(null);
+  const muzzleLight = useRef<PointLight>(null);
   useGameFrame(
     capsules,
     facings,
@@ -75,6 +82,7 @@ function RemotesAndProps() {
     ammoPickups,
     healthPickups,
     viewmodel,
+    muzzleLight,
   );
 
   return (
@@ -172,6 +180,20 @@ function RemotesAndProps() {
           of them. Putting it there would not make it brighter, it would make it
           a sixth colour. */}
       <Viewmodel groupRef={viewmodel} />
+
+      {/* The muzzle flash as a real light. No shadows — see the config note on
+          why M1 refused one and why it is affordable now. Colour is `flare`
+          rather than an accent: this lights the WORLD, which is graded to
+          luminance, so a hue here would be thrown away and would only risk
+          being mistaken for a sixth colour. */}
+      <pointLight
+        ref={muzzleLight}
+        intensity={0}
+        distance={16}
+        decay={2}
+        color={RAMP.flare}
+        castShadow={false}
+      />
     </group>
   );
 }

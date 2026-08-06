@@ -152,27 +152,28 @@ const ammoAfter = await page.evaluate(() => window.__steel.local.ammoMag);
 await page.mouse.up();
 
 {
-  // The pipeline's own per-frame reading picks the peak; the PNG that goes with
-  // it is the one measured downstream, so both halves describe the same frame.
-  let peak = 0;
-  for (let i = 1; i < burst.length; i++) {
-    if ((burst[i].measured ?? 0) > (burst[peak].measured ?? 0)) peak = i;
-  }
-  writeFileSync(`${OUT}/firing.png`, burst[peak].png);
-  // Without this check the firing frame silently becomes another still-room
-  // frame and the one measurement that exercises the accent path proves
-  // nothing. An earlier run captured while the player was dead.
+  /**
+   * EVERY frame of the burst is measured, not a chosen one.
+   *
+   * The first version kept the frame with the highest accent share. That works
+   * only while the shares differ — and they do not: the muzzle flash's core is
+   * pushed to near-white by design (art-direction §4), so it is bright without
+   * being SATURATED and every frame of a burst ties at 0.00%. The "peak" was
+   * therefore always frame zero, and the reported numbers moved with whether a
+   * flash happened to be live on that one frame rather than with the tuning.
+   *
+   * art-direction §5's budget is per-frame anyway — "Fail the frame above 5%" —
+   * so measuring all of them is both stronger and simpler than picking one.
+   */
   const fired = ammoBefore - ammoAfter;
   if (fired <= 0) {
     errors.push(`firing capture fired no rounds (mag ${ammoBefore} -> ${ammoAfter})`);
   }
-  rows.push({
-    station: "firing",
-    measured: burst[peak].measured,
-    file: "firing.png",
-    roundsFired: fired,
-    burstPeakOf: burst.length,
-  });
+  for (let i = 0; i < burst.length; i++) {
+    const file = `firing-${String(i).padStart(2, "0")}.png`;
+    writeFileSync(`${OUT}/${file}`, burst[i].png);
+    rows.push({ station: `firing ${i}`, measured: burst[i].measured, file, roundsFired: fired });
+  }
 }
 
 await browser.close();

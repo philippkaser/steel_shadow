@@ -180,6 +180,70 @@ export function FeelLab({ raidHttpUrl }: FeelLabProps) {
       { collapsed: true },
     ),
 
+    /**
+     * What the weapon does while you move. A third system alongside the two
+     * kick springs — see feel/locomotion.ts on why the phase is a DISTANCE.
+     */
+    locomotion: folder(
+      {
+        bobCycleMetres: slider(feel.view.bobCycleMetres, 0.4, 4, 0.05, (v) => {
+          feel.view.bobCycleMetres = v;
+        }),
+        bobSideMetres: slider(feel.view.bobSideMetres, 0, 0.12, 0.001, (v) => {
+          feel.view.bobSideMetres = v;
+        }),
+        bobUpMetres: slider(feel.view.bobUpMetres, 0, 0.12, 0.001, (v) => {
+          feel.view.bobUpMetres = v;
+        }),
+        bobSprintMult: slider(feel.view.bobSprintMult, 0, 4, 0.05, (v) => {
+          feel.view.bobSprintMult = v;
+        }),
+        bobCrouchMult: slider(feel.view.bobCrouchMult, 0, 2, 0.05, (v) => {
+          feel.view.bobCrouchMult = v;
+        }),
+        bobAdsMult: slider(feel.view.bobAdsMult, 0, 1, 0.01, (v) => {
+          feel.view.bobAdsMult = v;
+        }),
+        leanSideMetres: slider(feel.view.leanSideMetres, 0, 0.15, 0.001, (v) => {
+          feel.view.leanSideMetres = v;
+        }),
+        leanRollDeg: slider(feel.view.leanRollDeg, 0, 20, 0.1, (v) => {
+          feel.view.leanRollDeg = v;
+        }),
+        leanYawDeg: slider(feel.view.leanYawDeg, 0, 15, 0.1, (v) => {
+          feel.view.leanYawDeg = v;
+        }),
+        leanForwardMetres: slider(feel.view.leanForwardMetres, 0, 0.15, 0.001, (v) => {
+          feel.view.leanForwardMetres = v;
+        }),
+        leanApproachPerSec: slider(feel.view.leanApproachPerSec, 1, 30, 0.5, (v) => {
+          feel.view.leanApproachPerSec = v;
+        }),
+        landingReferenceMetres: slider(feel.view.landingReferenceMetres, 0.5, 10, 0.1, (v) => {
+          feel.view.landingReferenceMetres = v;
+        }),
+        landingDipMetres: slider(feel.view.landingDipMetres, 0, 0.4, 0.005, (v) => {
+          feel.view.landingDipMetres = v;
+        }),
+        landingPitchDeg: slider(feel.view.landingPitchDeg, 0, 30, 0.5, (v) => {
+          feel.view.landingPitchDeg = v;
+        }),
+        landingDecayPerSec: slider(feel.view.landingDecayPerSec, 0.5, 12, 0.1, (v) => {
+          feel.view.landingDecayPerSec = v;
+        }),
+        landingTrauma: slider(feel.view.landingTrauma, 0, 1.5, 0.01, (v) => {
+          feel.view.landingTrauma = v;
+        }),
+        fovPunchDeg: slider(feel.view.fovPunchDeg, 0, 20, 0.1, (v) => {
+          feel.view.fovPunchDeg = v;
+        }),
+        fovPunchReturnPerSec: slider(feel.view.fovPunchReturnPerSec, 1, 40, 0.5, (v) => {
+          feel.view.fovPunchReturnPerSec = v;
+        }),
+      },
+      { collapsed: true },
+    ),
+
     "health legibility": folder(
       {
         lowHealthFrac: slider(feel.view.lowHealthFrac, 0.05, 1, 0.01, (v) => {

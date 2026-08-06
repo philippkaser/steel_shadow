@@ -13,7 +13,7 @@
       [55, 0.62]
     ]
   },
-  "impulseNs": 26,
+  "impulseNs": 62,
   "reloadTicks": {
     "tactical": 56,
     "empty": 72
@@ -65,21 +65,21 @@
   },
   "recoil": {
     "camera": {
-      "kick": 2.6,
-      "kickYaw": 0.42,
+      "kick": 6.4,
+      "kickYaw": 0.9,
       "returnFrac": 0.7,
-      "risePerSec": 48,
-      "returnPerSec": 6.0,
-      "recentrePerSec": 40
+      "risePerSec": 96,
+      "returnPerSec": 5.0,
+      "recentrePerSec": 130
     },
     "viewmodel": {
-      "kickBack": 0.11,
-      "kickUp": 0.045,
-      "kickRotDeg": 8.5,
-      "risePerSec": 75,
-      "returnPerSec": 11
+      "kickBack": 0.24,
+      "kickUp": 0.1,
+      "kickRotDeg": 19,
+      "risePerSec": 110,
+      "returnPerSec": 7.5
     },
-    "traumaPerShot": 0.42
+    "traumaPerShot": 0.92
   },
   "audio": {
     "fire": "vk9_fire",

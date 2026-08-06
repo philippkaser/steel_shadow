@@ -52,6 +52,7 @@ import {
   type WireCommand,
 } from "@steel/shared";
 import { feel } from "../feel/config.ts";
+import { ViewmodelLocomotion, type LocomotionInput } from "../feel/locomotion.ts";
 import { CameraKick, TraumaShake, ViewmodelKick,
   healPose,
   reloadPose,
@@ -68,6 +69,13 @@ import { gameState } from "./state.ts";
 
 /** Reused every frame — the frame allocates nothing. */
 const reloadPoseScratch: ReloadPose = { offsetY: 0, offsetZ: 0, rotX: 0, rotZ: 0 };
+const locomotionInput: LocomotionInput = {
+  speed: 0,
+  strafe: 0,
+  forward: 0,
+  verticalSpeed: 0,
+  flags: 0,
+};
 
 const RAD_TO_DEG = 57.29577951308232;
 const quatScratch = { x: 0, y: 0, z: 0, w: 1 };
@@ -236,6 +244,9 @@ export class GameClient {
       this.steering.reset();
       this.cameraKick.reset();
       this.viewmodelKick.reset();
+      // Or the gun keeps the lean and the half-finished bob cycle from the life
+      // you just lost, and a respawn starts mid-stride.
+      this.locomotion.reset();
       this.shake.reset();
       effects.reset();
       this.spawned = false;
@@ -293,6 +304,7 @@ export class GameClient {
     effects.shotsFired++;
     this.cameraKick.addShot(shot.shotIndex);
     this.viewmodelKick.addShot();
+    this.fovPunch += feel.view.fovPunchDeg;
     this.shake.add(feel.view.traumaPerShot);
 
     effects.muzzleFlash(
@@ -349,6 +361,10 @@ export class GameClient {
    * player is actually watching.
    */
   private reloadTotalTicks = 0;
+  private readonly locomotion = new ViewmodelLocomotion();
+  /** FOV before the per-shot punch, so the two decay independently. */
+  private baseFov = 90;
+  private fovPunch = 0;
 
   private onLocalWeaponEvent(result: WeaponStepResult, _tick: number): void {
     if (result.reloadPhase === RELOAD_PHASE.Start) gameState.local.reloading = true;
@@ -459,6 +475,9 @@ export class GameClient {
       // half a magazine of climb.
       this.cameraKick.reset();
       this.viewmodelKick.reset();
+      // Or the gun keeps the lean and the half-finished bob cycle from the life
+      // you just lost, and a respawn starts mid-stride.
+      this.locomotion.reset();
       this.shake.add(0.6);
     }
     // Latch the tick death was OBSERVED on, and clear it on revival. The
@@ -522,6 +541,26 @@ export class GameClient {
     const firing = (this.prediction.weapon.lastButtons & (1 << BUTTON.Fire)) !== 0;
     this.cameraKick.update(dt, lookDelta.pitch, lookDelta.yaw, firing);
     this.viewmodelKick.update(dt, lookDelta.pitch, lookDelta.yaw);
+    // Locomotion, from the SIMULATED character rather than from the raw key
+    // set: `b` is the state both sides agree on, so the animation is driven by
+    // where the player actually is rather than by what they asked for and might
+    // not have got — walking into a wall with the key held bobs at zero.
+    const sim = this.prediction.state;
+    locomotionInput.speed = Math.sqrt(sim.vx * sim.vx + sim.vz * sim.vz);
+    locomotionInput.verticalSpeed = sim.vy;
+    locomotionInput.flags = sim.flags;
+    // Intent comes from the command, though — see the note in locomotion.ts
+    // about leaning off velocity making the gun answer late to every turn.
+    locomotionInput.strafe = this.input.lastMoveX;
+    locomotionInput.forward = this.input.lastMoveY;
+    this.locomotion.update(dt, locomotionInput);
+
+    // A landing shakes the camera through the SAME trauma model recoil uses.
+    // Sources add, which is the point: landing hard in the middle of a
+    // firefight should stack with the gun, not replace it.
+    const landed = this.locomotion.consumeLandingImpact();
+    if (landed > 0) this.shake.add(landed * feel.view.landingTrauma);
+
     this.shake.update(dt);
     this.input.applyRecoil(this.cameraKick.deltaPitch, this.cameraKick.deltaYaw);
     effects.update(dt);
@@ -617,19 +656,37 @@ export class GameClient {
         ? healPose(local.healProgress, reloadPoseScratch)
         : reloadPose(local.reloadProgress, reloadPoseScratch);
 
+    // Three independent systems, summed: kick, the reload/heal pose, and
+    // locomotion. Summing rather than blending is deliberate — each one owns a
+    // different cause, and a blend would mean firing while running produced
+    // less recoil than firing while standing.
+    const loco = this.locomotion;
+
     const vm = gameState.viewmodel;
-    vm.offsetX = this.viewmodelKick.offsetX;
-    vm.offsetY = this.viewmodelKick.offsetY + pose.offsetY;
-    vm.offsetZ = this.viewmodelKick.offsetZ + pose.offsetZ;
-    vm.rotX = this.viewmodelKick.rotX + pose.rotX;
-    vm.rotY = this.viewmodelKick.rotY;
-    vm.rotZ = this.viewmodelKick.rotZ + pose.rotZ;
+    vm.offsetX = this.viewmodelKick.offsetX + loco.offsetX;
+    vm.offsetY = this.viewmodelKick.offsetY + pose.offsetY + loco.offsetY;
+    vm.offsetZ = this.viewmodelKick.offsetZ + pose.offsetZ + loco.offsetZ;
+    vm.rotX = this.viewmodelKick.rotX + pose.rotX + loco.rotX;
+    vm.rotY = this.viewmodelKick.rotY + loco.rotY;
+    vm.rotZ = this.viewmodelKick.rotZ + pose.rotZ + loco.rotZ;
 
     const wantFov = local.ads ? feel.view.fovAds : feel.view.fovHip;
     const fovStep = feel.view.fovLerpPerSec * dt;
-    const fovDelta = wantFov - local.fov;
-    local.fov +=
+    const fovDelta = wantFov - this.baseFov;
+    this.baseFov +=
       fovDelta > fovStep ? fovStep : fovDelta < -fovStep ? -fovStep : fovDelta;
+
+    // The punch rides ON TOP of the ADS lerp rather than inside it, so a shot
+    // fired mid-scope does not fight the transition — and so the punch always
+    // decays to wherever the player currently is.
+    // EXPONENTIAL, not an approach rate. `x -= x * min(1, rate*dt)` collapses
+    // to "remove all of it" the moment `rate * dt` reaches 1 — at 9/s that is
+    // any frame longer than 111 ms, and the punch then does not exist at all
+    // on a machine having a bad time. It was invisible under SwiftShader for
+    // exactly that reason. `exp(-rate*dt)` decays the same amount per unit of
+    // TIME whatever the frame rate, which is what the config number claims.
+    this.fovPunch *= Math.exp(-feel.view.fovPunchReturnPerSec * dt);
+    local.fov = this.baseFov + this.fovPunch;
 
     this.connection.maybePing(nowMs);
     this.updateStats(nowMs);

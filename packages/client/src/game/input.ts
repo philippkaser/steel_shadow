@@ -197,6 +197,10 @@ export class InputSampler {
    * being rounded to the tick boundary. A 30 Hz grid is 33 ms, which at a
    * 250–400 ms TTK is 8–13% of a kill (docs/architecture.md §3).
    */
+  /** Last sampled move intent, -1..1. View-only; the sim reads the command. */
+  lastMoveX = 0;
+  lastMoveY = 0;
+
   sample(tickStartMs = performance.now()): WireCommand {
     let moveX = 0;
     let moveY = 0;
@@ -212,6 +216,12 @@ export class InputSampler {
       moveX *= inv;
       moveY *= inv;
     }
+
+    // Kept for the view layer. The viewmodel leans off INTENT rather than off
+    // velocity — see feel/locomotion.ts — and intent only exists here, because
+    // the command that carries it is quantised on its way out.
+    this.lastMoveX = moveX;
+    this.lastMoveY = moveY;
 
     let buttons = 0;
     if (this.down.has("Mouse0")) buttons |= 1 << BUTTON.Fire;

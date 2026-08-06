@@ -69,6 +69,9 @@ want them in separate terminals, are `bun run dev:raid` and `bun run dev:client`
 | `RMB` | aim down sights |
 | `R` | reload |
 | `Q` | use a health pack (1 s channel) |
+
+The viewmodel bobs, leans and dips on landing — all of it view-only, and all of
+it on sliders in the feel lab under `locomotion`.
 | `ESC` | release the pointer |
 
 While the mouse is captured the page swallows browser shortcuts, because `CTRL`

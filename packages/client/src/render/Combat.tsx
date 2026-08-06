@@ -86,7 +86,7 @@ export function Combat() {
         args={[undefined, undefined, MAX_FLASHES]}
         frustumCulled={false}
       >
-        <planeGeometry args={[0.36, 0.36]} />
+        <planeGeometry args={[0.52, 0.52]} />
         {/* The three-stop ramp lives in the texture — see accentTextures.ts.
             `color` stays white so the map's measured values arrive unmultiplied. */}
         <meshBasicMaterial
@@ -106,7 +106,7 @@ export function Combat() {
         args={[undefined, undefined, MAX_TRACERS]}
         frustumCulled={false}
       >
-        <boxGeometry args={[0.018, 0.018, 1]} />
+        <boxGeometry args={[0.045, 0.045, 1]} />
         <meshBasicMaterial
           color={new Color(ACCENT.tracer)}
           transparent
@@ -122,7 +122,7 @@ export function Combat() {
         args={[undefined, undefined, MAX_IMPACTS]}
         frustumCulled={false}
       >
-        <planeGeometry args={[0.13, 0.13]} />
+        <planeGeometry args={[0.22, 0.22]} />
         <meshBasicMaterial
           color={new Color(IMPACT_LUMINANCE)}
           transparent

@@ -1,0 +1,227 @@
+/**
+ * Viewmodel locomotion: bob, lean, and the landing dip.
+ *
+ * A view system, so nothing here can desync anything — but it runs continuously
+ * rather than occasionally, which makes it the one animation a player stares at
+ * for the whole session. The properties below are the ones that separate "the
+ * gun is being carried" from "an idle animation is playing".
+ */
+
+import { beforeEach, describe, expect, test } from "bun:test";
+import { MOVE, STATE } from "@steel/shared";
+import { feel, resetFeel } from "../src/feel/config.ts";
+import { type LocomotionInput, ViewmodelLocomotion } from "../src/feel/locomotion.ts";
+
+const DT = 1 / 60;
+
+function input(over: Partial<LocomotionInput> = {}): LocomotionInput {
+  return {
+    speed: 0,
+    strafe: 0,
+    forward: 0,
+    verticalSpeed: 0,
+    flags: STATE.Grounded,
+    ...over,
+  };
+}
+
+/** Run `seconds` of walking and return the peak absolute side-bob seen. */
+function peakBob(loco: ViewmodelLocomotion, over: Partial<LocomotionInput>, seconds = 2): number {
+  let peak = 0;
+  for (let t = 0; t < seconds; t += DT) {
+    loco.update(DT, input(over));
+    peak = Math.max(peak, Math.abs(loco.offsetX), Math.abs(loco.offsetY));
+  }
+  return peak;
+}
+
+beforeEach(() => {
+  resetFeel();
+});
+
+describe("bob", () => {
+  test("walking moves the gun", () => {
+    const loco = new ViewmodelLocomotion();
+    expect(peakBob(loco, { speed: MOVE.maxGroundSpeed })).toBeGreaterThan(0.005);
+  });
+
+  /**
+   * The property that makes the phase distance-driven rather than time-driven.
+   *
+   * A time-driven sine keeps swinging when you stop, which reads as the
+   * character breathing rather than walking, and it is the single most common
+   * way weapon bob is wrong.
+   */
+  test("standing still stops the cycle dead", () => {
+    const loco = new ViewmodelLocomotion();
+    peakBob(loco, { speed: MOVE.maxGroundSpeed });
+    // Now stand still and let the lean settle out.
+    for (let t = 0; t < 1; t += DT) loco.update(DT, input({ speed: 0 }));
+
+    const before = loco.offsetX;
+    for (let t = 0; t < 1; t += DT) loco.update(DT, input({ speed: 0 }));
+    expect(loco.offsetX).toBeCloseTo(before, 9);
+  });
+
+  test("walking into a wall does not bob at full amplitude", () => {
+    // Speed, not intent: the key is held but the solver reports nearly zero.
+    const walking = new ViewmodelLocomotion();
+    const stuck = new ViewmodelLocomotion();
+    const full = peakBob(walking, { speed: MOVE.maxGroundSpeed, forward: 1 });
+    const none = peakBob(stuck, { speed: 0.05, forward: 1 });
+    expect(none).toBeLessThan(full * 0.25);
+  });
+
+  test("mid-air does not bob — that is what gives a timer away", () => {
+    const loco = new ViewmodelLocomotion();
+    const airborne = peakBob(loco, { speed: MOVE.maxGroundSpeed, flags: 0, verticalSpeed: 2 });
+    // Only the lean survives, and the lean is zero with no input.
+    expect(airborne).toBeLessThan(0.002);
+  });
+
+  test("sprinting swings wider and aiming nearly stops it", () => {
+    const walk = peakBob(new ViewmodelLocomotion(), { speed: MOVE.maxGroundSpeed });
+    const sprint = peakBob(new ViewmodelLocomotion(), {
+      speed: MOVE.maxGroundSpeed,
+      flags: STATE.Grounded | STATE.Sprinting,
+    });
+    const ads = peakBob(new ViewmodelLocomotion(), {
+      speed: MOVE.maxGroundSpeed,
+      flags: STATE.Grounded | STATE.Ads,
+    });
+    expect(sprint).toBeGreaterThan(walk);
+    // A gun that swims while you are down the sights makes aiming a fight with
+    // the animation instead of with the other player.
+    expect(ads).toBeLessThan(walk * 0.35);
+  });
+
+  test("the vertical runs at twice the horizontal — two footfalls per sway", () => {
+    // Counted as zero-crossings of each axis over the same distance. Any other
+    // ratio reads as a limp.
+    const loco = new ViewmodelLocomotion();
+    let lastX = 0;
+    let lastY = 0;
+    let crossX = 0;
+    let crossY = 0;
+    // Skip the first frames: both start at zero and the lean is still settling.
+    for (let i = 0; i < 10; i++) loco.update(DT, input({ speed: MOVE.maxGroundSpeed }));
+    lastX = loco.offsetX;
+    lastY = loco.offsetY - -feel.view.bobUpMetres / 2;
+    for (let t = 0; t < 3; t += DT) {
+      loco.update(DT, input({ speed: MOVE.maxGroundSpeed }));
+      const y = loco.offsetY - -feel.view.bobUpMetres / 2;
+      if (Math.sign(loco.offsetX) !== Math.sign(lastX) && lastX !== 0) crossX++;
+      if (Math.sign(y) !== Math.sign(lastY) && lastY !== 0) crossY++;
+      lastX = loco.offsetX;
+      lastY = y;
+    }
+    expect(crossY / Math.max(1, crossX)).toBeGreaterThan(1.5);
+  });
+});
+
+describe("lean", () => {
+  test("strafing right tips the gun, and left mirrors it", () => {
+    const right = new ViewmodelLocomotion();
+    const left = new ViewmodelLocomotion();
+    for (let t = 0; t < 1; t += DT) {
+      right.update(DT, input({ speed: MOVE.maxGroundSpeed, strafe: 1 }));
+      left.update(DT, input({ speed: MOVE.maxGroundSpeed, strafe: -1 }));
+    }
+    expect(right.rotZ).toBeLessThan(0);
+    expect(left.rotZ).toBeGreaterThan(0);
+    expect(right.rotZ).toBeCloseTo(-left.rotZ, 6);
+  });
+
+  test("it eases in rather than snapping the frame a key is pressed", () => {
+    const loco = new ViewmodelLocomotion();
+    loco.update(DT, input({ speed: MOVE.maxGroundSpeed, strafe: 1 }));
+    const firstFrame = Math.abs(loco.rotZ);
+    for (let t = 0; t < 1; t += DT) {
+      loco.update(DT, input({ speed: MOVE.maxGroundSpeed, strafe: 1 }));
+    }
+    expect(firstFrame).toBeLessThan(Math.abs(loco.rotZ) * 0.5);
+  });
+
+  test("moving forward pushes the gun out, backing up pulls it in", () => {
+    const fwd = new ViewmodelLocomotion();
+    const back = new ViewmodelLocomotion();
+    for (let t = 0; t < 1; t += DT) {
+      fwd.update(DT, input({ speed: MOVE.maxGroundSpeed, forward: 1 }));
+      back.update(DT, input({ speed: MOVE.maxGroundSpeed, forward: -1 }));
+    }
+    expect(fwd.offsetZ).toBeLessThan(0);
+    expect(back.offsetZ).toBeGreaterThan(0);
+  });
+});
+
+describe("landing", () => {
+  /** Fall at `speed` for a moment, then touch down. */
+  function land(loco: ViewmodelLocomotion, speed: number): number {
+    for (let i = 0; i < 10; i++) {
+      loco.update(DT, input({ flags: 0, verticalSpeed: -speed }));
+    }
+    loco.update(DT, input({ flags: STATE.Grounded }));
+    return loco.consumeLandingImpact();
+  }
+
+  test("a landing reports an impact, and a harder one reports more", () => {
+    const soft = land(new ViewmodelLocomotion(), 2);
+    const hard = land(new ViewmodelLocomotion(), 7);
+    expect(soft).toBeGreaterThan(0);
+    expect(hard).toBeGreaterThan(soft);
+  });
+
+  test("the impact is read once and then gone", () => {
+    const loco = new ViewmodelLocomotion();
+    expect(land(loco, 7)).toBeGreaterThan(0);
+    // Consuming twice would shake the camera twice for one landing.
+    expect(loco.consumeLandingImpact()).toBe(0);
+  });
+
+  test("it is capped, so a fall from orbit is not an infinite dip", () => {
+    expect(land(new ViewmodelLocomotion(), 500)).toBeLessThanOrEqual(1);
+  });
+
+  /**
+   * Measured from the speed we were FALLING at, not the frame's velocity.
+   *
+   * By the time the solver reports `Grounded` the vertical velocity has been
+   * zeroed, so reading it on the landing frame makes every landing equally
+   * soft — which is the same shape of bug as reading a hitbox after the entity
+   * has already moved.
+   */
+  test("walking along the ground never triggers a landing", () => {
+    const loco = new ViewmodelLocomotion();
+    for (let t = 0; t < 2; t += DT) {
+      loco.update(DT, input({ speed: MOVE.maxGroundSpeed }));
+    }
+    expect(loco.consumeLandingImpact()).toBe(0);
+  });
+
+  test("the dip decays back to nothing", () => {
+    const loco = new ViewmodelLocomotion();
+    land(loco, 7);
+    loco.update(DT, input());
+    expect(loco.offsetY).toBeLessThan(0);
+    for (let t = 0; t < 3; t += DT) loco.update(DT, input());
+    expect(loco.offsetY).toBeCloseTo(0, 6);
+    expect(loco.rotX).toBeCloseTo(0, 6);
+  });
+});
+
+describe("reset", () => {
+  test("clears everything, as a respawn must", () => {
+    const loco = new ViewmodelLocomotion();
+    for (let t = 0; t < 1; t += DT) {
+      loco.update(DT, input({ speed: MOVE.maxGroundSpeed, strafe: 1, forward: 1 }));
+    }
+    loco.reset();
+    expect(loco.offsetX).toBe(0);
+    expect(loco.offsetY).toBe(0);
+    expect(loco.offsetZ).toBe(0);
+    expect(loco.rotX).toBe(0);
+    expect(loco.rotY).toBe(0);
+    expect(loco.rotZ).toBe(0);
+    expect(loco.consumeLandingImpact()).toBe(0);
+  });
+});

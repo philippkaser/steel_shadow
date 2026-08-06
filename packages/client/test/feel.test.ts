@@ -421,10 +421,14 @@ describe("trauma shake", () => {
     const s = new TraumaShake();
     s.add(1);
     const rate = feel.view.traumaDecayPerSec;
-    s.update(0.25);
-    expect(s.level).toBeCloseTo(1 - rate * 0.25, 6);
-    s.update(0.25);
-    expect(s.level).toBeCloseTo(1 - rate * 0.5, 6);
+    // Both samples derived from the rate so they stay INSIDE the decay window.
+    // Fixed 0.25 s steps sampled past zero the moment the gun got heavier and
+    // the decay rate went up, and a clamped zero is not evidence of anything.
+    const step = 0.4 / rate;
+    s.update(step);
+    expect(s.level).toBeCloseTo(0.6, 6);
+    s.update(step);
+    expect(s.level).toBeCloseTo(0.2, 6);
   });
 
   test("it reaches exactly zero and stops moving the camera", () => {

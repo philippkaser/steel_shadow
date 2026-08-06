@@ -149,6 +149,45 @@ export interface ViewFeel {
   /** Fraction of the channel spent lowering. The same again is spent raising. */
   healSettleFrac: number;
 
+  // --- locomotion -----------------------------------------------------------
+  /**
+   * Metres of travel per full bob cycle.
+   *
+   * A DISTANCE, not a frequency, because the phase is driven by how far the
+   * feet have gone rather than by a clock — see `feel/locomotion.ts`. A stride
+   * is about 1.6 m, and one cycle is two footfalls.
+   */
+  bobCycleMetres: number;
+  /** Sideways and vertical bob amplitude at full walking speed, metres. */
+  bobSideMetres: number;
+  bobUpMetres: number;
+  /** Multipliers on the amplitude in each stance. ADS is near zero on purpose. */
+  bobSprintMult: number;
+  bobCrouchMult: number;
+  bobAdsMult: number;
+  /** How far the gun slides and tips when strafing, metres and degrees. */
+  leanSideMetres: number;
+  leanRollDeg: number;
+  leanYawDeg: number;
+  /** How far it pushes away moving forward / pulls in moving back, metres. */
+  leanForwardMetres: number;
+  /** How fast the lean follows the input, 1/s. */
+  leanApproachPerSec: number;
+  /**
+   * Drop height that counts as a full-strength landing, metres.
+   *
+   * Honest units: the dip is normalised against the speed you reach falling
+   * this far, so "2.5" means a drop of two and a half metres lands at full
+   * strength rather than an unpicturable velocity threshold.
+   */
+  landingReferenceMetres: number;
+  /** How far the gun dips on a full-strength landing, metres and degrees. */
+  landingDipMetres: number;
+  landingPitchDeg: number;
+  landingDecayPerSec: number;
+  /** Trauma added by a full-strength landing. Feeds the same shake as recoil. */
+  landingTrauma: number;
+
   // --- shake ---------------------------------------------------------------
   /**
    * Trauma added per shot.
@@ -172,6 +211,33 @@ export interface ViewFeel {
   /** Seconds the muzzle flash is visible. Two frames at 60fps is 0.033. */
   flashSeconds: number;
   flashScale: number;
+  /**
+   * The muzzle flash as an actual LIGHT, and how far it reaches, in metres.
+   *
+   * M1 refused a light here — "a real light is a shadow-map update every time
+   * anyone pulls a trigger, and at 680 RPM across 8 players that is 90 of them
+   * a second". Two things changed. The gun now fires 3.7 rounds a second, and
+   * this light casts NO SHADOWS, so it costs a few extra terms in the forward
+   * pass and no render target at all.
+   *
+   * It matters more than it sounds: art-direction §6 wants "few lights, all
+   * motivated", and a gun going off in a dark room is the most motivated light
+   * source the game has. Without it the flash is a bright sticker in front of a
+   * scene that does not know it happened.
+   */
+  muzzleLightIntensity: number;
+  muzzleLightRangeMetres: number;
+  /**
+   * How far IN FRONT of the muzzle the light sits, metres.
+   *
+   * Not optional. A point light placed exactly at the muzzle is a few
+   * centimetres from the viewmodel's own geometry, and inverse-square falloff
+   * at that distance blows the gun to pure white on every shot while the room
+   * beyond it barely moves — the light ends up illuminating the one object it
+   * should be least interested in. Pushing it out past the barrel lights what
+   * the player is shooting AT, which is the point.
+   */
+  muzzleLightOffsetMetres: number;
   /** Metres/sec a tracer travels. Real rounds are instant; tracers are legible. */
   tracerSpeed: number;
   tracerLength: number;
@@ -226,6 +292,21 @@ export interface ViewFeel {
   fovAds: number;
   /** Degrees/sec the FOV moves between them. */
   fovLerpPerSec: number;
+  /**
+   * Degrees of FOV the shot punches outward, and how fast it comes back.
+   *
+   * The cue nothing else provides. Kick moves the aim, shake moves the frame,
+   * the flash lights it — but a momentary widening of the field is the one that
+   * reads as PRESSURE, because it is what a real lens does when something
+   * violent happens in front of it. It is also the difference between a gun
+   * that is loud and a gun that is heavy.
+   *
+   * Applied on top of the hip/ADS target rather than by moving that target, so
+   * it decays to whatever the player is currently doing instead of fighting
+   * the ADS lerp.
+   */
+  fovPunchDeg: number;
+  fovPunchReturnPerSec: number;
 }
 
 /** The sim numbers, mirrored so the lab can show and export them. */
@@ -290,25 +371,45 @@ function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
     healRollDeg: 46,
     healSettleFrac: 0.22,
 
-    traumaPerShot: cfg.recoil.traumaPerShot,
-    traumaPerHitTaken: 0.35,
-    traumaDecayPerSec: 1.6,
-    shakeMaxDeg: 2.2,
-    shakeMaxOffset: 0.035,
-    shakeFrequency: 18,
+    bobCycleMetres: 1.6,
+    bobSideMetres: 0.022,
+    bobUpMetres: 0.016,
+    bobSprintMult: 1.7,
+    bobCrouchMult: 0.55,
+    bobAdsMult: 0.18,
+    leanSideMetres: 0.03,
+    leanRollDeg: 4.5,
+    leanYawDeg: 2.2,
+    leanForwardMetres: 0.022,
+    leanApproachPerSec: 7,
+    landingReferenceMetres: 2.5,
+    landingDipMetres: 0.13,
+    landingPitchDeg: 9,
+    landingDecayPerSec: 3.4,
+    landingTrauma: 0.5,
 
-    flashSeconds: 0.045,
-    flashScale: 1,
-    tracerSpeed: 340,
-    tracerLength: 6,
-    tracerSeconds: 0.35,
+    traumaPerShot: cfg.recoil.traumaPerShot,
+    traumaPerHitTaken: 0.45,
+    traumaDecayPerSec: 2.2,
+    shakeMaxDeg: 3.4,
+    shakeMaxOffset: 0.075,
+    shakeFrequency: 11,
+
+    flashSeconds: 0.075,
+    flashScale: 2.3,
+    muzzleLightIntensity: 12,
+    muzzleLightRangeMetres: 18,
+    muzzleLightOffsetMetres: 1.1,
+    tracerSpeed: 260,
+    tracerLength: 9,
+    tracerSeconds: 0.42,
     // Every shot, now that the gun fires 3.7 rounds a second rather than 11.
     // The fraction existed because a tracer per round at 680 RPM is eleven
     // accent-coloured lines a second per shooter, which is a laser show and a
     // colour-budget problem. At this cadence it is neither.
     tracerFraction: 1,
     tracerStartMetres: 3.5,
-    impactSeconds: 0.35,
+    impactSeconds: 0.55,
 
     hitmarkerSeconds: 0.18,
     killmarkerSeconds: 0.45,
@@ -325,6 +426,8 @@ function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
     fovHip: 90,
     fovAds: 62,
     fovLerpPerSec: 420,
+    fovPunchDeg: 4.2,
+    fovPunchReturnPerSec: 9,
   };
 }
 

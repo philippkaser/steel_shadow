@@ -187,6 +187,18 @@ These are the ones that get violated by accident. Several should be CI checks
   hit would cost a correction and being shot would shove your aim.
 - Camera shake is a trauma model: `shake = trauma²`, linear decay, sources add.
   Never drive a sine directly.
+- **A decay toward zero is EXPONENTIAL, not an approach rate.** `x -= x *
+  min(1, rate*dt)` removes *all* of `x` on any frame longer than `1/rate`, so
+  the effect silently ceases to exist on a machine having a bad time — the FOV
+  punch was invisible under software rendering for exactly this. `x *=
+  exp(-rate*dt)` decays the same amount per unit of time at any frame rate.
+- **Weapon bob is phased by DISTANCE TRAVELLED, never by time.** A time-driven
+  sine keeps swinging when you stand still and does not widen when you sprint;
+  a distance-driven one does both for free, with no state machine.
+  `client/src/feel/locomotion.ts`.
+- **A muzzle light belongs in FRONT of the muzzle.** A point light at the muzzle
+  is centimetres from the viewmodel, and inverse-square blows the gun to white
+  on every shot while the room it is meant to light barely moves.
 
 ### Netcode
 

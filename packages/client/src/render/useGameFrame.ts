@@ -21,7 +21,7 @@
 import { useFrame } from "@react-three/fiber";
 import { ARCHETYPE, M1_DRONE, MOVE, STATE } from "@steel/shared";
 import type { RefObject } from "react";
-import type { Group, InstancedMesh, PerspectiveCamera } from "three";
+import type { Group, InstancedMesh, PerspectiveCamera, PointLight } from "three";
 import { Euler, Matrix4, Quaternion, Vector3 } from "three";
 import { feel } from "../feel/config.ts";
 import { gameState } from "../game/state.ts";
@@ -89,6 +89,7 @@ export function useGameFrame(
   ammoPickups: RefObject<InstancedMesh | null>,
   healthPickups: RefObject<InstancedMesh | null>,
   viewmodel: RefObject<Group | null>,
+  muzzleLight: RefObject<PointLight | null>,
 ): void {
   useFrame(({ camera, gl, scene }) => {
     const local = gameState.local;
@@ -117,6 +118,7 @@ export function useGameFrame(
     }
 
     updateViewmodel(viewmodel.current, camera);
+    updateMuzzleLight(muzzleLight.current);
 
     const capsuleMesh = capsules.current;
     const facingMesh = facings.current;
@@ -343,6 +345,39 @@ function updateViewmodel(group: Group | null, camera: { quaternion: Quaternion; 
   vmEuler.set(kick.rotX, kick.rotY, kick.rotZ, "YXZ");
   vmQuat.setFromEuler(vmEuler);
   group.quaternion.copy(camera.quaternion).multiply(vmQuat);
+}
+
+/**
+ * The muzzle flash, as a light the room can see.
+ *
+ * ONE light for every flash on screen rather than one each: it is driven by the
+ * brightest live flash, because two people firing in the same room at the same
+ * instant is not worth a second forward-pass light, and the brighter one is the
+ * one lighting the wall anyway.
+ *
+ * Intensity falls with `life²`, matching the quad's own fade — a light that
+ * outlived the flash that caused it would read as the room lighting itself.
+ */
+function updateMuzzleLight(light: PointLight | null): void {
+  if (light === null) return;
+  let best: (typeof gameState.effects.flashes)[number] | null = null;
+  for (const f of gameState.effects.flashes) {
+    if (!f.active) continue;
+    if (best === null || f.life > best.life) best = f;
+  }
+  if (best === null) {
+    if (light.intensity !== 0) light.intensity = 0;
+    return;
+  }
+  // Out in front of the barrel — see the config note on why this is not zero.
+  const push = feel.view.muzzleLightOffsetMetres;
+  light.position.set(
+    best.x + best.dirX * push,
+    best.y + best.dirY * push,
+    best.z + best.dirZ * push,
+  );
+  light.intensity = best.life * best.life * feel.view.muzzleLightIntensity;
+  light.distance = feel.view.muzzleLightRangeMetres;
 }
 
 const vmOffset = new Vector3();
