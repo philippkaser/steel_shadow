@@ -23,6 +23,7 @@
 
 import { hash32 } from "@steel/shared";
 import { feel } from "./config.ts";
+import { approachRate } from "./smoothing.ts";
 
 const DEG = 0.017453292519943295;
 
@@ -211,16 +212,26 @@ export class ViewmodelKick {
    * config value, which is exactly what CLAUDE.md forbids. A fractional rate
    * makes both halves of the spring dimensionless and leaves the config
    * numbers meaning one thing each.
+   *
+   * All three rates below go through `approachRate`, which is `1 - exp(-r·dt)`
+   * and not the `min(1, r·dt)` they used to be. The difference is not cosmetic
+   * here: `vmRisePerSec` is 110, so `min(1, 110·dt)` clamps to **1** on every
+   * frame longer than 9 ms. The rise was therefore not a spring at all at
+   * 60 fps — it was an assignment — and it only started behaving like one above
+   * 110 fps, which means the gun's kick had a different shape on every machine
+   * and got SOFTER the faster your computer was. Same defect as the FOV punch
+   * (CLAUDE.md, "a decay toward zero is exponential"), just pointing the other
+   * way because this one is a rise.
    */
   update(dt: number, lookDeltaPitch: number, lookDeltaYaw: number): void {
     const v = feel.view;
 
-    const back = Math.min(1, v.vmReturnPerSec * dt);
+    const back = approachRate(v.vmReturnPerSec, dt);
     this.targetZ += (0 - this.targetZ) * back;
     this.targetY += (0 - this.targetY) * back;
     this.targetRotX += (0 - this.targetRotX) * back;
 
-    const rise = Math.min(1, v.vmRisePerSec * dt);
+    const rise = approachRate(v.vmRisePerSec, dt);
     this.offsetZ += (this.targetZ - this.offsetZ) * rise;
     this.offsetY += (this.targetY - this.offsetY) * rise;
     this.rotX += (this.targetRotX - this.rotX) * rise;
@@ -237,7 +248,7 @@ export class ViewmodelKick {
     const rate = dt > 0 ? 1 / dt : 0;
     const wantX = clamp(lookDeltaYaw * rate * v.vmSwayPerRadPerSec, -v.vmSwayMax, v.vmSwayMax);
     const wantY = clamp(-lookDeltaPitch * rate * v.vmSwayPerRadPerSec, -v.vmSwayMax, v.vmSwayMax);
-    const swayK = Math.min(1, v.vmSwayReturnPerSec * dt);
+    const swayK = approachRate(v.vmSwayReturnPerSec, dt);
     this.swayX += (wantX - this.swayX) * swayK;
     this.swayY += (wantY - this.swayY) * swayK;
 

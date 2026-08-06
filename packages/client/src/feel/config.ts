@@ -176,6 +176,21 @@ export interface ViewFeel {
   bobSprintMult: number;
   bobCrouchMult: number;
   bobAdsMult: number;
+  /**
+   * How fast the STRIDE AMPLITUDE follows what the player is doing, 1/s.
+   *
+   * Everything that scales the bob is a step function: the stance multipliers
+   * above (press RMB and the target drops to 18% of itself in one frame), the
+   * ground solver's speed (Quake acceleration reaches full speed in about one
+   * tick), and being airborne (a boolean). Applied directly, each is a visible
+   * snap, and between them they cover aiming, sprinting, crouching, starting,
+   * stopping and jumping — very nearly everything a player does.
+   *
+   * So they are multiplied into one amplitude and this is the rate that
+   * amplitude eases at. At 9/s the half-life is 77 ms: fast enough that aiming
+   * still feels immediate, slow enough that nothing jumps.
+   */
+  strideBlendPerSec: number;
   /** How far the gun slides and tips when strafing, metres and degrees. */
   leanSideMetres: number;
   leanRollDeg: number;
@@ -249,6 +264,21 @@ export interface ViewFeel {
   landingDecayPerSec: number;
   /** Trauma added by a full-strength landing. Feeds the same shake as recoil. */
   landingTrauma: number;
+  /**
+   * How fast an IMPACT reaches full strength, 1/s. Landing and takeoff.
+   *
+   * These used to be step functions: touch down and the gun moved 13 cm in a
+   * single frame. That reads as an impact for exactly the reason it is wrong —
+   * it is a teleport that happens to be small, and at 30 fps it is a visible
+   * pop rather than a hit.
+   *
+   * So an impulse has an ATTACK as well as a decay, and this is the attack. At
+   * 55/s the half-life is 13 ms, which is under one frame at 60 Hz — sharp
+   * enough that nothing is softened, continuous enough that no frame teleports.
+   * The distinction worth keeping is that STATES ease and IMPACTS strike; this
+   * is what lets an impact strike without also being a discontinuity.
+   */
+  impactAttackPerSec: number;
 
   // --- shake ---------------------------------------------------------------
   /**
@@ -445,6 +475,7 @@ function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
     bobSprintMult: 1.7,
     bobCrouchMult: 0.55,
     bobAdsMult: 0.18,
+    strideBlendPerSec: 9,
     leanSideMetres: 0.03,
     leanRollDeg: 4.5,
     leanYawDeg: 2.2,
@@ -471,6 +502,7 @@ function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
     landingPitchDeg: 9,
     landingDecayPerSec: 3.4,
     landingTrauma: 0.5,
+    impactAttackPerSec: 55,
 
     traumaPerShot: cfg.recoil.traumaPerShot,
     traumaPerHitTaken: 0.45,

@@ -25,8 +25,21 @@ function input(over: Partial<LocomotionInput> = {}): LocomotionInput {
   };
 }
 
-/** Run `seconds` of walking and return the peak absolute side-bob seen. */
-function peakBob(loco: ViewmodelLocomotion, over: Partial<LocomotionInput>, seconds = 2): number {
+/**
+ * Run `seconds` of walking and return the peak absolute bob seen.
+ *
+ * `settleSeconds` runs first and is NOT measured. Stance changes are eased now
+ * rather than applied instantly, so a window that starts the moment ADS goes
+ * down measures the transition into the stance rather than the stance — which
+ * is a real thing to measure, just not the thing these tests are about.
+ */
+function peakBob(
+  loco: ViewmodelLocomotion,
+  over: Partial<LocomotionInput>,
+  seconds = 2,
+  settleSeconds = 0.5,
+): number {
+  for (let t = 0; t < settleSeconds; t += DT) loco.update(DT, input(over));
   let peak = 0;
   for (let t = 0; t < seconds; t += DT) {
     loco.update(DT, input(over));
@@ -69,16 +82,38 @@ describe("bob", () => {
    * character breathing rather than walking, and it is the single most common
    * way weapon bob is wrong.
    */
+  /**
+   * Stated as "the phase stops advancing", not "the offset stops changing".
+   *
+   * Those were the same assertion while the amplitude was applied instantly.
+   * They are not the same now the amplitude is eased: after you stop walking
+   * the gun keeps moving for ~200 ms as the stride fades out, which is the
+   * point of easing it. What must NOT happen is the cycle continuing to turn —
+   * a still player whose gun is still swinging is the exact failure this test
+   * is named after.
+   *
+   * A frozen phase with a decaying amplitude can only approach zero from the
+   * side it was on. A running one crosses zero twice a cycle. So: same sign
+   * throughout, and never further from zero than the frame before.
+   */
   test("standing still stops the cycle dead", () => {
     silenceIdle();
     const loco = new ViewmodelLocomotion();
     peakBob(loco, { speed: MOVE.maxGroundSpeed });
-    // Now stand still and let the lean settle out.
+    // Let the lean settle out; it is a different system and has its own tail.
     for (let t = 0; t < 1; t += DT) loco.update(DT, input({ speed: 0 }));
 
-    const before = loco.offsetX;
-    for (let t = 0; t < 1; t += DT) loco.update(DT, input({ speed: 0 }));
-    expect(loco.offsetX).toBeCloseTo(before, 9);
+    const sign = Math.sign(loco.offsetX);
+    let previous = Math.abs(loco.offsetX);
+    expect(previous).toBeGreaterThan(0);
+    for (let t = 0; t < 3; t += DT) {
+      loco.update(DT, input({ speed: 0 }));
+      expect(Math.sign(loco.offsetX) === sign || loco.offsetX === 0).toBe(true);
+      expect(Math.abs(loco.offsetX)).toBeLessThanOrEqual(previous);
+      previous = Math.abs(loco.offsetX);
+    }
+    // And it does get there, rather than parking at a permanent offset.
+    expect(previous).toBeLessThan(1e-6);
   });
 
   test("walking into a wall does not bob at full amplitude", () => {
@@ -453,11 +488,28 @@ describe("landing", () => {
 });
 
 describe("reset", () => {
+  /**
+   * Asserted one frame AFTER the reset, not on the reset itself.
+   *
+   * `reset()` writes the six outputs to zero directly, so reading them
+   * immediately proves nothing about the internal state that produces them —
+   * and that is exactly how `landingDip` came to be missing from the list. The
+   * frame after a respawn re-applied a dip from the death that had just been
+   * reset away. Every private accumulator has to be cleared, and the only way
+   * to see whether one was not is to run the thing.
+   */
   test("clears everything, as a respawn must", () => {
+    silenceIdle();
     const loco = new ViewmodelLocomotion();
+    // Land hard mid-stride, mid-lean, so every accumulator holds something.
     for (let t = 0; t < 1; t += DT) {
       loco.update(DT, input({ speed: MOVE.maxGroundSpeed, strafe: 1, forward: 1 }));
     }
+    for (let t = 0; t < 0.6; t += DT) {
+      loco.update(DT, input({ speed: MOVE.maxGroundSpeed, flags: 0, verticalSpeed: -9 }));
+    }
+    loco.update(DT, input({ speed: MOVE.maxGroundSpeed }));
+
     loco.reset();
     expect(loco.offsetX).toBe(0);
     expect(loco.offsetY).toBe(0);
@@ -466,5 +518,120 @@ describe("reset", () => {
     expect(loco.rotY).toBe(0);
     expect(loco.rotZ).toBe(0);
     expect(loco.consumeLandingImpact()).toBe(0);
+
+    // The frame the respawned player actually sees. A standing player holding
+    // no keys has nothing to animate, so every channel must still be zero.
+    loco.update(DT, input());
+    expect(Math.abs(loco.offsetX)).toBeLessThan(1e-9);
+    expect(Math.abs(loco.offsetY)).toBeLessThan(1e-9);
+    expect(Math.abs(loco.offsetZ)).toBeLessThan(1e-9);
+    expect(Math.abs(loco.rotX)).toBeLessThan(1e-9);
+    expect(Math.abs(loco.rotY)).toBeLessThan(1e-9);
+    expect(Math.abs(loco.rotZ)).toBeLessThan(1e-9);
+  });
+});
+
+/**
+ * ── Continuity ──────────────────────────────────────────────────────────────
+ *
+ * The claim these tests exist to protect is that there is no state change in
+ * this system that a player sees as a CUT. Every other test in this file
+ * measures a single behaviour in isolation; this one measures the seams between
+ * them, which is where the step functions were: stance was applied the frame a
+ * key went down, and the landing dip was written straight to full amplitude.
+ * Both looked fine in a screenshot and popped in motion.
+ *
+ * The property is stated as a REFINEMENT rather than as a threshold, because a
+ * threshold cannot tell the two cases apart. Halve the timestep and a continuous
+ * animation moves half as far per frame; a step function moves exactly as far,
+ * because a step is not a rate. Running the identical wall-clock timeline at
+ * 60 Hz and at 240 Hz and comparing the largest single-frame movement is
+ * therefore a direct test of "is anything in here discontinuous", with no number
+ * to keep in sync with the config.
+ */
+
+/** The timeline, as a function of elapsed seconds. One script, any timestep. */
+function script(t: number): Partial<LocomotionInput> {
+  const walk = MOVE.maxGroundSpeed;
+  // Every segment boundary below is a transition that used to be, or could
+  // become, a cut: entering and leaving each stance, both edges of a jump, a
+  // strafe reversal through zero, and coming to a stop.
+  if (t < 0.6) return {}; // stand
+  if (t < 1.8) return { speed: walk, forward: 1 }; // walk
+  if (t < 2.8) return { speed: walk, forward: 1, flags: STATE.Grounded | STATE.Sprinting };
+  if (t < 3.6) return { speed: walk * 0.5, forward: 1, flags: STATE.Grounded | STATE.Crouched };
+  if (t < 4.6) return { speed: walk * 0.5, forward: 1, flags: STATE.Grounded | STATE.Ads };
+  if (t < 5.1) return { speed: walk, forward: 1 }; // out of ADS
+  // Jump. Constant rise and fall speeds so the takeoff and landing impulses are
+  // the SAME at both timesteps — otherwise this would be comparing two
+  // different jumps and the ratio would mean nothing.
+  if (t < 5.4) return { speed: walk, forward: 1, verticalSpeed: 6.5, flags: 0 };
+  if (t < 5.9) return { speed: walk, forward: 1, verticalSpeed: -8, flags: 0 };
+  if (t < 6.9) return { speed: walk, forward: 1 }; // land, keep walking
+  if (t < 7.5) return { speed: walk, strafe: -1 }; // strafe left
+  if (t < 8.1) return { speed: walk, strafe: 1 }; // reverse, through zero
+  if (t < 8.7) return { speed: walk * 0.4, forward: -1 }; // back up
+  return {}; // stop dead
+}
+
+const TIMELINE_SECONDS = 9.5;
+
+/**
+ * The six things this system writes. Named rather than positional so a failure
+ * says `offsetX` instead of `[0]` — which channel stepped is the whole
+ * diagnostic, and `offsetX 1.20` needed no further investigation.
+ */
+const CHANNELS = ["offsetX", "offsetY", "offsetZ", "rotX", "rotY", "rotZ"] as const;
+type Channel = (typeof CHANNELS)[number];
+
+/** Largest single-frame movement in each channel over the whole timeline. */
+function maxFrameDeltas(dt: number): Record<Channel, number> {
+  const loco = new ViewmodelLocomotion();
+  const peak = { offsetX: 0, offsetY: 0, offsetZ: 0, rotX: 0, rotY: 0, rotZ: 0 };
+  const previous = { ...peak };
+  for (const c of CHANNELS) previous[c] = loco[c];
+  for (let t = 0; t < TIMELINE_SECONDS; t += dt) {
+    loco.update(dt, input(script(t)));
+    for (const c of CHANNELS) {
+      peak[c] = Math.max(peak[c], Math.abs(loco[c] - previous[c]));
+      previous[c] = loco[c];
+    }
+  }
+  return peak;
+}
+
+describe("continuity", () => {
+  /**
+   * The test. Four times the framerate, at most half the movement per frame —
+   * and in practice a third or less, because the attack envelopes are the
+   * fastest thing here and even they are exponential. A single step function
+   * anywhere in `update` puts one channel at a ratio of 1.0 and fails this.
+   */
+  test("no transition is a step: refining the timestep refines the motion", () => {
+    const coarse = maxFrameDeltas(1 / 60);
+    const fine = maxFrameDeltas(1 / 240);
+    const stepped = CHANNELS.filter((c) => fine[c] >= coarse[c] * 0.5).map(
+      (c) => `${c} ${(fine[c] / coarse[c]).toFixed(2)}`,
+    );
+    expect(stepped).toEqual([]);
+  });
+
+  /**
+   * And the same timeline at 60 Hz never moves the gun far enough in one frame
+   * to read as a jump. The ceiling is set by the fastest thing in the system,
+   * which is the landing: `impactAttackPerSec` covers ~60% of an impact in one
+   * 60 Hz frame and the dip is squared, so the bound is about
+   * `landingDipMetres x 0.6^2` = 4.7 cm. Six centimetres is that with room —
+   * still under a third of the length of the gun, and the one frame in the
+   * timeline that gets near it is the one where the player hits the floor,
+   * which is allowed to be abrupt. Everything else is an order of magnitude
+   * below.
+   */
+  test("nothing moves far enough in one 60Hz frame to read as a cut", () => {
+    const peak = maxFrameDeltas(1 / 60);
+    const tooFar = CHANNELS.filter((c) =>
+      c.startsWith("offset") ? peak[c] >= 0.06 : peak[c] >= 6 * (Math.PI / 180),
+    ).map((c) => `${c} ${peak[c].toFixed(4)}`);
+    expect(tooFar).toEqual([]);
   });
 });

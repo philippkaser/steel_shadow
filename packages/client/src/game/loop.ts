@@ -53,6 +53,7 @@ import {
 } from "@steel/shared";
 import { feel } from "../feel/config.ts";
 import { ViewmodelLocomotion, type LocomotionInput } from "../feel/locomotion.ts";
+import { approach } from "../feel/smoothing.ts";
 import { CameraKick, TraumaShake, ViewmodelKick,
   healPose,
   reloadPose,
@@ -69,6 +70,7 @@ import { gameState } from "./state.ts";
 
 /** Reused every frame — the frame allocates nothing. */
 const reloadPoseScratch: ReloadPose = { offsetY: 0, offsetZ: 0, rotX: 0, rotZ: 0 };
+const healPoseScratch: ReloadPose = { offsetY: 0, offsetZ: 0, rotX: 0, rotZ: 0 };
 const locomotionInput: LocomotionInput = {
   speed: 0,
   strafe: 0,
@@ -651,10 +653,23 @@ export class GameClient {
     // spring would freeze the weapon solid for the whole second.
     // Healing wins when both are somehow live: the reload is interrupted by
     // the pack going up, and drawing both at once folds the gun in half.
-    const pose =
-      local.healProgress > 0
-        ? healPose(local.healProgress, reloadPoseScratch)
-        : reloadPose(local.reloadProgress, reloadPoseScratch);
+    // The two scripted poses are SUMMED, not selected.
+    //
+    // Selecting cut between two different curves the instant a heal started
+    // mid-reload — the gun teleported from one pose to the other in a single
+    // frame. Summing removes the branch and the discontinuity in one move, and
+    // it needs no crossfade: both poses return exactly zero at progress 0 and
+    // 1, so whichever is not running contributes nothing, and if both somehow
+    // run at once they add rather than fight. It is the same rule the four
+    // animation systems already follow (architecture §22) applied one level
+    // down, which is why there is no blend weight anywhere in this file.
+    reloadPose(local.reloadProgress, reloadPoseScratch);
+    healPose(local.healProgress, healPoseScratch);
+    const pose = reloadPoseScratch;
+    pose.offsetY += healPoseScratch.offsetY;
+    pose.offsetZ += healPoseScratch.offsetZ;
+    pose.rotX += healPoseScratch.rotX;
+    pose.rotZ += healPoseScratch.rotZ;
 
     // Three independent systems, summed: kick, the reload/heal pose, and
     // locomotion. Summing rather than blending is deliberate — each one owns a
@@ -685,7 +700,7 @@ export class GameClient {
     // on a machine having a bad time. It was invisible under SwiftShader for
     // exactly that reason. `exp(-rate*dt)` decays the same amount per unit of
     // TIME whatever the frame rate, which is what the config number claims.
-    this.fovPunch *= Math.exp(-feel.view.fovPunchReturnPerSec * dt);
+    this.fovPunch = approach(this.fovPunch, 0, feel.view.fovPunchReturnPerSec, dt);
     local.fov = this.baseFov + this.fovPunch;
 
     this.connection.maybePing(nowMs);

@@ -33,6 +33,7 @@
 
 import { MOVE, STATE } from "@steel/shared";
 import { feel } from "./config.ts";
+import { approach, approachRate } from "./smoothing.ts";
 
 const DEG = Math.PI / 180;
 const TAU = 6.283185307179586;
@@ -67,14 +68,42 @@ export class ViewmodelLocomotion {
   private pitchLean = 0;
   /** Landing impact, 1 at touchdown decaying to 0. */
   private landing = 0;
-  /** Takeoff impulse, 1 the frame the feet leave decaying to 0. */
-  private takeoff = 0;
+  /**
+   * Takeoff and landing, as attack-decay ENVELOPES rather than steps.
+   *
+   * `*Impulse` is the decaying target an impact sets; `*Shown` chases it at
+   * `impactAttackPerSec`. Two lines each, and the result is an impact that
+   * strikes without any single frame teleporting — a step function is a
+   * discontinuity even when it is only 13 cm, and at 30 fps it pops.
+   */
+  private takeoffImpulse = 0;
+  private takeoffShown = 0;
   /** Smoothed vertical-velocity lag, in units of `airFloatReferenceMps`. */
   private float = 0;
   /** Seconds of idle. The ONE time-driven phase in this file — see `update`. */
   private idleTime = 0;
   /** How much of the idle is showing, 0..1. Fades against movement. */
   private idleBlend = 0;
+  /**
+   * How much of the walk cycle is showing, 0..1. The single eased amplitude.
+   *
+   * Every reason the stride should be smaller multiplies into this one number —
+   * how fast you are going, sprint, crouch, ADS, and being off the ground — and
+   * then the PRODUCT is eased once. That is both cheaper and better behaved
+   * than easing each factor: crouch-aiming while sprinting stops mid-transition
+   * arrives at the same place either way, but five springs can cross zero at
+   * different moments and wobble on the way.
+   *
+   * It is also the only place a transition can hide. Anything that scales the
+   * bob and is *not* in here is a step function by construction — which is
+   * exactly what the speed factor and the grounded gate used to be.
+   *
+   * Starts at ZERO, and `reset()` returns it there: a player who has just
+   * spawned is standing still, and starting at 1 gave every spawn and every
+   * respawn a 1.6 cm dip as the amplitude eased down to the stride nobody was
+   * taking.
+   */
+  private stride = 0;
   /** Vertical speed on the previous frame, for detecting the landing edge. */
   private wasAirborne = false;
   private fallSpeed = 0;
@@ -90,10 +119,18 @@ export class ViewmodelLocomotion {
     this.lean = 0;
     this.pitchLean = 0;
     this.landing = 0;
-    this.takeoff = 0;
+    // Both halves of both envelopes. `landingDip` was missing here: the
+    // outputs above are zeroed directly, so the first frame after a respawn
+    // looked correct and the SECOND one re-applied a dip from the death that
+    // had just been reset away.
+    this.takeoffImpulse = 0;
+    this.takeoffShown = 0;
+    this.landingImpulse = 0;
+    this.landingDip = 0;
     this.float = 0;
     this.idleTime = 0;
     this.idleBlend = 0;
+    this.stride = 0;
     this.wasAirborne = false;
     this.fallSpeed = 0;
   }
@@ -131,7 +168,10 @@ export class ViewmodelLocomotion {
       // make every kerb feel like a leap. Scaled by how hard the jump was, so
       // a low-gravity or crouch-jump variant costs no extra code.
       if (!this.wasAirborne && input.verticalSpeed > 0.5) {
-        this.takeoff = Math.min(1, input.verticalSpeed / Math.max(0.5, v.airFloatReferenceMps));
+        this.takeoffImpulse = Math.min(
+          1,
+          input.verticalSpeed / Math.max(0.5, v.airFloatReferenceMps),
+        );
       }
       this.fallSpeed = Math.max(this.fallSpeed, -input.verticalSpeed);
       this.wasAirborne = true;
@@ -142,7 +182,7 @@ export class ViewmodelLocomotion {
       // velocity nobody can picture.
       const reference = Math.sqrt(2 * 9.81 * Math.max(0.01, v.landingReferenceMetres));
       this.landing = Math.min(1, this.fallSpeed / reference);
-      this.landingDip = this.landing;
+      this.landingImpulse = this.landing;
       this.fallSpeed = 0;
     }
 
@@ -153,27 +193,45 @@ export class ViewmodelLocomotion {
     const wantFloat = grounded
       ? 0
       : Math.max(-1.5, Math.min(1.5, -input.verticalSpeed / Math.max(0.5, v.airFloatReferenceMps)));
-    this.float += (wantFloat - this.float) * (1 - Math.exp(-v.airFloatApproachPerSec * dt));
-    this.takeoff = Math.max(0, this.takeoff - v.jumpKickDecayPerSec * dt);
+    this.float = approach(this.float, wantFloat, v.airFloatApproachPerSec, dt);
+    // Attack chases a decaying target: it rises fast, then follows the target
+    // down. Two lines for a full envelope, and no frame is a step.
+    this.takeoffImpulse = Math.max(0, this.takeoffImpulse - v.jumpKickDecayPerSec * dt);
+    this.takeoffShown = approach(this.takeoffShown, this.takeoffImpulse, v.impactAttackPerSec, dt);
+    this.landingImpulse = Math.max(0, this.landingImpulse - v.landingDecayPerSec * dt);
+    this.landingDip = approach(this.landingDip, this.landingImpulse, v.impactAttackPerSec, dt);
 
     // ── bob ────────────────────────────────────────────────────────────────
     // Advanced by distance travelled, so the cycle is tied to the feet. Only
     // while grounded: bobbing in mid-air is the classic tell that a bob is
     // driven by a timer.
-    const speed = grounded ? input.speed : 0;
-    this.distance += speed * dt;
+    // Distance only advances on the ground — the phase is where your feet are,
+    // and in mid-air they are nowhere. It FREEZES rather than resetting, so the
+    // stride picks up where it left off on landing instead of restarting from
+    // the top of the cycle, which would be a second cut on the same edge.
+    this.distance += (grounded ? input.speed : 0) * dt;
     const cycle = Math.max(0.05, v.bobCycleMetres);
     const phase = (this.distance / cycle) * TAU;
 
-    // Scale with how fast you are actually going, so walking into a wall (speed
-    // ~0 with the key held) does not bob at full amplitude.
-    let amount = Math.min(1, speed / MOVE.maxGroundSpeed);
-    if (sprinting) amount *= v.bobSprintMult;
-    if (crouched) amount *= v.bobCrouchMult;
-    // ADS is the one place bob has to nearly vanish. A gun that swims while you
-    // are looking down the sights makes aiming feel like a fight with the
-    // animation rather than with the other player.
-    if (ads) amount *= v.bobAdsMult;
+    // Every input to the stride is a STEP. A key goes down and the stance
+    // multiplier changes in one frame; the ground solver reaches full speed in
+    // about one tick, so `speed` steps too; and `grounded` is a boolean. Used
+    // directly, each of those is a visible cut — the bob snapped out of
+    // existence the frame you jumped and snapped back the frame you landed, and
+    // because the phase FREEZES in mid-air it snapped back at whatever point of
+    // the sine it left off at, which is up to the full side amplitude in one
+    // frame. The higher the framerate the worse it looked, which is the
+    // signature of a step and is what the `continuity` tests measure.
+    //
+    // So: assemble the whole product, then ease it once.
+    let strideTarget = Math.min(1, input.speed / MOVE.maxGroundSpeed);
+    if (sprinting) strideTarget *= v.bobSprintMult;
+    if (crouched) strideTarget *= v.bobCrouchMult;
+    if (ads) strideTarget *= v.bobAdsMult;
+    if (!grounded) strideTarget = 0;
+    this.stride = approach(this.stride, strideTarget, v.strideBlendPerSec, dt);
+
+    const amount = this.stride;
 
     const bobX = Math.sin(phase) * v.bobSideMetres * amount;
     // Twice the rate: two footfalls per sway. `abs` on the vertical so both
@@ -189,7 +247,7 @@ export class ViewmodelLocomotion {
     // approach snaps straight to the target on any frame longer than
     // `1/rate`, so the ease-in silently disappears on a struggling machine —
     // which is the frame you least want an animation to change character on.
-    const leanRate = 1 - Math.exp(-v.leanApproachPerSec * dt);
+    const leanRate = approachRate(v.leanApproachPerSec, dt);
     this.lean += (input.strafe * amount - this.lean) * leanRate;
     this.pitchLean += (input.forward * amount - this.pitchLean) * leanRate;
 
@@ -207,7 +265,7 @@ export class ViewmodelLocomotion {
     // more distracting than no idle at all.
     this.idleTime += dt;
     const idleWanted = grounded ? 1 - Math.min(1, amount) : 0;
-    this.idleBlend += (idleWanted - this.idleBlend) * (1 - Math.exp(-v.idleFadePerSec * dt));
+    this.idleBlend = approach(this.idleBlend, idleWanted, v.idleFadePerSec, dt);
 
     const period = Math.max(0.2, v.idlePeriodSeconds);
     const slow = (this.idleTime / period) * TAU;
@@ -222,7 +280,7 @@ export class ViewmodelLocomotion {
     this.offsetY =
       bobY -
       this.landingDipCurrent() * v.landingDipMetres -
-      this.takeoff * v.jumpKickMetres +
+      this.takeoffShown * v.jumpKickMetres +
       this.float * v.airFloatMetres +
       idleY;
     // Moving forward pushes the gun away, backing up pulls it in. Small, and
@@ -233,16 +291,17 @@ export class ViewmodelLocomotion {
     this.rotY = this.lean * v.leanYawDeg * DEG + idleYaw;
     this.rotX =
       this.landingDipCurrent() * v.landingPitchDeg * DEG +
-      this.takeoff * v.jumpKickPitchDeg * DEG +
+      this.takeoffShown * v.jumpKickPitchDeg * DEG +
       this.float * v.airFloatPitchDeg * DEG +
       idlePitch;
 
-    // The dip decays on its own clock, after being read this frame.
-    this.landingDip = Math.max(0, this.landingDip - v.landingDecayPerSec * dt);
+    // The dip is driven entirely by the envelope above now — attack chasing a
+    // decaying impulse — so there is nothing left to decay here.
   }
 
-  /** Current landing dip, 0..1. Separate from `landing`, which is the impulse. */
+  /** Current landing dip, 0..1. Chases `landingImpulse` at the attack rate. */
   private landingDip = 0;
+  private landingImpulse = 0;
   private landingDipCurrent(): number {
     // Squared, so a small step off a kerb barely registers and a real drop
     // slams — the same shape as the trauma model, and for the same reason.

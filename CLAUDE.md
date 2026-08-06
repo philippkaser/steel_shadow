@@ -192,6 +192,19 @@ These are the ones that get violated by accident. Several should be CI checks
   the effect silently ceases to exist on a machine having a bad time — the FOV
   punch was invisible under software rendering for exactly this. `x *=
   exp(-rate*dt)` decays the same amount per unit of time at any frame rate.
+  This applies to RISES too, and it is worse there: `vmRisePerSec` is 110, so
+  `min(1, 110*dt)` clamps to 1 at both 30 and 60fps and the viewmodel kick was
+  not a spring at all on an ordinary machine — it was an assignment, and it only
+  became a spring above 110fps. Everything goes through
+  `client/src/feel/smoothing.ts`, which is the one implementation.
+- **Nothing in the viewmodel is ASSIGNED — every value is approached at a rate.**
+  States ease (`strideBlendPerSec`), impacts strike (`impactAttackPerSec`), and
+  every reason the bob should be smaller multiplies into one amplitude that is
+  eased once. Anything scaling the bob from outside that product is a step
+  function by construction: the speed factor and the `grounded` gate both were,
+  so the gun cut out of its stride the frame you jumped and cut back in when you
+  landed. Tested as a REFINEMENT — the same timeline at 4× the framerate must
+  move at most half as far per frame, which a step cannot do. §22.4.
 - **Viewmodel animation is four systems SUMMED, never blended.** Each owns one
   cause, so they compose without knowing about each other. A fifth is a new
   class summed at one place in the loop. `docs/architecture.md` §22.

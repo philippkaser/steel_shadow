@@ -1860,10 +1860,11 @@ Two honest gaps, neither urgent:
   the player putting the gun down, not the gun doing something — so it stays
   global even though it moves the viewmodel. Worth revisiting if a weapon ever
   needs a different one-handed pose.
-- **The idle is on the body, and that is arguable.** Breathing is the player,
-  but how much a gun sways while you breathe is a function of its weight. The
-  cheap version when it matters is a single `idleMult` on the weapon rather
-  than a second copy of all seven numbers.
+- **The idle is on the body, and that is the call.** Breathing is the player,
+  so the phase, the period and the two amplitudes are global. How much a given
+  gun sways while you breathe is a function of its weight, and the cheap
+  version of that when it matters is a single `idleMult` in
+  `ViewmodelPoseConfig` rather than a second copy of all seven numbers.
 
 ### 22.3 The tests that were quietly about nothing
 
@@ -1878,3 +1879,68 @@ zero the idle explicitly rather than loosening their claims.
 That pattern — a test that passes because a feature is absent — is worth
 watching for. It is the same shape as §17.7's "the suite stayed green because
 every M1 path was dark".
+
+### 22.4 Every transition is a rate, and the tests measure that directly
+
+Summing the systems solves how they COMPOSE. It says nothing about how each one
+gets from one state to the next, and that turned out to be where the visible
+problems were. Six of them, all the same shape: a value that a player changes
+with a keypress or an edge, written straight into the frame.
+
+The rule that came out of it:
+
+> **Nothing in the viewmodel may be assigned. Every value is approached at a
+> rate, and the rate is `1 - exp(-r·dt)`.**
+
+`client/src/feel/smoothing.ts` is the one implementation. It exists as a file
+rather than as four copies of one line because the two forms are easy to mix up
+and only one of them is correct:
+
+| Form | What it does | Where it breaks |
+|---|---|---|
+| `x += (t - x) · min(1, r·dt)` | linear fraction, clamped | reaches 1 on any frame longer than `1/r` — becomes an assignment |
+| `x += (t - x) · (1 - exp(-r·dt))` | same fraction per unit TIME | nowhere |
+
+The clamped form is not a rounding difference. `vmRisePerSec` is 110, so
+`min(1, 110·dt)` clamps to exactly 1 at both 30 and 60 fps: the viewmodel kick
+was **not a spring at all** on an ordinary machine, it was an assignment, and it
+only started behaving like a spring above 110 fps. Measured peak across
+30/60/144/240 fps was 0.180 → 0.210 → 0.206 → 0.201 — a 17% spread, and not
+monotonic, so the gun hit hardest at exactly 60 and got weaker in both
+directions. The same defect had already been found once, in the FOV punch (§20),
+which is why the rule is now a file.
+
+**States ease, impacts strike.** Two rates, and the distinction is the whole of
+the tuning:
+
+- A **state** is something the player is doing — sprinting, crouching, aiming,
+  moving, being airborne. It eases at `strideBlendPerSec` (9/s, 77 ms
+  half-life). All five multiply into ONE amplitude, `stride`, which is then
+  eased once. Anything that scales the bob and is not in that product is a step
+  function by construction, which is exactly what the speed factor and the
+  `grounded` gate used to be.
+- An **impact** is something that happened to the player — a takeoff, a
+  landing. It gets an attack–decay envelope: an impulse is set on the edge and
+  decays, and a shown value chases it at `impactAttackPerSec` (55/s, 13 ms
+  half-life). Two lines each. Fast enough to read as a hit, not so fast that any
+  single frame teleports — the landing used to move the gun 13 cm in one frame.
+
+The test is a REFINEMENT, not a threshold, because a threshold cannot tell the
+two cases apart. `locomotion.test.ts`'s `continuity` block runs one scripted
+timeline — every stance entered and left, both edges of a jump, a strafe
+reversal through zero, a stop — at 60 Hz and at 240 Hz, and requires the largest
+single-frame movement in all six output channels to at least halve. A continuous
+animation moves proportionally less per frame at a finer timestep; a step
+function moves exactly as far, because a step is not a rate. That is what caught
+the bob amplitude: `offsetX` came back at **1.17**, larger at the higher
+framerate, because a shorter frame lands the cut nearer the peak of the sine.
+
+Two more things fell out of writing it, which is the argument for the test:
+
+- `stride` initialised to 1, which meant every spawn and respawn began at full
+  bob amplitude and eased down — a 1.6 cm dip nobody had asked for.
+- The scripted poses were SELECTED (`healProgress > 0 ? healPose : reloadPose`),
+  a hard cut between two curves. They are summed now, like everything else in
+  §22.
+
+The one thing deliberately left abrupt is the frame you hit the floor.

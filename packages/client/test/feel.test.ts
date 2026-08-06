@@ -497,3 +497,83 @@ describe("the feel store", () => {
     expect(feel.view.camKickPitch).not.toBe(99);
   });
 });
+
+/**
+ * The kick must have the same SHAPE on every machine.
+ *
+ * This is the property that `Math.min(1, rate * dt)` silently broke. The rise
+ * rate is 110/s, so that expression clamps to 1 on any frame longer than 9 ms —
+ * meaning at 30 and 60 fps the viewmodel kick was not a spring at all, it was
+ * an assignment, and it only began behaving like a spring above 110 fps. The
+ * measured peak went 0.180 → 0.210 → 0.206 → 0.201 across 30/60/144/240 fps:
+ * a 17% spread, and NOT monotonic, so the gun hit hardest at 60 and got weaker
+ * in both directions from there. With `1 - exp(-rate * dt)` the same four
+ * framerates give 0.182 → 0.185 → 0.193 → 0.194.
+ *
+ * What is asserted is the PEAK, because that is the part a player sees, and
+ * because it is the only part of this spring a 30 Hz frame can resolve at all:
+ * the rise has a 6 ms half-life, so its transient is far below Nyquist at
+ * 30 fps and comparing the two curves through it would be comparing sampling
+ * artefacts. The return, at 5/s, is resolved everywhere and is checked
+ * separately below.
+ */
+describe("frame-rate independence", () => {
+  function peakKick(dt: number, seconds = 0.5): number {
+    const vm = new ViewmodelKick();
+    vm.addShot();
+    let peak = 0;
+    for (let t = 0; t < seconds; t += dt) {
+      vm.update(dt, 0, 0);
+      peak = Math.max(peak, vm.offsetZ);
+    }
+    return peak;
+  }
+
+  test("the peak of the viewmodel kick does not depend on framerate", () => {
+    const peaks = [1 / 30, 1 / 60, 1 / 144, 1 / 240].map((dt) => peakKick(dt));
+    const lo = Math.min(...peaks);
+    const hi = Math.max(...peaks);
+    // 10% across an 8x range of timesteps. The clamped form misses this at 17%.
+    expect(hi - lo).toBeLessThan(hi * 0.1);
+    // And it must not be a coincidence of two extremes: every framerate in
+    // between has to sit inside the band too.
+    for (const p of peaks) expect(p).toBeGreaterThan(hi * 0.9);
+  });
+
+  /**
+   * The return is the long half of the motion — 5/s, a 139 ms half-life — and
+   * it is what makes the gun settle rather than snap back. Unlike the rise it
+   * is comfortably resolved at 30 fps, so it can be compared as a trajectory.
+   */
+  test("the kick returns on the same schedule at any framerate", () => {
+    function tailAt(dt: number, times: number[]): number[] {
+      const vm = new ViewmodelKick();
+      vm.addShot();
+      const out: number[] = [];
+      let t = 0;
+      let i = 0;
+      while (i < times.length) {
+        vm.update(dt, 0, 0);
+        t += dt;
+        if (t >= times[i]!) {
+          out.push(vm.offsetZ);
+          i++;
+        }
+      }
+      return out;
+    }
+    const times = [0.15, 0.25, 0.35, 0.45, 0.6];
+    const reference = tailAt(1 / 240, times);
+    const scale = reference[0]!;
+    expect(scale).toBeGreaterThan(0);
+    for (const dt of [1 / 30, 1 / 60, 1 / 144]) {
+      const got = tailAt(dt, times);
+      const worst = Math.max(...got.map((x, k) => Math.abs(x - reference[k]!)));
+      // Against the first sample rather than each value: the last one is a few
+      // microns and a relative test there measures the noise floor. Part of
+      // what is left is honest sampling error, since a 30 Hz run can only
+      // report the tail to within one 33 ms frame of the time asked for.
+      expect(worst).toBeLessThan(scale * 0.2);
+    }
+  });
+});

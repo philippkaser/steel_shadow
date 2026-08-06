@@ -204,6 +204,13 @@ export function FeelLab({ raidHttpUrl }: FeelLabProps) {
         bobAdsMult: slider(feel.view.bobAdsMult, 0, 1, 0.01, (v) => {
           feel.view.bobAdsMult = v;
         }),
+        /* How fast the four multipliers above — plus speed and being airborne —
+           take effect. Drag it to the bottom of its range and every one of them
+           becomes the step function it used to be, which is the fastest way to
+           see what this number buys. */
+        strideBlendPerSec: slider(feel.view.strideBlendPerSec, 1, 40, 0.5, (v) => {
+          feel.view.strideBlendPerSec = v;
+        }),
         leanSideMetres: slider(feel.view.leanSideMetres, 0, 0.15, 0.001, (v) => {
           feel.view.leanSideMetres = v;
         }),
@@ -275,6 +282,13 @@ export function FeelLab({ raidHttpUrl }: FeelLabProps) {
         }),
         landingTrauma: slider(feel.view.landingTrauma, 0, 1.5, 0.01, (v) => {
           feel.view.landingTrauma = v;
+        }),
+        /* The ATTACK on both impacts — takeoff and landing. High is a hit, low
+           is a swell. It is deliberately much faster than the decay rates above
+           it: an impact should strike and then relax, and reversing that reads
+           as the gun anticipating the floor. */
+        impactAttackPerSec: slider(feel.view.impactAttackPerSec, 5, 120, 1, (v) => {
+          feel.view.impactAttackPerSec = v;
         }),
         fovPunchDeg: slider(feel.view.fovPunchDeg, 0, 20, 0.1, (v) => {
           feel.view.fovPunchDeg = v;
