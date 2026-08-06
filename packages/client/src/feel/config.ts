@@ -154,8 +154,19 @@ export interface ViewFeel {
    * Metres of travel per full bob cycle.
    *
    * A DISTANCE, not a frequency, because the phase is driven by how far the
-   * feet have gone rather than by a clock — see `feel/locomotion.ts`. A stride
-   * is about 1.6 m, and one cycle is two footfalls.
+   * feet have gone rather than by a clock — see `feel/locomotion.ts`.
+   *
+   * The number to sanity-check it against is CADENCE, not the distance itself.
+   * One cycle is two footfalls, so at `MOVE.maxGroundSpeed` of 6.2 m/s:
+   *
+   *     footfalls/s = 2 * speed / bobCycleMetres
+   *     stride      = speed / footfalls-per-second
+   *
+   * This was 1.6 m, which is 7.75 footfalls a second on an 80 cm stride — a
+   * sprint cadence played at double speed, and it read as hectic because it
+   * was. 4.6 m is 2.7 footfalls a second on a 2.3 m stride, which is a person
+   * running. `locomotion.test.ts` asserts the cadence stays human so this
+   * cannot drift back by someone nudging a number that looks like an amplitude.
    */
   bobCycleMetres: number;
   /** Sideways and vertical bob amplitude at full walking speed, metres. */
@@ -371,7 +382,7 @@ function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
     healRollDeg: 46,
     healSettleFrac: 0.22,
 
-    bobCycleMetres: 1.6,
+    bobCycleMetres: 4.6,
     bobSideMetres: 0.022,
     bobUpMetres: 0.016,
     bobSprintMult: 1.7,

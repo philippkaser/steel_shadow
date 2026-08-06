@@ -95,6 +95,28 @@ describe("bob", () => {
     expect(ads).toBeLessThan(walk * 0.35);
   });
 
+  /**
+   * The cadence, in footfalls per second, at full running speed.
+   *
+   * The complaint this comes from was "the movement sway is too fast, hectic".
+   * It was: a 1.6 m cycle is 7.75 footfalls a second on an 80 cm stride, which
+   * is not a gait any animal has. The bug was invisible in every other test
+   * here because they all measure amplitude, direction or whether the cycle
+   * stops — none of them looked at how FAST it went round.
+   *
+   * Asserted as a range rather than a value, because the honest claim is "a
+   * person could move like this", not "2.70".
+   */
+  test("the cadence is one a human could actually run at", () => {
+    const footfallsPerSecond = (2 * MOVE.maxGroundSpeed) / feel.view.bobCycleMetres;
+    expect(footfallsPerSecond).toBeGreaterThan(2);
+    expect(footfallsPerSecond).toBeLessThan(3.2);
+
+    const strideMetres = MOVE.maxGroundSpeed / footfallsPerSecond;
+    expect(strideMetres).toBeGreaterThan(1.6);
+    expect(strideMetres).toBeLessThan(3);
+  });
+
   test("the vertical runs at twice the horizontal — two footfalls per sway", () => {
     // Counted as zero-crossings of each axis over the same distance. Any other
     // ratio reads as a limp.
