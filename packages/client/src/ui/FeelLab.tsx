@@ -219,6 +219,27 @@ export function FeelLab({ raidHttpUrl }: FeelLabProps) {
         leanApproachPerSec: slider(feel.view.leanApproachPerSec, 1, 30, 0.5, (v) => {
           feel.view.leanApproachPerSec = v;
         }),
+        jumpKickMetres: slider(feel.view.jumpKickMetres, 0, 0.3, 0.005, (v) => {
+          feel.view.jumpKickMetres = v;
+        }),
+        jumpKickPitchDeg: slider(feel.view.jumpKickPitchDeg, 0, 25, 0.5, (v) => {
+          feel.view.jumpKickPitchDeg = v;
+        }),
+        jumpKickDecayPerSec: slider(feel.view.jumpKickDecayPerSec, 0.5, 20, 0.1, (v) => {
+          feel.view.jumpKickDecayPerSec = v;
+        }),
+        airFloatMetres: slider(feel.view.airFloatMetres, 0, 0.25, 0.005, (v) => {
+          feel.view.airFloatMetres = v;
+        }),
+        airFloatPitchDeg: slider(feel.view.airFloatPitchDeg, 0, 25, 0.5, (v) => {
+          feel.view.airFloatPitchDeg = v;
+        }),
+        airFloatReferenceMps: slider(feel.view.airFloatReferenceMps, 1, 20, 0.5, (v) => {
+          feel.view.airFloatReferenceMps = v;
+        }),
+        airFloatApproachPerSec: slider(feel.view.airFloatApproachPerSec, 1, 25, 0.5, (v) => {
+          feel.view.airFloatApproachPerSec = v;
+        }),
         landingReferenceMetres: slider(feel.view.landingReferenceMetres, 0.5, 10, 0.1, (v) => {
           feel.view.landingReferenceMetres = v;
         }),

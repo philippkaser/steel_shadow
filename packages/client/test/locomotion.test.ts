@@ -72,11 +72,33 @@ describe("bob", () => {
     expect(none).toBeLessThan(full * 0.25);
   });
 
-  test("mid-air does not bob — that is what gives a timer away", () => {
+  /**
+   * Mid-air has a POSE, but no cycle.
+   *
+   * This used to assert the offset was zero in mid-air, which was true only
+   * because there was no air animation yet — and it broke the moment one
+   * arrived, which is the right outcome for a test that had quietly become an
+   * assertion about a missing feature. What it is actually about is the
+   * giveaway that bob is on a timer: a gun that keeps stepping while your feet
+   * are nowhere near the ground. So it measures the CYCLE, not the offset.
+   */
+  test("mid-air holds a pose and does not keep stepping", () => {
     const loco = new ViewmodelLocomotion();
-    const airborne = peakBob(loco, { speed: MOVE.maxGroundSpeed, flags: 0, verticalSpeed: 2 });
-    // Only the lean survives, and the lean is zero with no input.
-    expect(airborne).toBeLessThan(0.002);
+    // Steady vertical speed, so the float settles and anything left moving is
+    // the walk cycle leaking into the air.
+    for (let t = 0; t < 1.5; t += DT) {
+      loco.update(DT, input({ speed: MOVE.maxGroundSpeed, flags: 0, verticalSpeed: -3 }));
+    }
+    let min = Infinity;
+    let max = -Infinity;
+    for (let t = 0; t < 1; t += DT) {
+      loco.update(DT, input({ speed: MOVE.maxGroundSpeed, flags: 0, verticalSpeed: -3 }));
+      min = Math.min(min, loco.offsetY);
+      max = Math.max(max, loco.offsetY);
+    }
+    expect(max - min).toBeLessThan(0.001);
+    // ...and the side bob, which has no air term at all, is flat.
+    expect(Math.abs(loco.offsetX)).toBeLessThan(0.002);
   });
 
   test("sprinting swings wider and aiming nearly stops it", () => {
@@ -173,6 +195,86 @@ describe("lean", () => {
     }
     expect(fwd.offsetZ).toBeLessThan(0);
     expect(back.offsetZ).toBeGreaterThan(0);
+  });
+});
+
+describe("jumping", () => {
+  /** Leave the ground at `speed` m/s upward. */
+  function takeOff(loco: ViewmodelLocomotion, speed = 6): void {
+    loco.update(DT, input({ flags: STATE.Grounded }));
+    loco.update(DT, input({ flags: 0, verticalSpeed: speed }));
+  }
+
+  test("leaving the ground drops the gun — the arms have not caught up", () => {
+    const loco = new ViewmodelLocomotion();
+    takeOff(loco);
+    expect(loco.offsetY).toBeLessThan(0);
+    expect(loco.rotX).toBeGreaterThan(0);
+  });
+
+  /**
+   * Walking off a ledge is a fall, not a jump.
+   *
+   * Without the upward check every kerb in the map would kick like a leap,
+   * which is worse than no takeoff animation at all — it would fire constantly
+   * while nothing about the movement felt like a jump.
+   */
+  test("stepping off a ledge does not kick", () => {
+    const jumped = new ViewmodelLocomotion();
+    const stepped = new ViewmodelLocomotion();
+    takeOff(jumped, 6);
+    stepped.update(DT, input({ flags: STATE.Grounded }));
+    stepped.update(DT, input({ flags: 0, verticalSpeed: -0.2 }));
+    expect(Math.abs(stepped.offsetY)).toBeLessThan(Math.abs(jumped.offsetY) * 0.35);
+  });
+
+  test("a bigger jump kicks harder, and it is capped", () => {
+    const small = new ViewmodelLocomotion();
+    const big = new ViewmodelLocomotion();
+    const huge = new ViewmodelLocomotion();
+    takeOff(small, 2);
+    takeOff(big, 6);
+    takeOff(huge, 90);
+    expect(big.offsetY).toBeLessThan(small.offsetY);
+    // Capped, or a fall down a lift shaft folds the gun through the floor.
+    expect(huge.offsetY).toBeGreaterThan(-1);
+  });
+
+  /**
+   * The whole arc from one rule: the gun lags the body.
+   *
+   * Rising it hangs low, falling it rides high, and the sign flips through the
+   * apex on its own. A pose keyed on "am I jumping" would need blending at
+   * both ends and would still be wrong on a fall nobody jumped into.
+   */
+  test("rising hangs the gun low and falling rides it high", () => {
+    const rising = new ViewmodelLocomotion();
+    const falling = new ViewmodelLocomotion();
+    for (let t = 0; t < 1; t += DT) {
+      rising.update(DT, input({ flags: 0, verticalSpeed: 5 }));
+      falling.update(DT, input({ flags: 0, verticalSpeed: -5 }));
+    }
+    expect(rising.offsetY).toBeLessThan(0);
+    expect(falling.offsetY).toBeGreaterThan(0);
+  });
+
+  test("the takeoff kick fades rather than persisting into the arc", () => {
+    const loco = new ViewmodelLocomotion();
+    takeOff(loco, 6);
+    const atTakeoff = loco.offsetY;
+    // Hold at the apex, where the float contributes nothing.
+    for (let t = 0; t < 1.5; t += DT) {
+      loco.update(DT, input({ flags: 0, verticalSpeed: 0 }));
+    }
+    expect(Math.abs(loco.offsetY)).toBeLessThan(Math.abs(atTakeoff) * 0.1);
+  });
+
+  test("the air pose clears once back on the ground", () => {
+    const loco = new ViewmodelLocomotion();
+    for (let t = 0; t < 1; t += DT) loco.update(DT, input({ flags: 0, verticalSpeed: -5 }));
+    for (let t = 0; t < 2; t += DT) loco.update(DT, input({ flags: STATE.Grounded }));
+    expect(loco.offsetY).toBeCloseTo(0, 4);
+    expect(loco.rotX).toBeCloseTo(0, 4);
   });
 });
 

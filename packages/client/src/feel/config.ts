@@ -185,6 +185,35 @@ export interface ViewFeel {
   /** How fast the lean follows the input, 1/s. */
   leanApproachPerSec: number;
   /**
+   * The takeoff kick: what the gun does the instant you leave the ground.
+   *
+   * A one-shot impulse on the grounded→airborne edge, separate from the
+   * continuous float below. The float alone is too gentle to register at the
+   * moment of a jump — the interesting frame is the first one, where the legs
+   * have pushed and the arms have not caught up yet.
+   */
+  jumpKickMetres: number;
+  jumpKickPitchDeg: number;
+  jumpKickDecayPerSec: number;
+  /**
+   * The mid-air float, as inertia against vertical velocity.
+   *
+   * One rule covering the whole arc, which is why there is no state machine
+   * here and no "apex" anything: the gun LAGS the body. Accelerating upward it
+   * hangs low, at the top of the arc it settles, and falling it rides high —
+   * and the landing dip takes over from there. A pose keyed on "am I jumping"
+   * would need blending at both ends and would still be wrong on a fall you
+   * did not jump into.
+   *
+   * `airFloatMetres` is the displacement at `airFloatReferenceMps` of vertical
+   * speed, so both numbers mean something on their own.
+   */
+  airFloatMetres: number;
+  airFloatPitchDeg: number;
+  airFloatReferenceMps: number;
+  airFloatApproachPerSec: number;
+
+  /**
    * Drop height that counts as a full-strength landing, metres.
    *
    * Honest units: the dip is normalised against the speed you reach falling
@@ -393,6 +422,14 @@ function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
     leanYawDeg: 2.2,
     leanForwardMetres: 0.022,
     leanApproachPerSec: 7,
+    jumpKickMetres: 0.075,
+    jumpKickPitchDeg: 6.5,
+    jumpKickDecayPerSec: 5.5,
+    airFloatMetres: 0.055,
+    airFloatPitchDeg: 5,
+    airFloatReferenceMps: 6,
+    airFloatApproachPerSec: 6,
+
     landingReferenceMetres: 2.5,
     landingDipMetres: 0.13,
     landingPitchDeg: 9,

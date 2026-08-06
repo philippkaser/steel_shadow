@@ -1,7 +1,8 @@
 /**
  * What the weapon does while you MOVE.
  *
- * Bob, strafe lean, the dip on landing. A third independent system alongside
+ * Bob, strafe lean, the jump, the arc, and the dip on landing. A third
+ * independent system alongside
  * camera kick and viewmodel kick, and independent for the same reason those two
  * are independent of each other: a gun that bobbed as a function of the recoil
  * spring would settle differently depending on whether you had just fired, and
@@ -66,6 +67,10 @@ export class ViewmodelLocomotion {
   private pitchLean = 0;
   /** Landing impact, 1 at touchdown decaying to 0. */
   private landing = 0;
+  /** Takeoff impulse, 1 the frame the feet leave decaying to 0. */
+  private takeoff = 0;
+  /** Smoothed vertical-velocity lag, in units of `airFloatReferenceMps`. */
+  private float = 0;
   /** Vertical speed on the previous frame, for detecting the landing edge. */
   private wasAirborne = false;
   private fallSpeed = 0;
@@ -81,6 +86,8 @@ export class ViewmodelLocomotion {
     this.lean = 0;
     this.pitchLean = 0;
     this.landing = 0;
+    this.takeoff = 0;
+    this.float = 0;
     this.wasAirborne = false;
     this.fallSpeed = 0;
   }
@@ -112,6 +119,14 @@ export class ViewmodelLocomotion {
     // `Grounded` the vertical velocity has already been zeroed, so reading it
     // here would make every landing equally soft.
     if (!grounded) {
+      // ── takeoff ─────────────────────────────────────────────────────────
+      // The grounded→airborne edge, and only when actually going UP: walking
+      // off a ledge is a fall, not a jump, and giving it the same kick would
+      // make every kerb feel like a leap. Scaled by how hard the jump was, so
+      // a low-gravity or crouch-jump variant costs no extra code.
+      if (!this.wasAirborne && input.verticalSpeed > 0.5) {
+        this.takeoff = Math.min(1, input.verticalSpeed / Math.max(0.5, v.airFloatReferenceMps));
+      }
       this.fallSpeed = Math.max(this.fallSpeed, -input.verticalSpeed);
       this.wasAirborne = true;
     } else if (this.wasAirborne) {
@@ -124,6 +139,16 @@ export class ViewmodelLocomotion {
       this.landingDip = this.landing;
       this.fallSpeed = 0;
     }
+
+    // ── mid-air float ──────────────────────────────────────────────────────
+    // The gun LAGS the body, which is one rule for the whole arc: rising it
+    // hangs low, at the top it settles, falling it rides high. Zeroed on the
+    // ground so the float cannot fight the bob or the landing dip.
+    const wantFloat = grounded
+      ? 0
+      : Math.max(-1.5, Math.min(1.5, -input.verticalSpeed / Math.max(0.5, v.airFloatReferenceMps)));
+    this.float += (wantFloat - this.float) * (1 - Math.exp(-v.airFloatApproachPerSec * dt));
+    this.takeoff = Math.max(0, this.takeoff - v.jumpKickDecayPerSec * dt);
 
     // ── bob ────────────────────────────────────────────────────────────────
     // Advanced by distance travelled, so the cycle is tied to the feet. Only
@@ -163,14 +188,21 @@ export class ViewmodelLocomotion {
     this.pitchLean += (input.forward * amount - this.pitchLean) * leanRate;
 
     this.offsetX = bobX + this.lean * v.leanSideMetres;
-    this.offsetY = bobY - this.landingDipCurrent() * v.landingDipMetres;
+    this.offsetY =
+      bobY -
+      this.landingDipCurrent() * v.landingDipMetres -
+      this.takeoff * v.jumpKickMetres +
+      this.float * v.airFloatMetres;
     // Moving forward pushes the gun away, backing up pulls it in. Small, and
     // the reason a corridor feels like it has depth.
     this.offsetZ = -this.pitchLean * v.leanForwardMetres;
 
     this.rotZ = -this.lean * v.leanRollDeg * DEG;
     this.rotY = this.lean * v.leanYawDeg * DEG;
-    this.rotX = this.landingDipCurrent() * v.landingPitchDeg * DEG;
+    this.rotX =
+      this.landingDipCurrent() * v.landingPitchDeg * DEG +
+      this.takeoff * v.jumpKickPitchDeg * DEG +
+      this.float * v.airFloatPitchDeg * DEG;
 
     // The dip decays on its own clock, after being read this frame.
     this.landingDip = Math.max(0, this.landingDip - v.landingDecayPerSec * dt);
