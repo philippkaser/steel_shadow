@@ -219,6 +219,27 @@ export function FeelLab({ raidHttpUrl }: FeelLabProps) {
         leanApproachPerSec: slider(feel.view.leanApproachPerSec, 1, 30, 0.5, (v) => {
           feel.view.leanApproachPerSec = v;
         }),
+        idleSideMetres: slider(feel.view.idleSideMetres, 0, 0.05, 0.0005, (v) => {
+          feel.view.idleSideMetres = v;
+        }),
+        idleUpMetres: slider(feel.view.idleUpMetres, 0, 0.05, 0.0005, (v) => {
+          feel.view.idleUpMetres = v;
+        }),
+        idleYawDeg: slider(feel.view.idleYawDeg, 0, 5, 0.05, (v) => {
+          feel.view.idleYawDeg = v;
+        }),
+        idlePitchDeg: slider(feel.view.idlePitchDeg, 0, 5, 0.05, (v) => {
+          feel.view.idlePitchDeg = v;
+        }),
+        idlePeriodSeconds: slider(feel.view.idlePeriodSeconds, 0.5, 12, 0.1, (v) => {
+          feel.view.idlePeriodSeconds = v;
+        }),
+        idleFadePerSec: slider(feel.view.idleFadePerSec, 0.2, 12, 0.1, (v) => {
+          feel.view.idleFadePerSec = v;
+        }),
+        idleAdsMult: slider(feel.view.idleAdsMult, 0, 1, 0.01, (v) => {
+          feel.view.idleAdsMult = v;
+        }),
         jumpKickMetres: slider(feel.view.jumpKickMetres, 0, 0.3, 0.005, (v) => {
           feel.view.jumpKickMetres = v;
         }),

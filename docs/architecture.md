@@ -1798,3 +1798,83 @@ and none of them can be produced here:
 
 The numbers now default to something inside the reference's tonal band. They are
 a starting position, not a decision.
+
+
+---
+
+## 22. Viewmodel animation, and where the seam is
+
+The viewmodel is driven by **four independent systems, summed** — not blended,
+not sequenced through a state machine:
+
+| System | Owns | Lives in |
+|---|---|---|
+| `CameraKick` | what recoil does to the AIM | `feel/recoil.ts` |
+| `ViewmodelKick` | what recoil does to the GUN | `feel/recoil.ts` |
+| `ViewmodelLocomotion` | bob, lean, jump, air, landing, idle | `feel/locomotion.ts` |
+| `reloadPose` / `healPose` | the two scripted actions | `feel/recoil.ts` |
+
+Summing rather than blending is the decision that keeps this tractable. Each
+system owns exactly one cause, so they compose without knowing about each
+other: firing while running produces the same recoil as firing while standing,
+and landing mid-reload does both. A blend tree would need a rule for every pair
+and would still be wrong for the third thing that happens at the same time.
+
+Adding a fifth is additive — a new class with `update(dt, input)` and offset
+fields, summed at the one place in `game/loop.ts` where the viewmodel is
+written. Nothing existing has to be touched.
+
+### 22.1 The gun's numbers travel with the gun
+
+The question that decides whether this survives M5's "second and third weapons"
+is not the systems — it is where the CONSTANTS live. Until now they all lived
+in one global `feel.view`, which meant a second weapon could not have a
+different rest pose, length, reload or sway. That would have surfaced as a
+rewrite on the day the second weapon landed.
+
+The split is now explicit, and it is a single question: **would this number be
+wrong if you swapped the model?**
+
+- **Yes → the weapon owns it.** Rest offset, model length and orientation,
+  sway, and the reload pose. These live in `ViewmodelPoseConfig` in the weapon
+  JSON, next to recoil, because architecture §8 already says a weapon is data
+  and recoil already proved the shape. A rifle rests further out, is four times
+  as long, and holds its magazine change longer — and none of that is client
+  code. `content.test.ts` asserts a second weapon can differ in every one.
+- **No → the body owns it.** Walk bob, strafe lean, the jump arc, the landing
+  dip, breathing, the trauma model, the FOV punch. One global set, because
+  duplicating them per weapon would mean a player whose GAIT changed when they
+  swapped guns.
+
+The pose block is **optional with defaults**, which is what lets a new weapon be
+a fire rate and a damage number on day one and grow a hand-tuned pose later.
+Optional is not unvalidated: a key that is present goes through the same range
+checks as everything else, so a gun resting three metres inside the camera is a
+build failure rather than something that ships.
+
+### 22.2 What is still global and probably should not be
+
+Two honest gaps, neither urgent:
+
+- **The heal pose is on the body, and it should be.** Using a health pack is
+  the player putting the gun down, not the gun doing something — so it stays
+  global even though it moves the viewmodel. Worth revisiting if a weapon ever
+  needs a different one-handed pose.
+- **The idle is on the body, and that is arguable.** Breathing is the player,
+  but how much a gun sways while you breathe is a function of its weight. The
+  cheap version when it matters is a single `idleMult` on the weapon rather
+  than a second copy of all seven numbers.
+
+### 22.3 The tests that were quietly about nothing
+
+Two tests in `locomotion.test.ts` asserted a value was ZERO where the real
+property was "no cycle" — mid-air offset, and standing-still offset. Both were
+true only because the feature that would break them did not exist yet, so each
+one silently became an assertion about a missing feature and failed the moment
+it arrived. Both now measure the thing they are named for: the mid-air one
+checks the pose does not oscillate, and the tests about other systems settling
+zero the idle explicitly rather than loosening their claims.
+
+That pattern — a test that passes because a feature is absent — is worth
+watching for. It is the same shape as §17.7's "the suite stayed green because
+every M1 path was dark".

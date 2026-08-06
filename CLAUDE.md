@@ -192,6 +192,14 @@ These are the ones that get violated by accident. Several should be CI checks
   the effect silently ceases to exist on a machine having a bad time — the FOV
   punch was invisible under software rendering for exactly this. `x *=
   exp(-rate*dt)` decays the same amount per unit of time at any frame rate.
+- **Viewmodel animation is four systems SUMMED, never blended.** Each owns one
+  cause, so they compose without knowing about each other. A fifth is a new
+  class summed at one place in the loop. `docs/architecture.md` §22.
+- **A viewmodel number that would be wrong on a different model belongs to the
+  WEAPON**, in `ViewmodelPoseConfig` next to recoil — rest pose, length,
+  orientation, sway, reload. Anything identical holding any gun (bob, lean,
+  jump, landing, breathing) stays global, or a player's gait changes when they
+  swap weapons.
 - **Weapon bob is phased by DISTANCE TRAVELLED, never by time.** A time-driven
   sine keeps swinging when you stand still and does not widen when you sprint;
   a distance-driven one does both for free, with no state machine.

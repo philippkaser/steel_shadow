@@ -15,6 +15,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { Glob } from "bun";
+import { readFileSync } from "node:fs";
 import { resolve } from "node:path";
 import {
   ALL_ENEMIES,
@@ -259,3 +260,67 @@ function rawMinimal(): Record<string, unknown> {
     assets: { viewmodel: "m.glb" },
   };
 }
+
+/**
+ * The animation ownership boundary, asserted.
+ *
+ * The question this answers is "will this still be manageable at five
+ * weapons". It is manageable exactly as long as the numbers that describe THE
+ * GUN travel with the gun — so these tests are about the seam, not about any
+ * particular value.
+ */
+describe("the viewmodel pose belongs to the weapon", () => {
+  /** The real shipped weapon JSON, so these test the thing that actually runs. */
+  function shippedVk9(): Record<string, unknown> {
+    const path = resolve(import.meta.dir, "../src/config/weapons/vk9.json");
+    return JSON.parse(readFileSync(path, "utf8")) as Record<string, unknown>;
+  }
+
+  test("a weapon that specifies nothing still gets a coherent pose", () => {
+    // A new weapon should be a fire rate and a damage number on day one, not
+    // eighteen animation values before it can be shot once.
+    const w = parseWeaponConfig("vk9", { ...shippedVk9(), viewmodel: undefined });
+    expect(w.viewmodel.lengthMetres).toBeGreaterThan(0);
+    expect(w.viewmodel.restZ).toBeLessThan(0);
+    expect(w.viewmodel.reloadDownFrac).toBeGreaterThan(0);
+  });
+
+  test("a second weapon can differ in every one of them", () => {
+    // The whole point: a rifle rests further out, is twice as long, faces a
+    // different way and reloads differently — and none of that is client code.
+    // Borrows vk9's key: ids come from the lock and are the one thing a new
+    // weapon cannot invent for itself. That rule is asserted elsewhere; this
+    // test is about the pose travelling with the weapon, not about ids.
+    const rifle = parseWeaponConfig("vk9", {
+      ...shippedVk9(),
+      viewmodel: {
+        restX: 0.2,
+        restZ: -0.45,
+        lengthMetres: 0.86,
+        yawDeg: 90,
+        swayMax: 0.09,
+        reloadDipMetres: 0.3,
+        reloadHoldFrac: 0.5,
+      },
+    });
+    const pistol = parseWeaponConfig("vk9", shippedVk9());
+    expect(rifle.viewmodel.lengthMetres).toBeGreaterThan(pistol.viewmodel.lengthMetres * 3);
+    expect(rifle.viewmodel.restZ).toBeLessThan(pistol.viewmodel.restZ);
+    expect(rifle.viewmodel.yaw).toBe(-pistol.viewmodel.yaw);
+    expect(rifle.viewmodel.swayMax).toBeGreaterThan(pistol.viewmodel.swayMax);
+    expect(rifle.viewmodel.reloadHoldFrac).toBeGreaterThan(pistol.viewmodel.reloadHoldFrac);
+    // ...and anything it did not mention still came from the defaults.
+    expect(rifle.viewmodel.restY).toBe(pistol.viewmodel.restY);
+  });
+
+  test("a present-but-nonsense value is a build failure, not a silent pose", () => {
+    // Optional does not mean unvalidated. A gun resting three metres inside
+    // the camera should fail the build, not ship.
+    expect(() =>
+      parseWeaponConfig("vk9", { ...shippedVk9(), viewmodel: { lengthMetres: 99 } }),
+    ).toThrow();
+    expect(() =>
+      parseWeaponConfig("vk9", { ...shippedVk9(), viewmodel: { reloadDownFrac: 0 } }),
+    ).toThrow();
+  });
+});

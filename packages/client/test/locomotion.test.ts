@@ -39,6 +39,23 @@ beforeEach(() => {
   resetFeel();
 });
 
+/**
+ * Silence the idle for a test that is measuring something else settle.
+ *
+ * The idle deliberately moves the gun while the player stands still, so any
+ * test whose claim is "this system comes to rest" has to exclude it or it is
+ * really asserting "the idle is off", which is not a thing anyone wants to be
+ * true. Zeroing the amplitudes is better than loosening those assertions:
+ * "the landing dip returns to zero" stays an exact claim, and it stays a claim
+ * about the landing dip.
+ */
+function silenceIdle(): void {
+  feel.view.idleSideMetres = 0;
+  feel.view.idleUpMetres = 0;
+  feel.view.idleYawDeg = 0;
+  feel.view.idlePitchDeg = 0;
+}
+
 describe("bob", () => {
   test("walking moves the gun", () => {
     const loco = new ViewmodelLocomotion();
@@ -53,6 +70,7 @@ describe("bob", () => {
    * way weapon bob is wrong.
    */
   test("standing still stops the cycle dead", () => {
+    silenceIdle();
     const loco = new ViewmodelLocomotion();
     peakBob(loco, { speed: MOVE.maxGroundSpeed });
     // Now stand still and let the lean settle out.
@@ -64,6 +82,7 @@ describe("bob", () => {
   });
 
   test("walking into a wall does not bob at full amplitude", () => {
+    silenceIdle();
     // Speed, not intent: the key is held but the solver reports nearly zero.
     const walking = new ViewmodelLocomotion();
     const stuck = new ViewmodelLocomotion();
@@ -160,6 +179,104 @@ describe("bob", () => {
       lastY = y;
     }
     expect(crossY / Math.max(1, crossX)).toBeGreaterThan(1.5);
+  });
+});
+
+describe("idle", () => {
+  /** Stand still for `seconds` and return the peak excursion on each axis. */
+  function stillFor(seconds: number, flags = STATE.Grounded) {
+    const loco = new ViewmodelLocomotion();
+    let px = 0;
+    let py = 0;
+    let pr = 0;
+    for (let t = 0; t < seconds; t += DT) {
+      loco.update(DT, input({ speed: 0, flags }));
+      px = Math.max(px, Math.abs(loco.offsetX));
+      py = Math.max(py, Math.abs(loco.offsetY));
+      pr = Math.max(pr, Math.abs(loco.rotY));
+    }
+    return { px, py, pr };
+  }
+
+  test("a still frame is not a frozen frame", () => {
+    const p = stillFor(6);
+    expect(p.px).toBeGreaterThan(0);
+    expect(p.py).toBeGreaterThan(0);
+    expect(p.pr).toBeGreaterThan(0);
+  });
+
+  /**
+   * Small enough that you notice its ABSENCE, not its presence.
+   *
+   * An idle competing with the walk bob is an idle that reads as a twitch, and
+   * one competing with recoil is one that reads as a broken gun.
+   */
+  test("it is far smaller than walking", () => {
+    const idle = stillFor(6).px;
+    const walking = peakBob(new ViewmodelLocomotion(), { speed: MOVE.maxGroundSpeed });
+    expect(idle).toBeLessThan(walking * 0.5);
+  });
+
+  /**
+   * The property that stops it reading as a loop.
+   *
+   * Two sines at a golden ratio of periods never come back into phase. At any
+   * integer ratio the gun visibly repeats every few seconds, and a repeat the
+   * eye can catch is more distracting than no idle at all — so this compares
+   * the pose one primary period apart and requires it to have MOVED ON.
+   */
+  test("it does not visibly repeat", () => {
+    const period = feel.view.idlePeriodSeconds;
+    const loco = new ViewmodelLocomotion();
+    const at: number[] = [];
+    let elapsed = 0;
+    let nextSample = period;
+    for (let t = 0; t < period * 4.5; t += DT) {
+      loco.update(DT, input({ speed: 0 }));
+      elapsed += DT;
+      if (elapsed >= nextSample) {
+        at.push(loco.offsetY);
+        nextSample += period;
+      }
+    }
+    // Sampled once per primary period: identical values would mean the whole
+    // thing is one sine wearing a disguise.
+    expect(at.length).toBeGreaterThanOrEqual(3);
+    const spread = Math.max(...at) - Math.min(...at);
+    expect(spread).toBeGreaterThan(feel.view.idleUpMetres * 0.2);
+  });
+
+  test("moving puts it away, and stopping brings it back", () => {
+    const loco = new ViewmodelLocomotion();
+    for (let t = 0; t < 3; t += DT) loco.update(DT, input({ speed: 0 }));
+    let movingPeak = 0;
+    for (let t = 0; t < 2; t += DT) {
+      loco.update(DT, input({ speed: MOVE.maxGroundSpeed, flags: STATE.Grounded | STATE.Ads }));
+      // ADS kills the bob, so what is left while moving is the idle fading out.
+      movingPeak = Math.max(movingPeak, Math.abs(loco.offsetX));
+    }
+    let stillPeak = 0;
+    for (let t = 0; t < 4; t += DT) {
+      loco.update(DT, input({ speed: 0 }));
+      stillPeak = Math.max(stillPeak, Math.abs(loco.offsetX));
+    }
+    expect(stillPeak).toBeGreaterThan(movingPeak);
+  });
+
+  test("aiming holds the breath without stopping it", () => {
+    const hip = stillFor(6).py;
+    const ads = stillFor(6, STATE.Grounded | STATE.Ads).py;
+    expect(ads).toBeLessThan(hip);
+    // Not zero: a held breath is still a breath, and a gun that goes perfectly
+    // rigid the instant you aim reads as the animation being switched off.
+    expect(ads).toBeGreaterThan(0);
+  });
+
+  test("it does not run in mid-air", () => {
+    // Nothing is breathing calmly halfway through a jump, and the air pose
+    // owns the frame there.
+    const air = stillFor(3, 0);
+    expect(air.px).toBeLessThan(1e-6);
   });
 });
 
@@ -270,6 +387,7 @@ describe("jumping", () => {
   });
 
   test("the air pose clears once back on the ground", () => {
+    silenceIdle();
     const loco = new ViewmodelLocomotion();
     for (let t = 0; t < 1; t += DT) loco.update(DT, input({ flags: 0, verticalSpeed: -5 }));
     for (let t = 0; t < 2; t += DT) loco.update(DT, input({ flags: STATE.Grounded }));
@@ -323,6 +441,7 @@ describe("landing", () => {
   });
 
   test("the dip decays back to nothing", () => {
+    silenceIdle();
     const loco = new ViewmodelLocomotion();
     land(loco, 7);
     loco.update(DT, input());

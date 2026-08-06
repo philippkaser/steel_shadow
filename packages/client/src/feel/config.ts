@@ -185,6 +185,28 @@ export interface ViewFeel {
   /** How fast the lean follows the input, 1/s. */
   leanApproachPerSec: number;
   /**
+   * The idle: what the frame does when the player does nothing.
+   *
+   * A held breath is the only thing in a first-person game that is on screen
+   * one hundred percent of the time, so it is the one animation that decides
+   * whether a still frame looks alive or looks paused. Deliberately small —
+   * the test is that you notice its ABSENCE, not its presence.
+   *
+   * `idlePeriodSeconds` is a breathing period; a resting adult is around four
+   * seconds. The second component runs at the golden ratio of it so the two
+   * never come back into phase and the motion has no visible loop.
+   */
+  idleSideMetres: number;
+  idleUpMetres: number;
+  idleYawDeg: number;
+  idlePitchDeg: number;
+  idlePeriodSeconds: number;
+  /** How fast the idle fades in as you stop and out as you move, 1/s. */
+  idleFadePerSec: number;
+  /** Held breath while aiming. Not zero — a held breath is still a breath. */
+  idleAdsMult: number;
+
+  /**
    * The takeoff kick: what the gun does the instant you leave the ground.
    *
    * A one-shot impulse on the grounded→airborne edge, separate from the
@@ -374,6 +396,7 @@ export interface FeelStore {
 function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
   const cam = cfg.recoil.camera;
   const vm = cfg.recoil.viewmodel;
+  const vp = cfg.viewmodel;
   return {
     camKickPitch: cam.kick / DEG,
     camKickYaw: cam.kickYaw / DEG,
@@ -387,25 +410,30 @@ function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
     vmKickRotDeg: vm.kickRotDeg / DEG,
     vmRisePerSec: vm.risePerSec,
     vmReturnPerSec: vm.returnPerSec,
-    vmSwayPerRadPerSec: 0.018,
-    vmSwayMax: 0.05,
-    vmSwayReturnPerSec: 9,
-    vmSwayYawDeg: 6.3,
-    vmSwayRollDeg: 4,
-    vmRestX: 0.13,
-    vmRestY: -0.12,
-    vmRestZ: -0.25,
-    vmModelLengthMetres: 0.22,
-    vmModelYawDeg: -90,
-    vmModelPitchDeg: 0,
-    vmModelRollDeg: 0,
+    // ── weapon-owned, read from the weapon ────────────────────────────────
+    // See `ViewmodelPoseConfig` in shared/config/content.ts for where the line
+    // between "the gun's numbers" and "the body's numbers" is drawn and why.
+    // Equipping a different weapon re-runs this function, so a rifle brings its
+    // own rest pose, length, sway and reload without a line of client code.
+    vmSwayPerRadPerSec: vp.swayPerRadPerSec,
+    vmSwayMax: vp.swayMax,
+    vmSwayReturnPerSec: vp.swayReturnPerSec,
+    vmSwayYawDeg: vp.swayYaw / DEG,
+    vmSwayRollDeg: vp.swayRoll / DEG,
+    vmRestX: vp.restX,
+    vmRestY: vp.restY,
+    vmRestZ: vp.restZ,
+    vmModelLengthMetres: vp.lengthMetres,
+    vmModelYawDeg: vp.yaw / DEG,
+    vmModelPitchDeg: vp.pitch / DEG,
+    vmModelRollDeg: vp.roll / DEG,
 
-    reloadDipMetres: 0.17,
-    reloadPullMetres: 0.06,
-    reloadRollDeg: 34,
-    reloadPitchDeg: 26,
-    reloadDownFrac: 0.28,
-    reloadHoldFrac: 0.34,
+    reloadDipMetres: vp.reloadDipMetres,
+    reloadPullMetres: vp.reloadPullMetres,
+    reloadRollDeg: vp.reloadRoll / DEG,
+    reloadPitchDeg: vp.reloadPitch / DEG,
+    reloadDownFrac: vp.reloadDownFrac,
+    reloadHoldFrac: vp.reloadHoldFrac,
 
     healDipMetres: 0.3,
     healRollDeg: 46,
@@ -422,6 +450,14 @@ function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
     leanYawDeg: 2.2,
     leanForwardMetres: 0.022,
     leanApproachPerSec: 7,
+    idleSideMetres: 0.0075,
+    idleUpMetres: 0.006,
+    idleYawDeg: 0.55,
+    idlePitchDeg: 0.4,
+    idlePeriodSeconds: 4,
+    idleFadePerSec: 2.2,
+    idleAdsMult: 0.35,
+
     jumpKickMetres: 0.075,
     jumpKickPitchDeg: 6.5,
     jumpKickDecayPerSec: 5.5,

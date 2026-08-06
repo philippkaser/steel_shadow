@@ -80,6 +80,59 @@ export interface RecoilConfig {
   traumaPerShot: number;
 }
 
+/**
+ * How a weapon SITS and MOVES — the animation numbers that belong to the gun.
+ *
+ * ── The boundary, and why it is where it is ─────────────────────────────────
+ *
+ * Viewmodel animation splits cleanly in two, and getting the split right is
+ * the whole of "will this be manageable when there are five weapons":
+ *
+ *   THE GUN owns anything that would be wrong if you swapped the model —
+ *   where it rests, how long it is, which way it faces, how it swings when
+ *   you turn, and what its reload looks like. A rifle rests further out, is
+ *   twice as long, and reloads for a second longer than a pistol. All of that
+ *   is HERE, alongside recoil, because architecture §8 already says a weapon
+ *   is data and recoil already proved the shape works.
+ *
+ *   THE BODY owns anything that would be identical holding a rifle, a pistol
+ *   or nothing at all — walk bob, strafe lean, the jump arc, the landing dip,
+ *   breathing. Those live in `client/src/feel/config.ts` as one global set,
+ *   because duplicating them per weapon would mean a player whose gait changed
+ *   when they swapped guns.
+ *
+ * Everything here is OPTIONAL. A weapon that says nothing gets the defaults
+ * below, which is what lets a new weapon be a fire rate and a damage number on
+ * day one and grow a hand-tuned pose later, rather than needing eighteen
+ * animation values before it can be shot once.
+ */
+export interface ViewmodelPoseConfig {
+  /** Rest offset from the eye, metres, view space (+x right, +y up, +z back). */
+  readonly restX: number;
+  readonly restY: number;
+  readonly restZ: number;
+  /** Length along the model's longest axis, metres. The model is scaled to it. */
+  readonly lengthMetres: number;
+  /** Rotation that faces the model down the camera's forward axis, radians. */
+  readonly yaw: number;
+  readonly pitch: number;
+  readonly roll: number;
+  /** Sway: how far the gun trails a turn, and how it tips doing it. */
+  readonly swayPerRadPerSec: number;
+  readonly swayMax: number;
+  readonly swayReturnPerSec: number;
+  /** Angles at the sway limit, radians. */
+  readonly swayYaw: number;
+  readonly swayRoll: number;
+  /** The reload pose. Radians and metres; fractions of the reload's duration. */
+  readonly reloadDipMetres: number;
+  readonly reloadPullMetres: number;
+  readonly reloadRoll: number;
+  readonly reloadPitch: number;
+  readonly reloadDownFrac: number;
+  readonly reloadHoldFrac: number;
+}
+
 export interface WeaponConfig {
   /** From ids.lock.json. Goes on the wire in SHOT_FIRED. */
   readonly id: number;
@@ -126,6 +179,8 @@ export interface WeaponConfig {
   readonly sprayResetTicks: number;
   readonly cone: ConeConfig;
   readonly recoil: RecoilConfig;
+  /** How the gun sits and moves. Defaulted when the weapon says nothing. */
+  readonly viewmodel: ViewmodelPoseConfig;
   readonly audio: Readonly<Record<string, string>>;
   readonly assets: Readonly<Record<string, string>>;
 }
@@ -275,6 +330,73 @@ function parseFireMode(what: string, v: unknown): FireMode {
  * never seen through this function and firing it. A claim about modularity that
  * cannot be executed is not a claim.
  */
+/**
+ * Defaults for the viewmodel pose, in the units the JSON uses.
+ *
+ * These are the VK-9's hand-tuned values, promoted to defaults because they
+ * are the only ones anyone has measured against a real model. A second weapon
+ * inherits a pose that is at least coherent and overrides what it disagrees
+ * with, which is the difference between adding a weapon in an afternoon and
+ * adding one after an animation pass.
+ */
+const VIEWMODEL_POSE_DEFAULTS = {
+  restX: 0.13,
+  restY: -0.12,
+  restZ: -0.25,
+  lengthMetres: 0.22,
+  yawDeg: -90,
+  pitchDeg: 0,
+  rollDeg: 0,
+  swayPerRadPerSec: 0.018,
+  swayMax: 0.05,
+  swayReturnPerSec: 9,
+  swayYawDeg: 6.3,
+  swayRollDeg: 4,
+  reloadDipMetres: 0.17,
+  reloadPullMetres: 0.06,
+  reloadRollDeg: 34,
+  reloadPitchDeg: 26,
+  reloadDownFrac: 0.28,
+  reloadHoldFrac: 0.34,
+} as const;
+
+/**
+ * Parse the optional `viewmodel` block.
+ *
+ * Optional, but not unvalidated: a key that IS present goes through the same
+ * range checks everything else does, so a typo is a build failure rather than
+ * a gun that quietly rests inside the camera.
+ */
+function parseViewmodelPose(key: string, raw: unknown): ViewmodelPoseConfig {
+  const d = VIEWMODEL_POSE_DEFAULTS;
+  const v = raw === undefined ? {} : obj(key, raw, "viewmodel");
+  const pick = (field: keyof typeof d, min?: number, max?: number): number =>
+    v[field] === undefined ? d[field] : num(key, v[field], `viewmodel.${field}`, min, max);
+
+  return {
+    restX: pick("restX", -1, 1),
+    restY: pick("restY", -1, 1),
+    restZ: pick("restZ", -2, 0),
+    lengthMetres: pick("lengthMetres", 0.02, 3),
+    yaw: pick("yawDeg", -360, 360) * DEG_TO_RAD,
+    pitch: pick("pitchDeg", -360, 360) * DEG_TO_RAD,
+    roll: pick("rollDeg", -360, 360) * DEG_TO_RAD,
+    swayPerRadPerSec: pick("swayPerRadPerSec", 0),
+    swayMax: pick("swayMax", 0, 1),
+    swayReturnPerSec: pick("swayReturnPerSec", 0),
+    swayYaw: pick("swayYawDeg", 0, 90) * DEG_TO_RAD,
+    swayRoll: pick("swayRollDeg", 0, 90) * DEG_TO_RAD,
+    reloadDipMetres: pick("reloadDipMetres", 0, 2),
+    reloadPullMetres: pick("reloadPullMetres", 0, 2),
+    reloadRoll: pick("reloadRollDeg", 0, 180) * DEG_TO_RAD,
+    reloadPitch: pick("reloadPitchDeg", 0, 180) * DEG_TO_RAD,
+    // The two fractions are clamped independently and the pose degrades
+    // gracefully if they sum past 1 — see `reloadPose` in feel/recoil.ts.
+    reloadDownFrac: pick("reloadDownFrac", 0.01, 0.98),
+    reloadHoldFrac: pick("reloadHoldFrac", 0, 0.98),
+  };
+}
+
 export function parseWeaponConfig(key: string, raw: unknown): WeaponConfig {
   const w = obj(key, raw, "root");
   const damage = obj(key, w.damage, "damage");
@@ -349,6 +471,7 @@ export function parseWeaponConfig(key: string, raw: unknown): WeaponConfig {
       },
       traumaPerShot: num(key, recoilRaw.traumaPerShot, "recoil.traumaPerShot", 0, 1),
     },
+    viewmodel: parseViewmodelPose(key, w.viewmodel),
     audio: strMap(key, w.audio, "audio"),
     assets: strMap(key, w.assets, "assets"),
   };

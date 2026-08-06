@@ -71,6 +71,10 @@ export class ViewmodelLocomotion {
   private takeoff = 0;
   /** Smoothed vertical-velocity lag, in units of `airFloatReferenceMps`. */
   private float = 0;
+  /** Seconds of idle. The ONE time-driven phase in this file — see `update`. */
+  private idleTime = 0;
+  /** How much of the idle is showing, 0..1. Fades against movement. */
+  private idleBlend = 0;
   /** Vertical speed on the previous frame, for detecting the landing edge. */
   private wasAirborne = false;
   private fallSpeed = 0;
@@ -88,6 +92,8 @@ export class ViewmodelLocomotion {
     this.landing = 0;
     this.takeoff = 0;
     this.float = 0;
+    this.idleTime = 0;
+    this.idleBlend = 0;
     this.wasAirborne = false;
     this.fallSpeed = 0;
   }
@@ -187,22 +193,49 @@ export class ViewmodelLocomotion {
     this.lean += (input.strafe * amount - this.lean) * leanRate;
     this.pitchLean += (input.forward * amount - this.pitchLean) * leanRate;
 
-    this.offsetX = bobX + this.lean * v.leanSideMetres;
+    // ── idle ───────────────────────────────────────────────────────────────
+    //
+    // The one TIME-driven phase in this file, and the exception proves the
+    // rule: bob is distance-driven because it is walking, and walking is a
+    // thing your feet do. Idle is breathing, and breathing carries on whether
+    // you are moving or not — so a clock is the correct source here and would
+    // be the wrong one three lines up.
+    //
+    // Two sines at a golden ratio of periods. The point is that they never
+    // come back into phase, so the motion has no loop the eye can catch — at
+    // any integer ratio the gun visibly repeats every few seconds, which is
+    // more distracting than no idle at all.
+    this.idleTime += dt;
+    const idleWanted = grounded ? 1 - Math.min(1, amount) : 0;
+    this.idleBlend += (idleWanted - this.idleBlend) * (1 - Math.exp(-v.idleFadePerSec * dt));
+
+    const period = Math.max(0.2, v.idlePeriodSeconds);
+    const slow = (this.idleTime / period) * TAU;
+    const fast = (this.idleTime / (period * 0.618)) * TAU;
+    const idleStrength = this.idleBlend * (ads ? v.idleAdsMult : 1);
+    const idleX = Math.sin(slow) * v.idleSideMetres * idleStrength;
+    const idleY = Math.sin(fast) * v.idleUpMetres * idleStrength;
+    const idleYaw = Math.sin(fast * 0.5) * v.idleYawDeg * DEG * idleStrength;
+    const idlePitch = Math.cos(slow) * v.idlePitchDeg * DEG * idleStrength;
+
+    this.offsetX = bobX + idleX + this.lean * v.leanSideMetres;
     this.offsetY =
       bobY -
       this.landingDipCurrent() * v.landingDipMetres -
       this.takeoff * v.jumpKickMetres +
-      this.float * v.airFloatMetres;
+      this.float * v.airFloatMetres +
+      idleY;
     // Moving forward pushes the gun away, backing up pulls it in. Small, and
     // the reason a corridor feels like it has depth.
     this.offsetZ = -this.pitchLean * v.leanForwardMetres;
 
     this.rotZ = -this.lean * v.leanRollDeg * DEG;
-    this.rotY = this.lean * v.leanYawDeg * DEG;
+    this.rotY = this.lean * v.leanYawDeg * DEG + idleYaw;
     this.rotX =
       this.landingDipCurrent() * v.landingPitchDeg * DEG +
       this.takeoff * v.jumpKickPitchDeg * DEG +
-      this.float * v.airFloatPitchDeg * DEG;
+      this.float * v.airFloatPitchDeg * DEG +
+      idlePitch;
 
     // The dip decays on its own clock, after being read this frame.
     this.landingDip = Math.max(0, this.landingDip - v.landingDecayPerSec * dt);
