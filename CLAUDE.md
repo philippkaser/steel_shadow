@@ -17,6 +17,7 @@ not started and is gated on the open decisions in the last section.
 | `instructions.md` | The brief. The pitch, the raid rules, the milestones, the perf budget. |
 | `docs/architecture.md` | Module boundaries, ECS components, binary protocol byte layout, raid/meta split, how content gets added. |
 | `docs/art-direction.md` | Measured palette, contrast tables, colour budget, rarity system, HUD rules. |
+| `docs/m2-review.md` | **Proposal, not accepted.** Review of the M2 milestone: G-buffer layout, pass order, where the dither goes, the colour-budget audit, the look lab. Settles nothing yet — see below. |
 
 Palette values in `docs/art-direction.md` were **measured** from `reference/` with
 Pillow + NumPy, not chosen by eye. Do not substitute your own hex values or
@@ -163,6 +164,14 @@ that **have not been accepted yet**: cutting SSR for planar reflections, fixed-
 rotation GTAO, pulling a minimal composite into M1, 200ms lag comp, adaptive
 interpolation, `KinematicCharacterController` for players, range-limiting the
 through-wall core glow, and the split-tone grade. Read them as open questions.
+
+`docs/m2-review.md` is a **second, newer proposal stack, also unaccepted.** Its
+five open questions (§6) block the pipeline half of M2 and none of them need an
+asset to answer: posterised vs continuous base, deferred-hybrid vs forward+mesh
+decals, HUD at output res with an upscaled bitmap font, whether ≤200 draw calls
+includes post passes, and whether 640×360 moves to M0. The last one has a
+deadline — M1 sign-off — because a gun signed off at native res is not the gun
+that ships at 360p.
 
 Blocking M0 (no safe default — ask, don't assume):
 
