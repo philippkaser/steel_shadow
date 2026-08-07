@@ -36,7 +36,7 @@
 import { mkdirSync, writeFileSync } from "node:fs";
 import { chromium } from "playwright";
 
-const URL_BASE = process.env.STEEL_URL ?? "http://localhost:3000";
+const URL_BASE = process.env.STEEL_URL ?? "http://localhost";
 const OUT = process.env.STEEL_SHOT_DIR ?? "/tmp/steel-frames";
 
 /**

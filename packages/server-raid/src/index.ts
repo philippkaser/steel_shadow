@@ -125,7 +125,7 @@ const server = Bun.serve<SocketData>({
     }
     if (url.pathname === "/dev/feel") {
       if (!FEEL_LAB) return new Response("feel lab disabled", { status: 404 });
-      // The client dev server is on :3000 and this is on :8080, so the lab's
+      // The client dev server is on :80 and this is on :8080, so the lab's
       // push is a cross-origin request and the browser preflights it. Wide-open
       // CORS is fine here and nowhere else: the endpoint only exists when
       // STEEL_FEEL_LAB=1, which is never true in a deployed build.

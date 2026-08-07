@@ -38,11 +38,20 @@ Bun runs the TypeScript directly; there is no build step.
 
 ```bash
 bun install
-bun run dev           # both processes → http://localhost:3000
+bun run dev           # both processes → http://localhost
 ```
 
-Open `http://localhost:3000` in two tabs and click to capture the mouse. No
+Open `http://localhost` in two tabs and click to capture the mouse. No
 query parameters needed.
+
+The client serves on **port 80**, so there is no port to type. That port is
+privileged — if `bun run dev` reports it cannot bind, either run as root, grant
+the capability once (`sudo setcap 'cap_net_bind_service=+ep' "$(which bun)"`),
+or set `CLIENT_PORT=3000` and use `http://localhost:3000` instead.
+
+The raid server is a separate process and stays on **8080**; the client opens a
+websocket to it directly, so that port has to be reachable from the browser as
+well. Point it somewhere else with `?raid=ws://host:port/ws`.
 
 `bun run dev` is **dev mode**: it starts in the dev room, accepts dev commands,
 and opens the feel lab's write endpoint. The client learns all of that from the

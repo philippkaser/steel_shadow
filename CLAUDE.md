@@ -368,9 +368,9 @@ Bun runs the TypeScript directly. There is no build step and no bundler config.
 
 ```bash
 bun install
-bun run dev          # BOTH, in dev mode → http://localhost:3000
+bun run dev          # BOTH, in dev mode → http://localhost   (client on :80)
 bun run dev:raid     # raid server alone → ws://localhost:8080/ws  (+ /health)
-bun run dev:client   # client alone      → http://localhost:3000
+bun run dev:client   # client alone      → http://localhost
 bun test             # unit + integration + end-to-end
 bun run check        # types, module boundaries, config ids, bandwidth budget
 bun run ids:sync     # append ids for new config files
@@ -384,6 +384,13 @@ endpoint open. From there `M` switches to `m0_room` and a normal game, without
 restarting anything. `bun run --cwd packages/server-raid start` is the plain
 server: `m0_room`, no dev, no lab. Dev mode is **opt-in, never "on unless
 production"** — a deployment that forgets an env var has to fail closed.
+
+The client dev server binds **port 80** (`CLIENT_PORT` to change it), so the
+game is `http://host/` with no port. Below 1024 is privileged: it needs root or
+`cap_net_bind_service`, and the server prints how to fix it rather than an
+EACCES stack. The raid server is a **separate process on 8080** — one port
+cannot carry both — so 8080 must be reachable from the browser too, or the
+websocket never opens. Nothing proxies `/ws` through the client server today.
 
 Raid server env: `PORT`, `STEEL_SEED`, `STEEL_PROPS` (sandbox crate count,
 default 24), `STEEL_DRONES` (default 0 — see the M2 polish notes), `STEEL_SNAPSHOT_LOSS` (default 0.02
