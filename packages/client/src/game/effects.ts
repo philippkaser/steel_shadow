@@ -11,13 +11,29 @@
  * test or scrubbed by the feel lab.
  */
 
-import { IMPACT_MATERIAL } from "@steel/shared";
+import { IMPACT_MATERIAL, hash32 } from "@steel/shared";
 import { feel } from "../feel/config.ts";
 
 export const MAX_FLASHES = 16;
 export const MAX_TRACERS = 64;
 export const MAX_IMPACTS = 64;
 export const MAX_DAMAGE_MARKS = 8;
+/**
+ * An impact is now FOUR things, so the pools it feeds are sized off it.
+ *
+ * It used to be one quad. `docs/art-direction.md` §4 point 2 makes the argument
+ * for why that could never work — "blood must be sold by MOTION; the spray
+ * particle at the moment of impact is the hit feedback, the decal is just
+ * residue" — and the same is true of concrete. A mark on a wall is what is left
+ * over; the event is the burst, the debris and the dust, and none of those
+ * existed.
+ *
+ * 24 debris per pool at up to 12 pieces per impact is two overlapping impacts
+ * before recycling starts, which at 250 RPM is 0.5 s of fire.
+ */
+export const MAX_BURSTS = 24;
+export const MAX_DEBRIS = 192;
+export const MAX_DUST = 48;
 
 export interface MuzzleFlash {
   active: boolean;
@@ -62,6 +78,76 @@ export interface Impact {
   decayPerSec: number;
 }
 
+/**
+ * The momentary flash at the point of impact. Short, bright, billboarded.
+ *
+ * Luminance, not accent: art-direction §4's five places do not include "a round
+ * hitting a wall", and putting this on the accent layer would make it a sixth
+ * colour rather than making it brighter (CLAUDE.md is explicit). It is
+ * near-white, which the budget metric ignores anyway — S>0.45 AND V>0.45, and
+ * white-hot fails the first test.
+ */
+export interface Burst {
+  active: boolean;
+  x: number;
+  y: number;
+  z: number;
+  /**
+   * The surface normal, kept so the render layer can hold the quad CLEAR of
+   * the surface it came off.
+   *
+   * A billboard faces the camera, so a quad centred on a wall is half inside
+   * that wall and z-fails away — which is why the burst and the dust were
+   * invisible in every capture while their pools said they were live. Two
+   * centimetres of offset is enough for a decal, which is flat against the
+   * surface, and nowhere near enough for a 90 cm billboard.
+   */
+  nx: number;
+  ny: number;
+  nz: number;
+  life: number;
+  decayPerSec: number;
+  /** Scale multiplier from the material — metal throws more light than flesh. */
+  size: number;
+}
+
+/**
+ * One piece of debris: a spark off metal, a chip off concrete, blood off a
+ * player. Integrated with gravity, stretched along its own velocity.
+ *
+ * `blood` is the one flag that changes which mesh draws it, because blood is
+ * the one kind that is allowed a hue and therefore the one kind that goes on
+ * the accent layer. Everything else is luminance.
+ */
+export interface Debris {
+  active: boolean;
+  x: number;
+  y: number;
+  z: number;
+  vx: number;
+  vy: number;
+  vz: number;
+  life: number;
+  decayPerSec: number;
+  size: number;
+  blood: boolean;
+}
+
+/** The expanding dust cloud. Dim, slow, and the longest-lived of the four. */
+export interface Dust {
+  active: boolean;
+  x: number;
+  y: number;
+  z: number;
+  /** Surface normal — see `Burst`. The dust GROWS, so it needs this most. */
+  nx: number;
+  ny: number;
+  nz: number;
+  life: number;
+  decayPerSec: number;
+  size: number;
+}
+
 /** A directional damage mark on the HUD. */
 export interface DamageMark {
   active: boolean;
@@ -91,6 +177,30 @@ function makeTracer(): Tracer {
   };
 }
 
+function makeBurst(): Burst {
+  return { active: false, x: 0, y: 0, z: 0, nx: 0, ny: 1, nz: 0, life: 0, decayPerSec: 1, size: 1 };
+}
+
+function makeDebris(): Debris {
+  return {
+    active: false,
+    x: 0,
+    y: 0,
+    z: 0,
+    vx: 0,
+    vy: 0,
+    vz: 0,
+    life: 0,
+    decayPerSec: 1,
+    size: 1,
+    blood: false,
+  };
+}
+
+function makeDust(): Dust {
+  return { active: false, x: 0, y: 0, z: 0, nx: 0, ny: 1, nz: 0, life: 0, decayPerSec: 1, size: 1 };
+}
+
 function makeImpact(): Impact {
   return {
     active: false,
@@ -110,6 +220,9 @@ export class Effects {
   readonly flashes: MuzzleFlash[] = Array.from({ length: MAX_FLASHES }, makeFlash);
   readonly tracers: Tracer[] = Array.from({ length: MAX_TRACERS }, makeTracer);
   readonly impacts: Impact[] = Array.from({ length: MAX_IMPACTS }, makeImpact);
+  readonly bursts: Burst[] = Array.from({ length: MAX_BURSTS }, makeBurst);
+  readonly debris: Debris[] = Array.from({ length: MAX_DEBRIS }, makeDebris);
+  readonly dust: Dust[] = Array.from({ length: MAX_DUST }, makeDust);
   readonly damageMarks: DamageMark[] = Array.from({ length: MAX_DAMAGE_MARKS }, () => ({
     active: false,
     dirYaw: 0,
@@ -135,6 +248,18 @@ export class Effects {
    * responsive on a bad connection.
    */
   private tracerCounter = 0;
+
+  /**
+   * Monotonic, and it has to be.
+   *
+   * CLAUDE.md: "A derived random value must be keyed on something MONOTONIC."
+   * The cone bug it is describing was `hash32(seed, shotIndex)` where
+   * `shotIndex` reset every burst, so every burst drew the identical sequence.
+   * Keying debris on the piece index alone would be the same mistake with a
+   * more visible symptom: every impact in the game throwing its material in the
+   * same twelve directions.
+   */
+  private debrisSeed = 0;
 
   private take<T extends { active: boolean; life: number }>(pool: T[]): T {
     let oldest = pool[0]!;
@@ -209,6 +334,21 @@ export class Effects {
     t.decayPerSec = 1 / Math.max(0.001, feel.view.tracerSeconds);
   }
 
+  /**
+   * A round arriving. Four effects, not one.
+   *
+   * The decal is the residue; the burst, the debris and the dust are the event.
+   * Which of them fire, and how hard, is the only place the material actually
+   * matters visually — art-direction gives no impact palette because there
+   * isn't one to give, so the differences are all in BEHAVIOUR:
+   *
+   *  - Concrete throws a lot of dust and a few dull chips. No spark.
+   *  - Metal throws sparks and almost no dust — bright, fast, gravity-bound.
+   *  - Flesh throws blood, which is the one hue on this list, and nothing else.
+   *    art-direction §4: the spray at the moment of impact IS the hit feedback,
+   *    the decal is just residue. It still is not the only channel — the
+   *    hitmarker and the ping carry that, per the same section.
+   */
   impact(
     x: number,
     y: number,
@@ -218,6 +358,7 @@ export class Effects {
     nz: number,
     material: number,
   ): void {
+    const v = feel.view;
     const i = this.take(this.impacts);
     i.active = true;
     i.x = x;
@@ -229,6 +370,97 @@ export class Effects {
     i.material = material;
     i.life = 1;
     i.decayPerSec = 1 / Math.max(0.001, feel.view.impactSeconds);
+
+    const flesh = material === IMPACT_MATERIAL.Flesh;
+    const metal = material === IMPACT_MATERIAL.Metal;
+
+    // The burst. Smallest on flesh, which does not spark.
+    const b = this.take(this.bursts);
+    b.active = true;
+    b.x = x + nx * 0.02;
+    b.y = y + ny * 0.02;
+    b.z = z + nz * 0.02;
+    b.nx = nx;
+    b.ny = ny;
+    b.nz = nz;
+    b.size = flesh ? v.impactBurstFleshMult : metal ? v.impactBurstMetalMult : 1;
+    b.life = 1;
+    b.decayPerSec = 1 / Math.max(0.001, v.impactBurstSeconds);
+
+    // Debris. Thrown into the hemisphere around the surface normal, which is
+    // where material actually comes off — spraying it along the incoming ray
+    // sends half of it into the wall.
+    const count = Math.round(
+      v.impactDebrisCount * (flesh ? v.bloodSprayCountMult : metal ? v.impactDebrisMetalMult : 1),
+    );
+    const speed = flesh ? v.bloodSpraySpeed : v.impactDebrisSpeed * (metal ? 1.35 : 1);
+    for (let k = 0; k < count; k++) {
+      const d = this.take(this.debris);
+      d.active = true;
+      d.x = b.x;
+      d.y = b.y;
+      d.z = b.z;
+      // A cone around the normal. `hash32` rather than `Math.random` so a
+      // recorded impact replays identically and the spread is testable —
+      // `this.debrisSeed` is monotonic, which CLAUDE.md requires of anything a
+      // derived random is keyed on. Keying it on `k` alone would give every
+      // impact in the game the same twelve directions.
+      const h1 = hash32(this.debrisSeed, k, 0x51ed);
+      const h2 = hash32(this.debrisSeed, k, 0x2f9d);
+      const h3 = hash32(this.debrisSeed, k, 0x7c1b);
+      const u1 = h1 / 4294967296;
+      const u2 = h2 / 4294967296;
+      const u3 = h3 / 4294967296;
+      // Cosine-ish hemisphere: `spread` at 1 is the full hemisphere, at 0 it is
+      // straight back down the normal.
+      const spread = flesh ? v.bloodSpraySpread : v.impactDebrisSpread;
+      const theta = u1 * 6.283185307179586;
+      const sinPhi = Math.sqrt(u2) * spread;
+      const cosPhi = Math.sqrt(Math.max(0, 1 - sinPhi * sinPhi));
+      // Build a basis around the normal. Any perpendicular will do — the
+      // azimuth is random, so the choice of tangent cannot bias the result.
+      const ax = Math.abs(nx) < 0.9 ? 1 : 0;
+      const ay = Math.abs(nx) < 0.9 ? 0 : 1;
+      let tx = ay * nz - 0 * ny;
+      let ty = 0 * nx - ax * nz;
+      let tz = ax * ny - ay * nx;
+      const tl = Math.hypot(tx, ty, tz) || 1;
+      tx /= tl;
+      ty /= tl;
+      tz /= tl;
+      const bx = ny * tz - nz * ty;
+      const by = nz * tx - nx * tz;
+      const bz = nx * ty - ny * tx;
+      const ct = Math.cos(theta) * sinPhi;
+      const st = Math.sin(theta) * sinPhi;
+      // Speed varies per piece; a burst where everything travels the same
+      // distance reads as a firework rather than as material coming off.
+      const s = speed * (0.45 + u3 * 0.55);
+      d.vx = (nx * cosPhi + tx * ct + bx * st) * s;
+      d.vy = (ny * cosPhi + ty * ct + by * st) * s;
+      d.vz = (nz * cosPhi + tz * ct + bz * st) * s;
+      d.blood = flesh;
+      d.size = (flesh ? v.bloodSpraySize : v.impactDebrisSize) * (0.6 + u3 * 0.8);
+      d.life = 1;
+      d.decayPerSec =
+        1 / Math.max(0.001, (flesh ? v.bloodSpraySeconds : v.impactDebrisSeconds) * (0.7 + u2 * 0.6));
+    }
+    this.debrisSeed++;
+
+    // Dust. Hard surfaces only — a body does not produce a cloud of concrete.
+    if (!flesh) {
+      const p = this.take(this.dust);
+      p.active = true;
+      p.x = b.x;
+      p.y = b.y;
+      p.z = b.z;
+      p.nx = nx;
+      p.ny = ny;
+      p.nz = nz;
+      p.size = metal ? v.impactDustMetalMult : 1;
+      p.life = 1;
+      p.decayPerSec = 1 / Math.max(0.001, v.impactDustSeconds);
+    }
   }
 
   confirmHit(headshot: boolean, killed: boolean): void {
@@ -275,6 +507,36 @@ export class Effects {
       p.life -= p.decayPerSec * dt;
       if (p.life <= 0) p.active = false;
     }
+    for (let i = 0; i < this.bursts.length; i++) {
+      const b = this.bursts[i]!;
+      if (!b.active) continue;
+      b.life -= b.decayPerSec * dt;
+      if (b.life <= 0) b.active = false;
+    }
+    // Debris is the only pool with its own integration. Gravity and drag, in
+    // honest units — m/s² and 1/s — because "0.94 per frame" is a number that
+    // means something different on every machine, which is the whole of §22.4.
+    const gravity = feel.view.impactDebrisGravity;
+    const dragK = Math.exp(-feel.view.impactDebrisDragPerSec * dt);
+    for (let i = 0; i < this.debris.length; i++) {
+      const d = this.debris[i]!;
+      if (!d.active) continue;
+      d.vy -= gravity * dt;
+      d.vx *= dragK;
+      d.vy *= dragK;
+      d.vz *= dragK;
+      d.x += d.vx * dt;
+      d.y += d.vy * dt;
+      d.z += d.vz * dt;
+      d.life -= d.decayPerSec * dt;
+      if (d.life <= 0) d.active = false;
+    }
+    for (let i = 0; i < this.dust.length; i++) {
+      const p = this.dust[i]!;
+      if (!p.active) continue;
+      p.life -= p.decayPerSec * dt;
+      if (p.life <= 0) p.active = false;
+    }
     for (let i = 0; i < this.damageMarks.length; i++) {
       const m = this.damageMarks[i]!;
       if (!m.active) continue;
@@ -290,6 +552,9 @@ export class Effects {
     for (const f of this.flashes) f.active = false;
     for (const t of this.tracers) t.active = false;
     for (const p of this.impacts) p.active = false;
+    for (const b of this.bursts) b.active = false;
+    for (const d of this.debris) d.active = false;
+    for (const p of this.dust) p.active = false;
     for (const m of this.damageMarks) m.active = false;
     this.hitmarker = 0;
     this.killmarker = 0;

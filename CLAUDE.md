@@ -220,6 +220,29 @@ These are the ones that get violated by accident. Several should be CI checks
 - **A muzzle light belongs in FRONT of the muzzle.** A point light at the muzzle
   is centimetres from the viewmodel, and inverse-square blows the gun to white
   on every shot while the room it is meant to light barely moves.
+- **An impact is an EVENT; the decal is what is left over.** art-direction §4
+  says it of blood — "sold by motion; the spray particle at the moment of impact
+  is the hit feedback, the decal is just residue" — and it is equally true of
+  concrete. Burst, debris, dust, then the mark. A single quad on a wall is a
+  placeholder, and it survived two milestones because no test asserted that a
+  round arriving produced anything in particular. §23.
+- **Material changes an impact's PROPORTIONS, never its colour.** There is no
+  impact palette because impacts are luminance; concrete dusts and barely
+  sparks, metal sparks and barely dusts, flesh sprays the one hue on the list.
+- **A camera-facing quad centred on a surface is half INSIDE it.** Hold bursts
+  and dust clear along the normal by their own RADIUS, not by a fixed offset —
+  anything that grows will bury a fixed one. §23.3.
+- **A cylindrical billboard's basis must be orthonormal, and `towards` is not a
+  unit vector.** `bx.copy(axis).multiplyScalar(dot)` mutates `bx`; the basis
+  then carries a scale factor of the camera distance in metres, and tracers
+  render as bars across the whole frame. One implementation,
+  `client/src/render/billboard.ts`, asserted orthonormal across four orders of
+  magnitude of distance.
+- **Texel centres never reach a texture's edge**, so `1 - v²` across `(y+0.5)/H`
+  leaves the outer rows at 23–41% alpha. Anything additive that does not fall to
+  zero at its own boundary is drawing its own geometry — a hard-edged rectangle
+  around every spark. And clamp before casting: a negative alpha rounds into a
+  `Uint8Array` as 255, which is the same square at full opacity.
 
 ### Netcode
 
@@ -368,8 +391,9 @@ outside production), `STEEL_DEV=1` (dev mode), `STEEL_MAP` (defaults to
 `dev_room` in dev mode and `m0_room` otherwise), `STEEL_FEEL_LAB` (follows
 `STEEL_DEV` unless set). Client query params: `?raid=ws://…`, `?loss=`,
 `?lab=1` (feel lab + look lab), `?dev=0`/`?dev=1` (override the dev panel, which
-otherwise follows the server), `?debug=1` (exposes `window.__steel` and
-`window.__steelPost`), `?look=1` (the look/perf HUD, otherwise follows the dev
+otherwise follows the server), `?debug=1` (exposes `window.__steel`,
+`window.__steelPost` and `window.__steelFeel` — the last is what lets a browser
+capture render an effect at an inspectable size without a rebuild), `?look=1` (the look/perf HUD, otherwise follows the dev
 panel), `?perf=1` (r3f-perf), `?post=0` (skip the post stack entirely),
 `?hud=0` (draw the world and nothing else — what the frame check measures).
 

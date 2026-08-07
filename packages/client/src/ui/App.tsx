@@ -1,6 +1,7 @@
 import { Canvas } from "@react-three/fiber";
 import { ALL_MAPS, WELCOME_FLAG } from "@steel/shared";
 import { useEffect, useRef, useState } from "react";
+import { feel } from "../feel/config.ts";
 import { GameClient } from "../game/loop.ts";
 import { gameState } from "../game/state.ts";
 import { Scene } from "../render/Scene.tsx";
@@ -127,7 +128,13 @@ export function App() {
     // outside the page (see the browser check in the README). Off by default so
     // nothing ships a global handle to the sim.
     if (new URLSearchParams(location.search).get("debug") === "1") {
-      (window as unknown as { __steel?: unknown }).__steel = gameState;
+      const w = window as unknown as { __steel?: unknown; __steelFeel?: unknown };
+      w.__steel = gameState;
+      // The feel store too. `__steelPost` already exposes the look config for
+      // the frame check; this is the same argument for the effect layer, and it
+      // is what makes an automated capture able to say "render the decal at 40
+      // cm so a human can see whether the texture is right" without a rebuild.
+      w.__steelFeel = feel;
     }
 
     const onLockChange = () => setLocked(document.pointerLockElement !== null);

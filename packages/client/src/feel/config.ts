@@ -302,7 +302,26 @@ export interface ViewFeel {
   // --- muzzle and tracers --------------------------------------------------
   /** Seconds the muzzle flash is visible. Two frames at 60fps is 0.033. */
   flashSeconds: number;
-  flashScale: number;
+  /**
+   * How wide the flash is, in METRES, seen from outside.
+   *
+   * Was `flashScale`, a multiplier on a 0.52 m quad — which is the shape
+   * CLAUDE.md calls "a multiplier bolted onto a config value to make its units
+   * work ... a hardcoded feel number wearing a disguise". A width is a width.
+   */
+  flashMetres: number;
+  /**
+   * And how wide it is when it is YOUR gun, in metres.
+   *
+   * A separate number, not a fraction, because the two are at wildly different
+   * distances from the eye — the world flash is metres away and this one is
+   * 55 cm, so what matters is the angle it subtends and only an explicit size
+   * can control that. It was a bare `0.55` multiplier in the render loop and
+   * the result was a flash covering ~60° of the screen: every shot whited out
+   * the impact it had just caused, so all the work at the far end of the round
+   * was invisible for the first 75 ms.
+   */
+  flashLocalMetres: number;
   /**
    * The muzzle flash as an actual LIGHT, and how far it reaches, in metres.
    *
@@ -349,7 +368,87 @@ export interface ViewFeel {
    * `useCombatFrame`.
    */
   tracerStartMetres: number;
+  /**
+   * How wide the tracer is across, in metres.
+   *
+   * A real 9 mm round is 9 mm. This is 13 cm, and that is not a mistake — at
+   * 640x360 internal, art-direction §7's resolution, one pixel subtends 0.14°,
+   * so a 9 mm streak 30 m away is 1/80th of a pixel and the dither eats it
+   * whole. The number is "how thick does the streak READ", which is the honest
+   * quantity for a thing whose entire job is legibility.
+   *
+   * Set at 6 cm first, which is about a pixel at 30 m and disappeared. The
+   * evidence for the larger number is that the tracers were LIKED when the
+   * billboard bug was accidentally scaling them by the camera distance — what
+   * was wrong with them was that the width changed shot to shot, not that they
+   * were fat. 13 cm is roughly 2 px at 30 m and 5 at 10 m.
+   */
+  tracerWidthMetres: number;
+  /** Seconds the decal a round leaves stays on the wall. */
   impactSeconds: number;
+  /** How wide the chip is, metres. A 9mm crater in concrete is a few cm. */
+  impactDecalMetres: number;
+
+  // --- impacts --------------------------------------------------------------
+  //
+  // An impact is four effects: a burst, debris, dust, and the decal above.
+  // See `game/effects.ts`. The numbers below are what separates "a round hit
+  // that wall" from the single flat quad this used to be.
+  /** Seconds the impact flash lives. Shorter than the muzzle flash. */
+  impactBurstSeconds: number;
+  /** Metres across at spawn. It shrinks over its life, like the muzzle flash. */
+  impactBurstScale: number;
+  /** Material multipliers on that size. Metal sparks bright, flesh does not. */
+  impactBurstMetalMult: number;
+  impactBurstFleshMult: number;
+  /** Pieces of debris per impact, before the material multiplier. */
+  impactDebrisCount: number;
+  impactDebrisMetalMult: number;
+  /** Metres/sec each piece leaves at, before its own 0.45-1.0 variation. */
+  impactDebrisSpeed: number;
+  /**
+   * How wide the cone is, 0..1, where 1 is the full hemisphere around the
+   * surface normal and 0 is straight back along it.
+   */
+  impactDebrisSpread: number;
+  /** Metres/sec^2. Real gravity is 9.81; sparks read better a little heavier. */
+  impactDebrisGravity: number;
+  /** Air drag, 1/s. What stops a spark travelling in a clean parabola. */
+  impactDebrisDragPerSec: number;
+  impactDebrisSeconds: number;
+  /** Metres, the long axis of one piece before it is stretched by velocity. */
+  impactDebrisSize: number;
+  /**
+   * How far a piece is smeared along its own velocity, in SECONDS of travel.
+   *
+   * The cheap version of motion blur, and the reason a spark reads as moving
+   * rather than as a dot that teleports. Seconds rather than a multiplier
+   * because it then means something: at 0.02 a piece is drawn as the distance
+   * it covers in 20 ms, so fast debris streaks and slow debris does not, for
+   * free.
+   */
+  impactDebrisStretchSeconds: number;
+  /** Seconds the dust cloud lives, and how big it gets. */
+  impactDustSeconds: number;
+  impactDustScale: number;
+  /** How much it expands over its life, as a multiple of the spawn size. */
+  impactDustGrowth: number;
+  /** Peak opacity. Dust is dim — it is depth, not an event. */
+  impactDustOpacity: number;
+  /** Metal makes little dust. */
+  impactDustMetalMult: number;
+  /**
+   * Blood, which is the one impact effect allowed a hue.
+   *
+   * art-direction §4 is explicit that it is 1.13:1 against a mid-grey wall and
+   * therefore "sold by motion", never by colour, and never the only channel for
+   * "you hit someone". These numbers control the motion.
+   */
+  bloodSprayCountMult: number;
+  bloodSpraySpeed: number;
+  bloodSpraySpread: number;
+  bloodSpraySeconds: number;
+  bloodSpraySize: number;
 
   // --- feedback ------------------------------------------------------------
   hitmarkerSeconds: number;
@@ -512,7 +611,8 @@ function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
     shakeFrequency: 11,
 
     flashSeconds: 0.075,
-    flashScale: 2.3,
+    flashMetres: 1.2,
+    flashLocalMetres: 0.34,
     muzzleLightIntensity: 12,
     muzzleLightRangeMetres: 18,
     muzzleLightOffsetMetres: 1.1,
@@ -525,7 +625,42 @@ function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
     // colour-budget problem. At this cadence it is neither.
     tracerFraction: 1,
     tracerStartMetres: 3.5,
-    impactSeconds: 0.55,
+    tracerWidthMetres: 0.13,
+    // The decal outlives the event by an order of magnitude, which is the
+    // point: 0.55 s was short enough that a wall never accumulated evidence
+    // that anyone had been shooting at it.
+    impactSeconds: 6,
+    impactDecalMetres: 0.13,
+
+    // Tuned against real frames, not by eye in a vacuum. The first pass at
+    // these was half this size and read as dust motes at two metres — the
+    // mechanism was right and the numbers were timid, which is exactly the
+    // failure mode a slider is for.
+    impactBurstSeconds: 0.075,
+    impactBurstScale: 0.9,
+    impactBurstMetalMult: 1.35,
+    impactBurstFleshMult: 0.5,
+    impactDebrisCount: 12,
+    impactDebrisMetalMult: 1.8,
+    impactDebrisSpeed: 9,
+    impactDebrisSpread: 0.72,
+    // Heavier than real gravity. Debris on a 0.5 s life barely falls under
+    // 9.81, and the arc is most of what says "these are pieces of something".
+    impactDebrisGravity: 22,
+    impactDebrisDragPerSec: 2.6,
+    impactDebrisSeconds: 0.5,
+    impactDebrisSize: 0.075,
+    impactDebrisStretchSeconds: 0.035,
+    impactDustSeconds: 0.85,
+    impactDustScale: 0.5,
+    impactDustGrowth: 4,
+    impactDustOpacity: 0.5,
+    impactDustMetalMult: 0.35,
+    bloodSprayCountMult: 1.7,
+    bloodSpraySpeed: 4.2,
+    bloodSpraySpread: 0.85,
+    bloodSpraySeconds: 0.42,
+    bloodSpraySize: 0.055,
 
     hitmarkerSeconds: 0.18,
     killmarkerSeconds: 0.45,

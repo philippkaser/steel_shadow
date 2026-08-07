@@ -1944,3 +1944,127 @@ Two more things fell out of writing it, which is the argument for the test:
   §22.
 
 The one thing deliberately left abrupt is the frame you hit the floor.
+
+---
+
+## 23. M2's second half: what a round actually does
+
+M2 is "the look", and the first pass at it was the *frame*: the low-res target,
+GTAO, the split-tone grade, haze, the accent composite, bloom, dither, the
+NEAREST upscale. All of that is about how the world is presented. None of it is
+about the thing the player is doing eleven times a second.
+
+What was still there when the frame was finished:
+
+| Effect | What it was |
+|---|---|
+| Muzzle flash | a three-stop ramp on a billboard — the one part that was done |
+| Tracer | an untextured `boxGeometry`, uniform colour, hard edges |
+| Impact | **one untextured 22 cm quad of `#E8E6E0`, 0.55 s** |
+| Blood | did not exist, despite being one of the five allowed accents |
+
+The impact is the one that matters. A pale square stuck on a wall is a
+placeholder, and it had survived two milestones because nothing in the test
+suite asserted that a round arriving produced anything in particular — "it
+produces one flat quad" and "it works" were indistinguishable.
+
+### 23.1 An impact is an EVENT, and a decal is what is left over
+
+art-direction §4 makes the argument in the course of talking about blood, and
+the point generalises to concrete:
+
+> "Blood must be sold by **motion**. The spray particle at the moment of impact
+> is the hit feedback; the decal is just residue."
+
+So a round arriving is now four things, in `game/effects.ts`:
+
+- a **burst** — the flash at the moment of arrival, ~75 ms, `life²` so it
+  collapses rather than dimming;
+- **debris** — thrown into the hemisphere around the surface NORMAL, integrated
+  with gravity and drag in honest units, and stretched along its own velocity by
+  the distance it covers in `impactDebrisStretchSeconds`, which is the cheap
+  version of motion blur and most of what makes a spark read as fast;
+- **dust** — the only one that GROWS while it fades;
+- the **decal**, which now lasts 6 s rather than 0.55 and is a textured chip
+  rather than a square.
+
+The material never changes their colour, because impacts are luminance and
+art-direction gives no impact palette. It changes their PROPORTIONS: concrete
+dusts and barely sparks, metal sparks and barely dusts, flesh does neither and
+sprays the one hue on the list. Behaviour is the only channel available, and it
+turns out to be enough.
+
+### 23.2 Per-instance alpha, because "it fades" was a comment and not a fact
+
+An `InstancedMesh` shares one material, so `opacity` belongs to the whole pool.
+The old effect layer worked around this by SCALING — the decal shrank as it
+aged — which reads wrong for a mark rather than a cloud: a crater is a fixed
+size and one that shrinks makes the wall look like it is healing over.
+
+three's `instanceColor` solves it for additive materials, where multiplying
+toward black *is* a fade. It does not solve it for the decal or the dust, which
+are alpha-blended: darkening them produces a dark smudge, and against §2's
+crushed dark end a dark smudge is indistinguishable from a shadow.
+
+`render/instanceAlpha.ts` is a float attribute and eleven lines of shader
+injection. It carries one non-obvious line — `customProgramCacheKey`. three
+caches programs by material class plus that key, and the combat layer has seven
+`MeshBasicMaterial`s; without the override a patched material can be handed the
+unpatched program, and the symptom is one mesh silently ignoring its alpha while
+its neighbour works.
+
+### 23.3 Three bugs a browser found, and one a test should have
+
+`bun test` and `bun run check` were both green while all four of these were
+live. §21 said the same thing about the GLSL; it is worth restating that the
+effect layer has exactly the same property, because most of it is arithmetic
+whose only output is a pixel.
+
+1. **The billboard basis carried a scale factor of the camera distance in
+   metres.** `billboardX.copy(axis).multiplyScalar(towards.dot(axis))` mutates
+   `billboardX` — it is left holding `axis × (towards·axis)` rather than the
+   unit axis, and `towards` is `cameraPos − position`, unnormalised. Tracers
+   rendered as amber bars fanning across the entire frame, and the colour-budget
+   meter measured them at **2.65%** — most of the 3% budget spent on five
+   tracers. After the fix the same five read 0.00%. This one is now
+   `render/billboard.ts` with `billboard.test.ts` asserting the basis is
+   orthonormal across four orders of magnitude of camera distance, which is two
+   lines and would have caught it before a browser ever ran.
+2. **A billboard centred on a surface is half INSIDE that surface.** The burst
+   and the dust were offset 2 cm along the normal, which is right for a decal
+   lying flat and nowhere near enough for a 90 cm camera-facing quad: most of
+   each one z-failed and the effects were invisible while their pools reported
+   them live. They are now held clear by their own radius, which matters most
+   for the dust, since a fixed offset that clears the surface at spawn is buried
+   by the time the cloud has quadrupled.
+3. **Negative alpha wrapped to 255 in a `Uint8Array`.** The chip texture's edge
+   window used the unragged radius, which is 1.41 at a corner, so `(1 - r) * 4`
+   was −1.6 and `Math.round` wrote −408 into an unsigned array. The corners of
+   every decal came out fully opaque — the exact hard-edged square the line was
+   written to remove, only brighter.
+4. **Texel centres never reach a texture's edge.** `(y + 0.5) / H` runs from
+   `0.5/H` to `1 − 0.5/H`, so a cross-section falloff of `1 − v²` leaves the
+   outer rows at 23% alpha on the beam and 41% on the spark — a hard-edged
+   rectangle around every tracer and every piece of debris. Anything additive
+   has to reach zero at its own boundary or it is drawing its own geometry.
+   `nothing has a hard edge` in `effects.test.ts` checks all four textures.
+
+The fourth is the interesting one, because it is a pure function with no engine
+involved and was caught by a unit test the moment one existed. The first three
+needed a frame. That ratio — one in four catchable without a browser — is worth
+knowing when estimating a rendering task.
+
+### 23.4 Two feel numbers that were wearing disguises
+
+CLAUDE.md: "a multiplier bolted onto a config value to make its units work —
+that is a hardcoded feel number wearing a disguise. Give the config number
+honest units instead." Two turned up here.
+
+- `flashScale` was a multiplier on a 0.52 m quad. It is `flashMetres` now.
+- The first-person flash was `flashScale × 0.55`, a bare literal in the render
+  loop. It is `flashLocalMetres`, and it is a separate number rather than a
+  fraction because the two flashes are at wildly different distances from the
+  eye — what matters is the angle each subtends, and only an explicit size
+  controls that. At the old value the flash covered roughly 60° of the screen:
+  every shot whited out the impact it had just caused, so all the work at the
+  far end of the round was invisible for its first 75 ms.

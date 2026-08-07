@@ -379,8 +379,14 @@ export function FeelLab({ raidHttpUrl }: FeelLabProps) {
         flashSeconds: slider(feel.view.flashSeconds, 0.01, 0.3, 0.005, (v) => {
           feel.view.flashSeconds = v;
         }),
-        flashScale: slider(feel.view.flashScale, 0.2, 3, 0.05, (v) => {
-          feel.view.flashScale = v;
+        flashMetres: slider(feel.view.flashMetres, 0.1, 3, 0.05, (v) => {
+          feel.view.flashMetres = v;
+        }),
+        /* Your own gun's flash, in metres. It sits 55 cm from the eye, so this
+           is the number that decides how much of the screen a shot whites out —
+           and therefore whether you can see what you just hit. */
+        flashLocalMetres: slider(feel.view.flashLocalMetres, 0.05, 1.5, 0.01, (v) => {
+          feel.view.flashLocalMetres = v;
         }),
         // Accent-pixel budget: ≤3% of frame, hard-fail at 5%. Tracers are one
         // of the five places colour is allowed to exist, so this slider spends
@@ -394,8 +400,111 @@ export function FeelLab({ raidHttpUrl }: FeelLabProps) {
         tracerLength: slider(feel.view.tracerLength, 0.5, 20, 0.1, (v) => {
           feel.view.tracerLength = v;
         }),
-        impactSeconds: slider(feel.view.impactSeconds, 0.05, 2, 0.01, (v) => {
+        tracerWidthMetres: slider(feel.view.tracerWidthMetres, 0.005, 0.3, 0.005, (v) => {
+          feel.view.tracerWidthMetres = v;
+        }),
+      },
+      { collapsed: true },
+    ),
+
+    /**
+     * What a round does when it ARRIVES.
+     *
+     * Four effects, and the material only changes their proportions — there is
+     * no impact palette in art-direction because impacts are luminance, so
+     * "this is metal" has to be carried entirely by behaviour. Concrete dusts
+     * and barely sparks; metal sparks and barely dusts; flesh does neither and
+     * sprays the one hue on the list. See `game/effects.ts`.
+     */
+    impacts: folder(
+      {
+        impactSeconds: slider(feel.view.impactSeconds, 0.2, 30, 0.1, (v) => {
           feel.view.impactSeconds = v;
+        }),
+        impactDecalMetres: slider(feel.view.impactDecalMetres, 0.02, 0.5, 0.005, (v) => {
+          feel.view.impactDecalMetres = v;
+        }),
+        impactBurstSeconds: slider(feel.view.impactBurstSeconds, 0.01, 0.4, 0.005, (v) => {
+          feel.view.impactBurstSeconds = v;
+        }),
+        impactBurstScale: slider(feel.view.impactBurstScale, 0.05, 2, 0.05, (v) => {
+          feel.view.impactBurstScale = v;
+        }),
+        impactBurstMetalMult: slider(feel.view.impactBurstMetalMult, 0.2, 3, 0.05, (v) => {
+          feel.view.impactBurstMetalMult = v;
+        }),
+        impactBurstFleshMult: slider(feel.view.impactBurstFleshMult, 0, 2, 0.05, (v) => {
+          feel.view.impactBurstFleshMult = v;
+        }),
+        impactDebrisCount: slider(feel.view.impactDebrisCount, 0, 20, 1, (v) => {
+          feel.view.impactDebrisCount = v;
+        }),
+        impactDebrisMetalMult: slider(feel.view.impactDebrisMetalMult, 0.2, 3, 0.05, (v) => {
+          feel.view.impactDebrisMetalMult = v;
+        }),
+        impactDebrisSpeed: slider(feel.view.impactDebrisSpeed, 0.5, 25, 0.5, (v) => {
+          feel.view.impactDebrisSpeed = v;
+        }),
+        /* 1 is the full hemisphere around the surface normal, 0 is straight
+           back along it. Never beyond 1 — that throws material into the wall. */
+        impactDebrisSpread: slider(feel.view.impactDebrisSpread, 0, 1, 0.02, (v) => {
+          feel.view.impactDebrisSpread = v;
+        }),
+        impactDebrisGravity: slider(feel.view.impactDebrisGravity, 0, 60, 0.5, (v) => {
+          feel.view.impactDebrisGravity = v;
+        }),
+        impactDebrisDragPerSec: slider(feel.view.impactDebrisDragPerSec, 0, 12, 0.1, (v) => {
+          feel.view.impactDebrisDragPerSec = v;
+        }),
+        impactDebrisSeconds: slider(feel.view.impactDebrisSeconds, 0.05, 2, 0.05, (v) => {
+          feel.view.impactDebrisSeconds = v;
+        }),
+        impactDebrisSize: slider(feel.view.impactDebrisSize, 0.005, 0.2, 0.005, (v) => {
+          feel.view.impactDebrisSize = v;
+        }),
+        /* Seconds of travel to smear a piece over — the cheap motion blur.
+           At 0 every spark is a dot; the streak is most of the speed read. */
+        impactDebrisStretchSeconds: slider(
+          feel.view.impactDebrisStretchSeconds,
+          0,
+          0.1,
+          0.002,
+          (v) => {
+            feel.view.impactDebrisStretchSeconds = v;
+          },
+        ),
+        impactDustSeconds: slider(feel.view.impactDustSeconds, 0.1, 4, 0.05, (v) => {
+          feel.view.impactDustSeconds = v;
+        }),
+        impactDustScale: slider(feel.view.impactDustScale, 0.05, 1.5, 0.01, (v) => {
+          feel.view.impactDustScale = v;
+        }),
+        impactDustGrowth: slider(feel.view.impactDustGrowth, 0, 8, 0.1, (v) => {
+          feel.view.impactDustGrowth = v;
+        }),
+        impactDustOpacity: slider(feel.view.impactDustOpacity, 0, 1, 0.02, (v) => {
+          feel.view.impactDustOpacity = v;
+        }),
+        impactDustMetalMult: slider(feel.view.impactDustMetalMult, 0, 2, 0.05, (v) => {
+          feel.view.impactDustMetalMult = v;
+        }),
+        /* Blood is accent — one of the five. art-direction §4 measures it at
+           1.13:1 against mid-grey, so these numbers control MOTION, which is
+           the only channel it has. It is never the only signal for a hit. */
+        bloodSprayCountMult: slider(feel.view.bloodSprayCountMult, 0, 4, 0.1, (v) => {
+          feel.view.bloodSprayCountMult = v;
+        }),
+        bloodSpraySpeed: slider(feel.view.bloodSpraySpeed, 0.5, 15, 0.1, (v) => {
+          feel.view.bloodSpraySpeed = v;
+        }),
+        bloodSpraySpread: slider(feel.view.bloodSpraySpread, 0, 1, 0.02, (v) => {
+          feel.view.bloodSpraySpread = v;
+        }),
+        bloodSpraySeconds: slider(feel.view.bloodSpraySeconds, 0.05, 2, 0.05, (v) => {
+          feel.view.bloodSpraySeconds = v;
+        }),
+        bloodSpraySize: slider(feel.view.bloodSpraySize, 0.005, 0.2, 0.005, (v) => {
+          feel.view.bloodSpraySize = v;
         }),
       },
       { collapsed: true },
