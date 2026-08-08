@@ -12,7 +12,7 @@ on its own camera layer, bloom that can only see accents, ordered dither, grain
 and a NEAREST upscale. No TAA. The palette is data with the contrast tables
 asserted, `tools/measure_reference.py` makes art-direction §10's method
 runnable, and the colour budget is **counted** — live in the look HUD and
-offline by driving a real browser through the dev room. 410 tests.
+offline by driving a real browser through the dev room. 508 tests.
 
 **M2 is not finished** for the same shape of reason M1 was not: art-direction
 §11 asks for "one image that would be accepted as the target frame" and there
@@ -20,7 +20,7 @@ isn't one, so every look constant is a live slider rather than a decision. Two
 other M2 blockers stand — the font licence and a reference for the data cores.
 See "Blocking M2" below.
 
-Three post-mortems are recorded in `docs/architecture.md`. §16 covers four bugs
+Four post-mortems are recorded in `docs/architecture.md`. §16 covers four bugs
 caught by tests — the headline being that the humanoid torso capsule swallowed
 the head, so headshots were geometrically impossible. §17 covers the five that
 were **not** caught and reached a play session as constant teleporting; the
@@ -29,7 +29,10 @@ path was dark while the suite stayed green. §21 covers M2's four, which no test
 could have caught because none of the GLSL had ever been compiled — the frame
 was two stops too dark, the accent buffer was cleared to `void` and added to
 every pixel, the greybox was lit brightly enough that accents clamped to white
-and stopped being colour, and the draw-call readout said 1.
+and stopped being colour, and the draw-call readout said 1. §24 covers one that
+hid inside a correct average since M0: the interpolator steered its render clock
+by position rather than rate, so every remote entity rendered with ±10% velocity
+error while the mean, the drift and the reversal count all read clean.
 
 Read `README.md` for how to run it.
 
@@ -324,6 +327,26 @@ These are the ones that get violated by accident. Several should be CI checks
   either side learns the geometry, and `shared/map/registry.ts` is the only
   place that turns an id into a `CollisionWorld`. The client hardcoding one map
   while the server simulates another presents as corrections in mid-air.
+- **A clock is steered by its RATE, never by its position.** The interpolator's
+  target is `newest - INTERP_BUFFER_TICKS`, and `newest` is an integer that
+  steps on arrival and then sits still for 33ms — a staircase. A proportional
+  correction applied to the *position* turns every step into an impulse in the
+  clock's *velocity*, so playback accelerated on each arrival and coasted back
+  down, thirty times a second: ±10.1% rendered velocity error on a lossless
+  LAN, ±18.0% on typical broadband, in every frame since M0. Low-pass the error
+  and steer a bounded rate. §24.
+- **A correct mean is not evidence of anything.** The clock above held its mean
+  velocity to 4.999 against a true 5.000, with zero reversals and zero drift,
+  while being wrong in every frame — which is precisely why it survived two
+  milestones. Assert on the quantity the player perceives: for the local player
+  that is "does the world ever move backwards under me" (§17), and for a remote
+  entity it is whether the thing you are tracking moves at a *steady speed*, not
+  whether its average position is right.
+- **A remote entity's smoothness has a wire-format floor, and it is absolute.**
+  The 7.81mm position quantum puts ±0.234 m/s of noise on any one-tick segment.
+  Because that is m/s and not a percentage, it is proportionally *worst on slow
+  movement* — 7.2% at a crouch-walk, 1.7% at a sprint. Do not chase it in the
+  interpolator; it is not there.
 
 ---
 

@@ -2068,3 +2068,110 @@ honest units instead." Two turned up here.
   controls that. At the old value the flash covered roughly 60° of the screen:
   every shot whited out the impact it had just caused, so all the work at the
   far end of the round was invisible for its first 75 ms.
+
+---
+
+## 24. The render clock, and a bug that hid inside a correct average
+
+The M1 desync (§17) and the M0 stutter (§14) were both about the *local* player,
+and both were found because the player was visibly yanked around. This one is
+the opposite shape: nothing jumped, nothing drifted, every average was right,
+and it had been in every frame since M0.
+
+### 24.1 What it was
+
+`client/src/net/interpolation.ts` ran the render clock as a free float nudged
+toward its target:
+
+```ts
+this.renderTick += dtSeconds * TICK_HZ;
+const target = newest - INTERP_BUFFER_TICKS;
+const chase = 1 - Math.exp(-CHASE_RATE * dtSeconds);
+this.renderTick += (target - this.renderTick) * chase;
+```
+
+`newest` is a whole number. It steps by one the instant a snapshot lands and
+then sits still for 33 ms, so `target` is a staircase, not a ramp. Adding a
+proportional correction *to the position* therefore converts each step into an
+impulse in the clock's **velocity**: playback accelerated on every arrival and
+coasted back down, thirty times a second.
+
+Measured against a remote moving at a dead-constant 5 m/s:
+
+| Link | peak velocity error | σ |
+|---|---|---|
+| Lossless LAN (5 ms, 1 ms jitter) | **±10.1%** | 0.219 |
+| Good WiFi (25 ms, 5 ms) | ±11.6% | 0.225 |
+| Typical broadband + 2% loss (40 ms, 12 ms) | **±18.0%** | 0.263 |
+| Bad link (90 ms, 30 ms, 8% loss) | ±23.2% | 0.414 |
+
+Mean velocity was 4.999 against a true 5.000, and there were **zero
+reversals**. That is the whole reason it survived two milestones: every summary
+statistic anyone would think to assert was correct. What was wrong was the
+derivative, and no test looked at it.
+
+Causation was established by sweeping `CHASE_RATE` — judder scales linearly
+with it (0.25 → 3.4%, 4 → 10.1%, 16 → 31.4%), which is the signature of a gain
+on an impulse and not of anything network-shaped.
+
+### 24.2 The fix: steer the rate, never the position
+
+```ts
+const rawError = target - this.renderTick;
+const w = 1 - Math.exp(-ERROR_SMOOTHING_PER_SEC * dtSeconds);
+this.smoothedError += (rawError - this.smoothedError) * w;
+const rate = clamp(1 + this.smoothedError * RATE_GAIN, MIN_RATE, MAX_RATE);
+this.renderTick += dtSeconds * TICK_HZ * rate;
+```
+
+The error is low-passed before it is allowed to influence anything, which
+separates the two signals riding on it: the per-arrival sawtooth is an artefact
+of `newest` being an integer and is filtered out, while genuine clock drift is
+slow and still moves the rate. Past `RESYNC_TICKS` (8 ticks, 267 ms) the clock
+cuts instead — a backgrounded tab is not something to creep back from at ±15%.
+
+| Link | before | after |
+|---|---|---|
+| LAN | ±10.1% | **±4.1%** |
+| Typical + 2% loss | ±18.0% | **±7.0%** |
+| Bad link | ±23.2% | **±15.4%** |
+| LAN, ±500 ppm clock drift | ±10.1% | ±4.7%, mean still exact |
+
+Interpolation delay went *down*, 2.87 → 2.70 ticks, so none of this was bought
+with latency.
+
+### 24.3 The floor underneath it, which is a wire-format number
+
+What is left is the 7.81 mm position quantum. Two samples a tick apart each
+carry up to half a quantum of rounding, so any one-tick segment has a
+±0.234 m/s noise floor no clock can remove. Confirmed by the scaling: the
+residual is constant in **m/s** (0.18–0.34 across a 2.5–20 m/s sweep), not in
+percent.
+
+That has a consequence worth stating, because it points the wrong way for this
+game: the floor is absolute, so it is proportionally **worst on slow movement**.
+A crouch-walking player at 2.5 m/s wears 7.2% of it; a sprinting one at 20 m/s
+wears 1.7%. In an extraction shooter people spend most of their time moving
+carefully. Widening XZ precision would fix it and the budget has room (13.7 KB/s
+against 30), but it is a protocol change and it is not made here.
+
+### 24.4 Why no test caught it, which is the transferable part
+
+`client/test/connection.test.ts` constructs an `Interpolator`, calls `push()`,
+and asserts on positions read **straight from the snapshot stream**. It never
+calls `update()`. The render clock every remote player, drone and crate is drawn
+through had no test at all, while the local player had a dedicated harness
+(`test/support/netcode-loop.ts`) and three regression suites — which is exactly
+why §17's faults were found and this one was not.
+
+The rule that generalises, and it is the same one §17 arrived at from the other
+direction: **assert on the quantity the player perceives.** For the local player
+that was "does the world ever move backwards under me", and asserting it found
+five faults. For a remote entity it is not mean position error — it is whether
+the thing you are tracking moves at a steady speed. `client/test/interpolation.test.ts`
+measures rendered velocity for that reason, and it fails on four of its eight
+cases against the old clock.
+
+A corollary for anything time-based: **a correct mean is not evidence of
+anything.** This bug held its mean to three decimal places while being wrong in
+every frame.
