@@ -367,11 +367,15 @@ export interface ViewFeel {
   /**
    * How far along the ray the visible streak BEGINS, metres.
    *
-   * Without this the streak is anchored at the muzzle, and the muzzle is at the
-   * camera — so a 90° FOV renders the first frame of every tracer as a bright
-   * bar across the middle of the screen. Starting it a few metres out is what
-   * makes a tracer read as a round leaving rather than as something happening
-   * to your face.
+   * Measured from wherever the streak is drawn from, which for your own rounds
+   * is the viewmodel muzzle and for everyone else's is the shooter.
+   *
+   * This used to be 3.5 m, and it was covering for a different bug. The local
+   * streak was anchored at the EYE, so its first frames were a bar across the
+   * middle of the screen — and starting it several metres out hid that, at the
+   * cost of also hiding the near, wide part of every tracer, which is the only
+   * part with any screen-space extent (`render/localMuzzle.ts`). Now that the
+   * streak leaves the barrel, it only has to clear the gun.
    *
    * Short shots keep a proportional streak instead of losing it entirely; see
    * `useCombatFrame`.
@@ -429,9 +433,15 @@ export interface ViewFeel {
   beamFlareMult: number;
   /** How hard the beam's own light drives the muzzle light, 0..1 of a shot. */
   beamLightMult: number;
-  /** Metres across the charge orb gets at full charge, and how far out it sits. */
+  /**
+   * Metres across the charge orb gets at full charge.
+   *
+   * Where it SITS is not a slider: it is the muzzle, derived from the weapon's
+   * own viewmodel pose. It used to be `chargeOffsetMetres` in front of the eye,
+   * which is a number that cannot be right for two guns at once — 0.75 m put
+   * the ARC-90's amp half a metre behind its own barrel.
+   */
   chargeMetres: number;
-  chargeOffsetMetres: number;
   /**
    * How much the charge pulls the FOV IN, degrees, at full charge.
    *
@@ -739,7 +749,7 @@ function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
     // accent-coloured lines a second per shooter, which is a laser show and a
     // colour-budget problem. At this cadence it is neither.
     tracerFraction: 1,
-    tracerStartMetres: 3.5,
+    tracerStartMetres: 0.5,
     tracerWidthMetres: 0.13,
 
     beamHoldSeconds: 0.12,
@@ -752,7 +762,6 @@ function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
     beamFlareMult: 3.2,
     beamLightMult: 0.55,
     chargeMetres: 0.42,
-    chargeOffsetMetres: 0.75,
     chargeFovDeg: 7,
     chargeTrauma: 0.28,
     // The decal outlives the event by an order of magnitude, which is the

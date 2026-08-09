@@ -74,7 +74,7 @@ import { Interpolator } from "../net/interpolation.ts";
 import { Prediction } from "../net/prediction.ts";
 import { TickSteering } from "../net/tickSteering.ts";
 import { TransportState } from "../net/transport.ts";
-import { effects } from "./effects.ts";
+import { LOCAL_BEAM_SHOOTER, effects } from "./effects.ts";
 import { InputSampler } from "./input.ts";
 import { gameState } from "./state.ts";
 
@@ -110,16 +110,6 @@ const impactEvent = { x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, material: 0, flags:
 const hitConfirmEvent = { victim: 0, damage: 0, zone: 0, flags: 0 };
 const damageTakenEvent = { attacker: 0, damage: 0, dirYaw: 0 };
 
-/**
- * Shooter key for the local player's own beam.
- *
- * 0 rather than `gameState.yourEid`, because the local player's beam is drawn
- * from the VIEWMODEL muzzle and everyone else's from their world position — the
- * same split the muzzle flash already makes with its `local` flag. Entity 0 is
- * reserved as a sentinel by the server (see `Room`'s constructor), so it can
- * never collide with a real shooter.
- */
-const LOCAL_BEAM_SHOOTER = 0;
 
 /**
  * How often a beam produces a full impact event, in samples.
@@ -467,6 +457,7 @@ export class GameClient {
         shot.dirZ,
         distance,
         shot.shotIndex,
+        true,
       );
     }
 
@@ -557,7 +548,7 @@ export class GameClient {
           effects.beam(e.shooter, e.x, e.y, e.z, e.dirX, e.dirY, e.dirZ, distance);
         } else {
           effects.muzzleFlash(e.x, e.y, e.z, e.dirX, e.dirY, e.dirZ, false);
-          effects.tracer(e.x, e.y, e.z, e.dirX, e.dirY, e.dirZ, distance, e.shotIndex);
+          effects.tracer(e.x, e.y, e.z, e.dirX, e.dirY, e.dirZ, distance, e.shotIndex, false);
         }
         return;
       }

@@ -226,6 +226,57 @@ export function makeTracerTexture(): DataTexture {
   return makeTexture(data, BEAM_W, BEAM_H);
 }
 
+/**
+ * The discharge beam: a continuous column, hottest where it leaves the barrel.
+ *
+ * Its own texture rather than the tracer's, because the two ramps are opposite
+ * and the beam was borrowing the wrong one. A tracer is a round in flight —
+ * bright at the head, fading behind it, `u³`. A beam is not in flight; it is a
+ * standing column, and `u³` on a standing column puts every scrap of its
+ * opacity at the FAR end, which for the local player is the point on the
+ * crosshair where the whole thing converges to nothing. Twenty-seven metres of
+ * beam rendered as a few pixels at the far tip, which is one of the two reasons
+ * the death ray could not be seen.
+ *
+ * So: opaque along its whole length, with the muzzle end (u=0) running hotter
+ * and slightly wider in value, and the far end easing off over the last tenth
+ * so the column does not end in a hard edge where it meets the wall — the
+ * impact burst is what covers that seam.
+ *
+ * `u` runs muzzle → impact. `v` is the cross-section, and it reaches zero on
+ * the outermost ROW rather than near it; see the note in `makeTracerTexture`.
+ */
+export function makeDischargeTexture(): DataTexture {
+  const data = new Uint8Array(BEAM_W * BEAM_H * 4);
+  const core = hexToRgb(ACCENT.muzzleCore);
+  const body = hexToRgb(ACCENT.tracer);
+  for (let y = 0; y < BEAM_H; y++) {
+    for (let x = 0; x < BEAM_W; x++) {
+      const u = (x + 0.5) / BEAM_W;
+      const v = Math.abs(y - (BEAM_H - 1) / 2) / ((BEAM_H - 1) / 2);
+
+      // Across: the same soft edge, taken to the fourth power so the column has
+      // a definite core inside a falloff rather than being a uniform slab.
+      const across = 1 - v * v;
+      const width = across * across;
+      // Along: flat, easing out over the last 10% into the impact.
+      const tail = Math.min(1, (1 - u) / 0.1);
+      const alpha = Math.max(0, width * tail);
+
+      // Hot at the muzzle and cooling over the first third — the visual claim
+      // that this end is the source. Same two palette stops the tracer uses, so
+      // no new colour enters the frame.
+      const hot = Math.max(0, 1 - u / 0.33);
+      const o = (y * BEAM_W + x) * 4;
+      for (let c = 0; c < 3; c++) {
+        data[o + c] = Math.round((body[c]! + (core[c]! - body[c]!) * hot) * 255);
+      }
+      data[o + 3] = Math.round(alpha * 255);
+    }
+  }
+  return makeTexture(data, BEAM_W, BEAM_H);
+}
+
 const SPARK_W = 16;
 const SPARK_H = 6;
 

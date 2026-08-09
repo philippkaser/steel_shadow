@@ -16,8 +16,9 @@ import { IMPACT_MATERIAL } from "@steel/shared";
 import type { RefObject } from "react";
 import type { InstancedMesh } from "three";
 import { Matrix4, Quaternion, Vector3 } from "three";
-import { effects } from "../game/effects.ts";
+import { LOCAL_BEAM_SHOOTER, effects } from "../game/effects.ts";
 import { cylindricalBillboard } from "./billboard.ts";
+import { localMuzzle, localShotLine } from "./localMuzzle.ts";
 import { alphaArray, commitAlpha } from "./instanceAlpha.ts";
 import { feel } from "../feel/config.ts";
 import { gameState } from "../game/state.ts";
@@ -31,23 +32,14 @@ const up = new Vector3(0, 1, 0);
 const hidden = new Vector3(0, 0, 0);
 const cameraPos = new Vector3();
 const toCamera = new Vector3();
+/** The local weapon's muzzle, and the line a local effect is drawn along. */
+const muzzle = new Vector3();
+const origin = new Vector3();
 
 /** Distance the flash sits in front of the muzzle so it does not z-fight it. */
 const FLASH_OFFSET = 0.12;
 /** Impacts are lifted off the surface by this, or they z-fight the wall. */
 const IMPACT_OFFSET = 0.006;
-
-/**
- * How far in front of the eye the local player's own beam and charge begin.
- *
- * The same problem the tracer's `tracerStartMetres` solves, and worse: a tracer
- * is a 9 m streak that clears the near plane in two frames, and a beam is a
- * 200 m column that would sit across the middle of the screen for two and a
- * half seconds. `BEAM_LOCAL_DROP` puts it at the muzzle rather than at eye
- * level, matching what the muzzle flash already does.
- */
-const BEAM_LOCAL_START = 0.9;
-const BEAM_LOCAL_DROP = 0.12;
 
 export function useCombatFrame(
   flashes: RefObject<InstancedMesh | null>,
@@ -78,6 +70,10 @@ export function useCombatFrame(
 
     camera.getWorldPosition(cameraPos);
     const local = gameState.local;
+    // Where the gun currently on screen ends. Everything the local player fires
+    // leaves from here rather than from the eye — see `localMuzzle.ts` for why
+    // an effect drawn along the view axis cannot be seen at all.
+    localMuzzle(camera.matrixWorld, muzzle);
 
     // --- muzzle flashes ----------------------------------------------------
     let n = 0;
@@ -87,17 +83,11 @@ export function useCombatFrame(
 
       // The local player's own flash is drawn at the viewmodel muzzle rather
       // than at the eye, or it would be a bright quad on the inside of the
-      // camera's near plane.
-      let x = f.x + f.dirX * FLASH_OFFSET;
-      let y = f.y + f.dirY * FLASH_OFFSET;
-      let z = f.z + f.dirZ * FLASH_OFFSET;
-      if (f.local) {
-        x = cameraPos.x + f.dirX * 0.55;
-        y = cameraPos.y + f.dirY * 0.55 - 0.09;
-        z = cameraPos.z + f.dirZ * 0.55;
-      }
-
-      position.set(x, y, z);
+      // camera's near plane. That muzzle is now the weapon's own, derived from
+      // its viewmodel pose, rather than the 0.55 m and 9 cm that used to be
+      // typed here — a pistol and a railgun do not flash from the same point.
+      if (f.local) position.copy(muzzle);
+      else position.set(f.x + f.dirX * FLASH_OFFSET, f.y + f.dirY * FLASH_OFFSET, f.z + f.dirZ * FLASH_OFFSET);
       // Billboard: the flash always faces the viewer, so it never turns into a
       // zero-width sliver when someone shoots along your view axis.
       quaternion.setFromRotationMatrix(
@@ -125,24 +115,37 @@ export function useCombatFrame(
       // The visible segment is the last `tracerLength` metres of travel, so a
       // tracer reads as a streak moving away rather than as a static beam.
       //
-      // It starts `tracerStartMetres` ALONG the ray, not at the muzzle. The
-      // muzzle is the camera, so a streak anchored there renders as a bright
-      // bar across the middle of the screen for the frame or two before it
-      // clears the near plane — which is the "tracers appearing right in front
-      // of the player" this used to do on every single shot.
+      // The local player's streak is drawn along the MUZZLE line rather than
+      // the eye ray — the eye ray is the view axis, and a quad along the view
+      // axis projects to a point at the crosshair no matter how long it is.
+      // `localShotLine` returns the drawn length, which differs from the shot's
+      // by the muzzle's own offset, so parameters measured along the shot are
+      // rescaled by `span` to stay the same FRACTION of the way to the wall.
       //
-      // A short shot keeps a proportional streak rather than losing it: at a
-      // wall three metres away a fixed 3.5 m start would mean no tracer at all,
-      // and "sometimes they aren't visible" is the other half of the same bug.
+      // It starts `tracerStartMetres` along that line rather than at the muzzle
+      // itself, so the streak has cleared the gun before it lights up. A short
+      // shot keeps a proportional streak rather than losing it: at a wall three
+      // metres away a fixed start would mean no tracer at all, and "sometimes
+      // they aren't visible" was the other half of that bug.
+      let span = 1;
+      if (tr.local) {
+        const drawn = localShotLine(
+          camera.matrixWorld, tr.x, tr.y, tr.z, tr.dirX, tr.dirY, tr.dirZ, tr.distance, origin, forward,
+        );
+        span = tr.distance > 1e-4 ? drawn / tr.distance : 1;
+      } else {
+        origin.set(tr.x, tr.y, tr.z);
+        forward.set(tr.dirX, tr.dirY, tr.dirZ);
+      }
+
       const start = Math.min(feel.view.tracerStartMetres, tr.distance * 0.4);
       const head = tr.travelled;
       const tail = Math.max(start, head - feel.view.tracerLength);
-      const length = head - tail;
+      const length = (head - tail) * span;
       if (length <= 0.01) continue;
 
-      const mid = (head + tail) * 0.5;
-      position.set(tr.x + tr.dirX * mid, tr.y + tr.dirY * mid, tr.z + tr.dirZ * mid);
-      forward.set(tr.dirX, tr.dirY, tr.dirZ);
+      const mid = (head + tail) * 0.5 * span;
+      position.copy(origin).addScaledVector(forward, mid);
       // CYLINDRICAL billboard: the quad's +x runs along the tracer, and it is
       // rolled about that axis to face the viewer. A full billboard would swing
       // the streak off its own line; no billboard at all — which is what a box
@@ -306,20 +309,20 @@ export function useCombatFrame(
       if (!be.active) continue;
       if (bm >= beamCoreMesh.count) break;
 
-      const localBeam = be.shooter === 0;
-      let ox = be.x;
-      let oy = be.y;
-      let oz = be.z;
-      let length = be.distance;
-      if (localBeam) {
-        ox = cameraPos.x + be.dirX * BEAM_LOCAL_START;
-        oy = cameraPos.y + be.dirY * BEAM_LOCAL_START - BEAM_LOCAL_DROP;
-        oz = cameraPos.z + be.dirZ * BEAM_LOCAL_START;
-        length = Math.max(0.01, be.distance - BEAM_LOCAL_START);
+      let length: number;
+      if (be.shooter === LOCAL_BEAM_SHOOTER) {
+        length = localShotLine(
+          camera.matrixWorld, be.x, be.y, be.z, be.dirX, be.dirY, be.dirZ, be.distance, origin, forward,
+        );
+      } else {
+        origin.set(be.x, be.y, be.z);
+        forward.set(be.dirX, be.dirY, be.dirZ);
+        length = be.distance;
       }
+      if (length <= 0.01) continue;
+
       const mid = length * 0.5;
-      position.set(ox + be.dirX * mid, oy + be.dirY * mid, oz + be.dirZ * mid);
-      forward.set(be.dirX, be.dirY, be.dirZ);
+      position.copy(origin).addScaledVector(forward, mid);
       toCamera.subVectors(cameraPos, position);
       cylindricalBillboard(forward, toCamera, quaternion);
 
@@ -358,12 +361,10 @@ export function useCombatFrame(
     // of putting three quarters of a second in front of the shot.
     const ch = effects.charge;
     if (ch.amount > 0.001) {
-      const push = feel.view.chargeOffsetMetres;
-      position.set(
-        cameraPos.x + ch.dirX * push,
-        cameraPos.y + ch.dirY * push - BEAM_LOCAL_DROP,
-        cameraPos.z + ch.dirZ * push,
-      );
+      // At the muzzle, which is where an amp winding up would be. It used to be
+      // `chargeOffsetMetres` in front of the eye, which put the ARC-90's charge
+      // half a metre BEHIND its own barrel.
+      position.copy(muzzle);
       quaternion.setFromRotationMatrix(matrix.lookAt(position, cameraPos, up));
       const s = feel.view.chargeMetres * ch.amount * ch.amount;
       matrix.compose(position, quaternion, scale.set(s, s, s));

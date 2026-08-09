@@ -2477,3 +2477,120 @@ the background when the dev room mounts. It is worth paying there and nowhere
 else — the fetch doubles as a warm cache, so every model the racks pull down is
 one the viewmodel does not stall on later, and a raid map has no racks and pays
 none of it.
+
+---
+
+## 26. Two effects that were drawn every frame and could not be seen
+
+Three things came back from a play session: *"the weapons are the wrong way
+around"*, *"no visible laser (also weren't there visible trails for the bullets
+originally?)"*, and *"love and polish"*. The first two turned out to be one
+class of fault twice, and it is a class §21 named but did not exhaust: **a
+rendering bug with no error, no wrong number, and nothing missing from any
+readout.**
+
+### 26.1 The guns pointed backwards, and a thumbnail said they did not
+
+`yawDeg` on all four new weapons was `+90`. I had set it during the previous
+session by looking at a 640×360 capture and deciding the barrel was on the
+correct side. It was not; the guns were pointing back at their owner, and it
+took a person playing the game to say so.
+
+The fix was not to flip the sign and hope. Each `glb` was parsed, its triangles
+rasterised to a side-on orthographic image, and the images looked at. All five
+models are authored the same way — **muzzle at −X, grip and stock at +X** — and a
+yaw of −90° about Y maps −X onto −Z, which is where the camera looks. So −90 is
+the convention, it lives in `VIEWMODEL_POSE_DEFAULTS` once, and all four
+per-weapon overrides are gone. An override in a weapon's config now means "this
+model was authored differently", which is the only thing it should ever mean.
+
+The general lesson is about the evidence, not the axis. A viewmodel is a
+picture; the only test for a picture is looking at one; and a 640×360 thumbnail
+of a gun that fills a third of the frame is not looking at one. Where a
+screenshot is too small to settle a question, render the asset itself at a size
+that can.
+
+### 26.2 An effect drawn along the view axis has no screen-space extent
+
+The beam was worse, because every single readout said it was working. Live in
+the pool, one instance, alpha 1.0, on `ACCENT_LAYER`, `frustumCulled={false}`,
+matrix written every frame with a clean orthonormal basis and a length of 27.1
+metres, the HUD reading `DISCHARGE` and the amp draining. Nothing to fix,
+according to everything the game could tell us. And an empty frame.
+
+The geometry is the whole story. A tracer and a beam are both a unit quad rolled
+about their own axis to face the viewer (`billboard.ts`), and **that quad's plane
+always contains its axis**. Point the axis down the view direction and the plane
+contains the view direction too — the quad is edge-on, and a plane seen edge-on
+projects to a line of zero width.
+
+Every shot the local player takes runs down their view axis by construction. So
+this was true of every tracer and every beam the player had ever fired. The
+tracer's origin was the eye, so it projected to a single point at the crosshair.
+The beam had a 12 cm downward nudge (`BEAM_LOCAL_DROP`), which does not help:
+it makes the quad a horizontal ribbon 12 cm under the camera, still edge-on,
+now a wedge about 24 px tall at 720p with most of it behind the viewmodel.
+
+It is worth being precise about why an offset alone cannot fix this, because the
+obvious repair is to make the nudge bigger. It cannot work at any size. The quad
+contains its axis; the axis is the view direction; therefore the plane contains
+the view direction, whatever the offset. What has to change is the **axis**.
+
+The fix is what a real gun does: the round leaves the *barrel*, which is down
+and to the right of your eye, and travels to a point on your view axis. That
+line is off-axis at the near end and converges at the far end, so it has real
+screen extent along its whole length — a wedge from the lower right of the frame
+to the crosshair, which is what a first-person laser has looked like since
+Quake. It is also simply true, which is why it looks right.
+
+**The muzzle is derived, never tuned.** `ViewmodelPoseConfig` already says where
+the gun on screen ends: the model is centred at (`restX`, `restY`, `restZ`) and
+is `lengthMetres` long down −Z after its yaw, so the muzzle is
+`restZ − lengthMetres/2` and costs nothing to know. The VK-9 fires from 43 cm in
+front of the eye and the ARC-90 from 1.34 m, which is a difference between those
+two guns and not a constant either of them should have been carrying. This
+deleted four hardcoded feel numbers — the flash's `0.55` forward and `0.09`
+down, and the beam's `BEAM_LOCAL_START` and `BEAM_LOCAL_DROP` — each of which
+was a guess at a quantity the weapon config already held. One definition, in
+`render/localMuzzle.ts`, used by the flash, the tracer, the beam and the charge
+orb.
+
+What it deliberately does **not** read is the viewmodel's live transform. Sway,
+bob and kick move the gun a couple of centimetres, and a beam anchored to them
+would swing its far end metres across the room: a 2 cm wobble at the muzzle is a
+40 cm wobble at a wall 28 m away. The muzzle comes from the REST pose, which is
+where the barrel is on average and stays put while the gun jumps about in front
+of it.
+
+### 26.3 The beam was also wearing the tracer's gradient
+
+Half the invisibility was geometry and half was the ramp. Both effects sampled
+`makeTracerTexture`, whose alpha is `u³` along the length — correct for a round
+in flight, which is bright at the head and fades behind it. A beam is not in
+flight. It is a standing column, and `u³` on a standing column puts every scrap
+of its opacity at the FAR end, which for the shooter is the point on the
+crosshair where the whole thing converges to nothing. Twenty-seven metres of
+beam, rendered as a few pixels at the tip.
+
+`makeDischargeTexture` is the opposite ramp: opaque along its whole length, hot
+at the muzzle and cooling over the first third, easing out over the last tenth so
+the column does not end in a hard edge where it meets the wall — the impact
+burst covers that seam. Same two palette stops, so no new colour enters the
+frame.
+
+### 26.4 What the test asserts
+
+Not "the muzzle is at position P" — that is the implementation restated. The
+test projects the drawn line's two endpoints through a real `PerspectiveCamera`
+and asserts they land **more than a tenth of the frame apart**, for all five
+weapons' poses. It also asserts the property in its negative form: the
+eye-anchored line the code used to draw is measured at a separation of zero.
+That second assertion is the one that would have caught this before a browser
+ever ran, and it is two lines.
+
+The measured cost, from the look HUD with the budget meter on: the ARC-90's beam
+at its full 28 m is **0.26% accent coverage** against art-direction's 3% target
+and 5% hard fail. The open question in CLAUDE.md — whether `beamCoreMetres` and
+`beamGlowMetres` fit inside the budget — is answered, and it fits with an order
+of magnitude to spare. It is worth saying that this number was previously 0.00%
+for the honest reason that the beam was not being drawn.

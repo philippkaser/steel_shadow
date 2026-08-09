@@ -56,6 +56,7 @@ import {
   makeChipTexture,
   makePuffTexture,
   makeSparkTexture,
+  makeDischargeTexture,
   makeTracerTexture,
 } from "./impactTextures.ts";
 import { enableInstanceAlpha } from "./instanceAlpha.ts";
@@ -105,6 +106,7 @@ export function Combat() {
       chip: makeChipTexture(),
       puff: makePuffTexture(),
       beam: makeTracerTexture(),
+      discharge: makeDischargeTexture(),
       spark: makeSparkTexture(),
     }),
     [],
@@ -287,7 +289,7 @@ export function Combat() {
       <instancedMesh ref={beamGlows} args={[undefined, undefined, MAX_BEAMS]} frustumCulled={false}>
         <planeGeometry args={[1, 1]} />
         <meshBasicMaterial
-          map={textures.beam}
+          map={textures.discharge}
           color={new Color(ACCENT.muzzleMid)}
           transparent
           blending={AdditiveBlending}
@@ -298,7 +300,7 @@ export function Combat() {
       <instancedMesh ref={beamCores} args={[undefined, undefined, MAX_BEAMS]} frustumCulled={false}>
         <planeGeometry args={[1, 1]} />
         <meshBasicMaterial
-          map={textures.beam}
+          map={textures.discharge}
           color={new Color(ACCENT.muzzleCore)}
           transparent
           blending={AdditiveBlending}

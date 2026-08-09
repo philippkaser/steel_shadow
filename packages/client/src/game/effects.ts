@@ -36,6 +36,14 @@ export const MAX_DEBRIS = 192;
 export const MAX_DUST = 48;
 /** One live beam per player in a raid, and no more — see `Beam`. */
 export const MAX_BEAMS = 8;
+/**
+ * The shooter id the local player's own beam carries.
+ *
+ * Zero is not a valid entity id, so it is free to mean "mine". Here rather than
+ * in the loop because the RENDER layer needs it too — a local beam is drawn
+ * from the viewmodel muzzle and a remote one from where its owner is standing.
+ */
+export const LOCAL_BEAM_SHOOTER = 0;
 
 export interface MuzzleFlash {
   active: boolean;
@@ -65,6 +73,15 @@ export interface Tracer {
   distance: number;
   life: number;
   decayPerSec: number;
+  /**
+   * True for the local player's own round — drawn from the viewmodel muzzle.
+   *
+   * The same flag the muzzle flash carries and for a stronger reason: a flash
+   * anchored at the eye is a bright quad on the near plane, but a TRACER
+   * anchored at the eye lies exactly along the view ray and projects to a
+   * single point at the crosshair. See `render/localMuzzle.ts`.
+   */
+  local: boolean;
 }
 
 export interface Impact {
@@ -234,6 +251,7 @@ function makeTracer(): Tracer {
     distance: 0,
     life: 0,
     decayPerSec: 1,
+    local: false,
   };
 }
 
@@ -400,6 +418,7 @@ export class Effects {
     dirZ: number,
     distance: number,
     shotIndex: number,
+    local: boolean,
   ): void {
     this.tracerCounter++;
     const fraction = feel.view.tracerFraction;
@@ -419,6 +438,7 @@ export class Effects {
     t.distance = distance;
     t.life = 1;
     t.decayPerSec = 1 / Math.max(0.001, feel.view.tracerSeconds);
+    t.local = local;
   }
 
   /**
