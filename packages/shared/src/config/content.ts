@@ -1,0 +1,672 @@
+/**
+ * Content loading: JSON on disk → validated, typed, id-stamped configs.
+ *
+ * A weapon is data (`docs/architecture.md` §8). The test of that claim is that
+ * adding one touches its own JSON file and nothing else — no sim code, no
+ * render code, no net code. This file is what makes that true, and it is also
+ * where the claim gets checked: every field is validated on load and a bad
+ * config throws at startup rather than producing a weapon that fires blanks in
+ * a raid.
+ *
+ * Derived values (the fire-interval accumulator, radian spray, the falloff
+ * table) are computed once here so no hot-path code ever converts units.
+ */
+
+import { TICK_HZ } from "../sim/constants.ts";
+import { hitboxByName, type HitboxConfig } from "../sim/hitbox.ts";
+import { RAW_ENEMIES, RAW_WEAPONS } from "./index.generated.ts";
+import { idOf } from "./registry.ts";
+
+const DEG_TO_RAD = 0.017453292519943295;
+
+/**
+ * Fire modes. A genuinely new firing BEHAVIOUR is the one case §8 allows to
+ * touch code: it adds a value here and a branch in `sim/weapons.ts`, and
+ * nothing else.
+ */
+export const FireMode = {
+  Auto: 0,
+  Semi: 1,
+} as const;
+export type FireMode = (typeof FireMode)[keyof typeof FireMode];
+
+export interface ConeConfig {
+  hipBase: number;
+  adsBase: number;
+  bloomPerShot: number;
+  bloomMax: number;
+  decayPerSec: number;
+  movePerMetrePerSec: number;
+  airborneAdd: number;
+  crouchMult: number;
+}
+
+export interface CameraRecoilConfig {
+  /** Degrees of upward kick per shot. */
+  kick: number;
+  /** Degrees of horizontal kick per shot, sign alternating with the pattern. */
+  kickYaw: number;
+  /** Fraction of accumulated kick that returns. The brief's "~70%". */
+  returnFrac: number;
+  /** Degrees per second the kick is applied at (rise), and recovered at. */
+  risePerSec: number;
+  /**
+   * Recovery WHILE the trigger is down. Deliberately slow: it has to lose to
+   * the climb, or the spray pattern has no vertical component at all.
+   */
+  returnPerSec: number;
+  /**
+   * Recovery once the trigger is RELEASED, degrees per second.
+   *
+   * A separate number because it has the opposite job. `returnPerSec` must be
+   * slower than the weapon's climb; this must be faster, or the view never gets
+   * back to centre between bursts and creeps upward all session. Setting one
+   * value for both means picking which of the two failures you prefer.
+   */
+  recentrePerSec: number;
+}
+
+export interface ViewmodelRecoilConfig {
+  kickBack: number;
+  kickUp: number;
+  kickRotDeg: number;
+  risePerSec: number;
+  returnPerSec: number;
+}
+
+export interface RecoilConfig {
+  camera: CameraRecoilConfig;
+  viewmodel: ViewmodelRecoilConfig;
+  traumaPerShot: number;
+}
+
+/**
+ * How a weapon SITS and MOVES — the animation numbers that belong to the gun.
+ *
+ * ── The boundary, and why it is where it is ─────────────────────────────────
+ *
+ * Viewmodel animation splits cleanly in two, and getting the split right is
+ * the whole of "will this be manageable when there are five weapons":
+ *
+ *   THE GUN owns anything that would be wrong if you swapped the model —
+ *   where it rests, how long it is, which way it faces, how it swings when
+ *   you turn, and what its reload looks like. A rifle rests further out, is
+ *   twice as long, and reloads for a second longer than a pistol. All of that
+ *   is HERE, alongside recoil, because architecture §8 already says a weapon
+ *   is data and recoil already proved the shape works.
+ *
+ *   THE BODY owns anything that would be identical holding a rifle, a pistol
+ *   or nothing at all — walk bob, strafe lean, the jump arc, the landing dip,
+ *   breathing. Those live in `client/src/feel/config.ts` as one global set,
+ *   because duplicating them per weapon would mean a player whose gait changed
+ *   when they swapped guns.
+ *
+ * Everything here is OPTIONAL. A weapon that says nothing gets the defaults
+ * below, which is what lets a new weapon be a fire rate and a damage number on
+ * day one and grow a hand-tuned pose later, rather than needing eighteen
+ * animation values before it can be shot once.
+ */
+export interface ViewmodelPoseConfig {
+  /** Rest offset from the eye, metres, view space (+x right, +y up, +z back). */
+  readonly restX: number;
+  readonly restY: number;
+  readonly restZ: number;
+  /** Length along the model's longest axis, metres. The model is scaled to it. */
+  readonly lengthMetres: number;
+  /** Rotation that faces the model down the camera's forward axis, radians. */
+  readonly yaw: number;
+  readonly pitch: number;
+  readonly roll: number;
+  /** Sway: how far the gun trails a turn, and how it tips doing it. */
+  readonly swayPerRadPerSec: number;
+  readonly swayMax: number;
+  readonly swayReturnPerSec: number;
+  /** Angles at the sway limit, radians. */
+  readonly swayYaw: number;
+  readonly swayRoll: number;
+  /** The reload pose. Radians and metres; fractions of the reload's duration. */
+  readonly reloadDipMetres: number;
+  readonly reloadPullMetres: number;
+  readonly reloadRoll: number;
+  readonly reloadPitch: number;
+  readonly reloadDownFrac: number;
+  readonly reloadHoldFrac: number;
+}
+
+export interface WeaponConfig {
+  /** From ids.lock.json. Goes on the wire in SHOT_FIRED. */
+  readonly id: number;
+  readonly key: string;
+  readonly name: string;
+  readonly fireMode: FireMode;
+  readonly rpm: number;
+  /**
+   * Ticks between shots, in 1/256ths.
+   *
+   * Fire timing is an integer accumulator rather than a tick count because a
+   * 30 Hz tick would otherwise quantise fire rate to 1800/n RPM — 600, 900,
+   * 450 — and 680 RPM is not on that list. Credit accrues at 256 per tick and a
+   * shot costs `fireIntervalQ8`, so the rate is exact in the long run and the
+   * arithmetic stays integer, which is what keeps client and server bit-equal.
+   */
+  readonly fireIntervalQ8: number;
+  readonly magazine: number;
+  readonly reserve: number;
+  readonly rangeM: number;
+  readonly damage: number;
+  /** Ascending by distance. `[metres, multiplier]`, linear between points. */
+  readonly falloff: readonly (readonly [number, number])[];
+  /**
+   * Momentum one round delivers to a physics prop, newton-seconds.
+   *
+   * Honest units, not a tuning knob wearing a disguise: a 4 g projectile at
+   * 900 m/s carries 3.6 N·s, and a sandbox crate is 6.1 kg at the configured
+   * density, so one round moves it at about 0.6 m/s. Deliberately NOT scaled by
+   * damage falloff — a bullet does not lose momentum on the way to the target
+   * the way it loses lethality, and pretending otherwise would be a feel number
+   * pretending to be physics.
+   *
+   * Applies to props only. Rounds do not push players: that would be movement
+   * the client cannot predict, and every hit would cost a correction.
+   */
+  readonly impulseNs: number;
+  readonly reloadTacticalTicks: number;
+  readonly reloadEmptyTicks: number;
+  readonly adsTicks: number;
+  readonly hitbox: HitboxConfig;
+  /** Radians, `[yawOffset, pitchOffset]`, indexed by shot number. */
+  readonly spray: readonly (readonly [number, number])[];
+  readonly sprayResetTicks: number;
+  readonly cone: ConeConfig;
+  readonly recoil: RecoilConfig;
+  /** How the gun sits and moves. Defaulted when the weapon says nothing. */
+  readonly viewmodel: ViewmodelPoseConfig;
+  readonly audio: Readonly<Record<string, string>>;
+  readonly assets: Readonly<Record<string, string>>;
+}
+
+export interface DroneWeaponConfig {
+  readonly damage: number;
+  readonly intervalTicks: number;
+  readonly burst: number;
+  readonly burstGapTicks: number;
+  readonly spreadRad: number;
+  readonly rangeM: number;
+  readonly windUpTicks: number;
+}
+
+/**
+ * How a drone flies. Every one of these is a feel number.
+ *
+ * The load-bearing one is `turnRateDeg`: a drone whose facing snaps to its
+ * target can shoot the instant it acquires you, from any angle, which is what
+ * "it reacts too fast" actually is. Making it turn first gives the player the
+ * half-second of warning a physical machine would.
+ */
+export interface DroneFlightConfig {
+  readonly turnRateRad: number;
+  readonly pitchRateRad: number;
+  /** Vertical spring towards the hover height, and its damping. */
+  readonly hoverStiffness: number;
+  readonly hoverDamping: number;
+  /** Idle bob, so a hovering drone is never perfectly still. */
+  readonly bobAmplitude: number;
+  readonly bobPerSec: number;
+}
+
+/**
+ * What being shot does to a drone.
+ *
+ * A drone that takes a burst and keeps firing through it reads as a turret with
+ * a model attached. Hits knock it off its line, and it has to recover before it
+ * can shoot again — so a player who opens first keeps the initiative, which is
+ * the whole reason to shoot first.
+ */
+export interface DroneStabilityConfig {
+  /** Radians of aim error above which it will not pull the trigger. */
+  readonly aimToleranceRad: number;
+  /** Metres per second of knockback per point of damage. */
+  readonly knockPerDamage: number;
+  /** Fraction of the knock redirected upward — a hit lifts as well as shoves. */
+  readonly knockUpFrac: number;
+  /** Instability (0..1) added per point of damage. */
+  readonly instabilityPerDamage: number;
+  /** Instability shed per second. */
+  readonly recoverPerSec: number;
+  /** Above this instability it cannot fire at all. */
+  readonly fireThreshold: number;
+  /** Radians of attitude wobble at full instability. */
+  readonly wobbleRad: number;
+  /** Extra weapon spread at full instability, radians. */
+  readonly spreadAddRad: number;
+  /** Above this instability it breaks off and backs away instead of closing. */
+  readonly breakOffAbove: number;
+}
+
+export interface EnemyConfig {
+  readonly id: number;
+  readonly key: string;
+  readonly name: string;
+  readonly behaviour: string;
+  readonly health: number;
+  readonly hitbox: HitboxConfig;
+  readonly hoverHeight: number;
+  readonly patrolSpeed: number;
+  readonly engageSpeed: number;
+  readonly accel: number;
+  /** Cosine of the half-angle, so perception is a dot-product compare. */
+  readonly fovCos: number;
+  readonly rangeM: number;
+  readonly loseTargetTicks: number;
+  readonly flight: DroneFlightConfig;
+  readonly stability: DroneStabilityConfig;
+  readonly weapon: DroneWeaponConfig;
+}
+
+// ---------------------------------------------------------------------------
+// Validation. Deliberately loud: a config error must surface at load, not as a
+// weapon that quietly does nothing in a raid.
+// ---------------------------------------------------------------------------
+
+function fail(what: string, msg: string): never {
+  throw new Error(`config "${what}": ${msg}`);
+}
+
+function obj(what: string, v: unknown, path: string): Record<string, unknown> {
+  if (typeof v !== "object" || v === null || Array.isArray(v)) {
+    fail(what, `${path} must be an object`);
+  }
+  return v as Record<string, unknown>;
+}
+
+function num(what: string, v: unknown, path: string, min = -Infinity, max = Infinity): number {
+  if (typeof v !== "number" || !Number.isFinite(v)) fail(what, `${path} must be a finite number`);
+  if (v < min || v > max) fail(what, `${path} must be within [${min}, ${max}], got ${v}`);
+  return v;
+}
+
+function str(what: string, v: unknown, path: string): string {
+  if (typeof v !== "string" || v.length === 0) fail(what, `${path} must be a non-empty string`);
+  return v;
+}
+
+function strMap(what: string, v: unknown, path: string): Record<string, string> {
+  const src = obj(what, v, path);
+  const out: Record<string, string> = {};
+  for (const k of Object.keys(src)) out[k] = str(what, src[k], `${path}.${k}`);
+  return out;
+}
+
+function pairs(
+  what: string,
+  v: unknown,
+  path: string,
+  scale: number,
+): (readonly [number, number])[] {
+  if (!Array.isArray(v) || v.length === 0) fail(what, `${path} must be a non-empty array`);
+  return v.map((entry, i) => {
+    if (!Array.isArray(entry) || entry.length !== 2) fail(what, `${path}[${i}] must be [a, b]`);
+    return [
+      num(what, entry[0], `${path}[${i}][0]`) * scale,
+      num(what, entry[1], `${path}[${i}][1]`) * scale,
+    ] as const;
+  });
+}
+
+function parseFireMode(what: string, v: unknown): FireMode {
+  const s = str(what, v, "fireMode");
+  if (s === "auto") return FireMode.Auto;
+  if (s === "semi") return FireMode.Semi;
+  // The one case §8 allows to touch code. If you are here to add a mode, add it
+  // to `FireMode`, add the branch in sim/weapons.ts, and stop.
+  return fail(what, `unknown fireMode "${s}" — adding one is a sim change, see architecture §8`);
+}
+
+/**
+ * Parse one weapon JSON into a validated config.
+ *
+ * Exported because it is the mechanism architecture §8's promise rests on, and
+ * `content.test.ts` proves the promise by putting a weapon object the code has
+ * never seen through this function and firing it. A claim about modularity that
+ * cannot be executed is not a claim.
+ */
+/**
+ * Defaults for the viewmodel pose, in the units the JSON uses.
+ *
+ * These are the VK-9's hand-tuned values, promoted to defaults because they
+ * are the only ones anyone has measured against a real model. A second weapon
+ * inherits a pose that is at least coherent and overrides what it disagrees
+ * with, which is the difference between adding a weapon in an afternoon and
+ * adding one after an animation pass.
+ */
+const VIEWMODEL_POSE_DEFAULTS = {
+  restX: 0.13,
+  restY: -0.12,
+  restZ: -0.25,
+  lengthMetres: 0.22,
+  yawDeg: -90,
+  pitchDeg: 0,
+  rollDeg: 0,
+  swayPerRadPerSec: 0.018,
+  swayMax: 0.05,
+  swayReturnPerSec: 9,
+  swayYawDeg: 6.3,
+  swayRollDeg: 4,
+  reloadDipMetres: 0.17,
+  reloadPullMetres: 0.06,
+  reloadRollDeg: 34,
+  reloadPitchDeg: 26,
+  reloadDownFrac: 0.28,
+  reloadHoldFrac: 0.34,
+} as const;
+
+/**
+ * Parse the optional `viewmodel` block.
+ *
+ * Optional, but not unvalidated: a key that IS present goes through the same
+ * range checks everything else does, so a typo is a build failure rather than
+ * a gun that quietly rests inside the camera.
+ */
+function parseViewmodelPose(key: string, raw: unknown): ViewmodelPoseConfig {
+  const d = VIEWMODEL_POSE_DEFAULTS;
+  const v = raw === undefined ? {} : obj(key, raw, "viewmodel");
+  const pick = (field: keyof typeof d, min?: number, max?: number): number =>
+    v[field] === undefined ? d[field] : num(key, v[field], `viewmodel.${field}`, min, max);
+
+  return {
+    restX: pick("restX", -1, 1),
+    restY: pick("restY", -1, 1),
+    restZ: pick("restZ", -2, 0),
+    lengthMetres: pick("lengthMetres", 0.02, 3),
+    yaw: pick("yawDeg", -360, 360) * DEG_TO_RAD,
+    pitch: pick("pitchDeg", -360, 360) * DEG_TO_RAD,
+    roll: pick("rollDeg", -360, 360) * DEG_TO_RAD,
+    swayPerRadPerSec: pick("swayPerRadPerSec", 0),
+    swayMax: pick("swayMax", 0, 1),
+    swayReturnPerSec: pick("swayReturnPerSec", 0),
+    swayYaw: pick("swayYawDeg", 0, 90) * DEG_TO_RAD,
+    swayRoll: pick("swayRollDeg", 0, 90) * DEG_TO_RAD,
+    reloadDipMetres: pick("reloadDipMetres", 0, 2),
+    reloadPullMetres: pick("reloadPullMetres", 0, 2),
+    reloadRoll: pick("reloadRollDeg", 0, 180) * DEG_TO_RAD,
+    reloadPitch: pick("reloadPitchDeg", 0, 180) * DEG_TO_RAD,
+    // The two fractions are clamped independently and the pose degrades
+    // gracefully if they sum past 1 — see `reloadPose` in feel/recoil.ts.
+    reloadDownFrac: pick("reloadDownFrac", 0.01, 0.98),
+    reloadHoldFrac: pick("reloadHoldFrac", 0, 0.98),
+  };
+}
+
+export function parseWeaponConfig(key: string, raw: unknown): WeaponConfig {
+  const w = obj(key, raw, "root");
+  const damage = obj(key, w.damage, "damage");
+  const reload = obj(key, w.reloadTicks, "reloadTicks");
+  const coneRaw = obj(key, w.cone, "cone");
+  const recoilRaw = obj(key, w.recoil, "recoil");
+  const camRaw = obj(key, recoilRaw.camera, "recoil.camera");
+  const vmRaw = obj(key, recoilRaw.viewmodel, "recoil.viewmodel");
+
+  const rpm = num(key, w.rpm, "rpm", 1, 6000);
+  const falloff = pairs(key, damage.falloff, "damage.falloff", 1);
+  for (let i = 1; i < falloff.length; i++) {
+    if (falloff[i]![0] < falloff[i - 1]![0]) {
+      fail(key, "damage.falloff must be ascending by distance");
+    }
+  }
+
+  // Spray is authored in degrees, positive x right and positive y up. It is
+  // stored in radians and with the x sign flipped, because the sim's yaw
+  // increases to the LEFT — converting here means the hot path never does.
+  const sprayDeg = pairs(key, w.spray, "spray", 1);
+  const spray = sprayDeg.map(
+    ([x, y]) => [-x * DEG_TO_RAD, y * DEG_TO_RAD] as const,
+  );
+
+  return {
+    id: idOf("weapon", key),
+    key,
+    name: str(key, w.name, "name"),
+    fireMode: parseFireMode(key, w.fireMode),
+    rpm,
+    fireIntervalQ8: Math.max(1, Math.round(((TICK_HZ * 60) / rpm) * 256)),
+    magazine: num(key, w.magazine, "magazine", 1, 65535),
+    reserve: num(key, w.reserve, "reserve", 0, 65535),
+    rangeM: num(key, w.rangeM, "rangeM", 1, 1024),
+    damage: num(key, damage.base, "damage.base", 1, 255),
+    falloff,
+    impulseNs: num(key, w.impulseNs, "impulseNs", 0, 1000),
+    reloadTacticalTicks: num(key, reload.tactical, "reloadTicks.tactical", 1, 65535),
+    reloadEmptyTicks: num(key, reload.empty, "reloadTicks.empty", 1, 65535),
+    adsTicks: num(key, w.adsTicks, "adsTicks", 0, 255),
+    hitbox: hitboxByName(str(key, w.hitbox, "hitbox")),
+    spray,
+    sprayResetTicks: num(key, w.sprayResetTicks, "sprayResetTicks", 0, 65535),
+    cone: {
+      hipBase: num(key, coneRaw.hipBase, "cone.hipBase", 0) * DEG_TO_RAD,
+      adsBase: num(key, coneRaw.adsBase, "cone.adsBase", 0) * DEG_TO_RAD,
+      bloomPerShot: num(key, coneRaw.bloomPerShot, "cone.bloomPerShot", 0) * DEG_TO_RAD,
+      bloomMax: num(key, coneRaw.bloomMax, "cone.bloomMax", 0) * DEG_TO_RAD,
+      decayPerSec: num(key, coneRaw.decayPerSec, "cone.decayPerSec", 0) * DEG_TO_RAD,
+      movePerMetrePerSec:
+        num(key, coneRaw.movePerMetrePerSec, "cone.movePerMetrePerSec", 0) * DEG_TO_RAD,
+      airborneAdd: num(key, coneRaw.airborneAdd, "cone.airborneAdd", 0) * DEG_TO_RAD,
+      crouchMult: num(key, coneRaw.crouchMult, "cone.crouchMult", 0, 4),
+    },
+    recoil: {
+      camera: {
+        kick: num(key, camRaw.kick, "recoil.camera.kick", 0) * DEG_TO_RAD,
+        kickYaw: num(key, camRaw.kickYaw, "recoil.camera.kickYaw", 0) * DEG_TO_RAD,
+        returnFrac: num(key, camRaw.returnFrac, "recoil.camera.returnFrac", 0, 1),
+        risePerSec: num(key, camRaw.risePerSec, "recoil.camera.risePerSec", 0) * DEG_TO_RAD,
+        returnPerSec: num(key, camRaw.returnPerSec, "recoil.camera.returnPerSec", 0) * DEG_TO_RAD,
+        recentrePerSec:
+          num(key, camRaw.recentrePerSec, "recoil.camera.recentrePerSec", 0) * DEG_TO_RAD,
+      },
+      viewmodel: {
+        kickBack: num(key, vmRaw.kickBack, "recoil.viewmodel.kickBack", 0),
+        kickUp: num(key, vmRaw.kickUp, "recoil.viewmodel.kickUp", 0),
+        kickRotDeg: num(key, vmRaw.kickRotDeg, "recoil.viewmodel.kickRotDeg", 0) * DEG_TO_RAD,
+        risePerSec: num(key, vmRaw.risePerSec, "recoil.viewmodel.risePerSec", 0),
+        returnPerSec: num(key, vmRaw.returnPerSec, "recoil.viewmodel.returnPerSec", 0),
+      },
+      traumaPerShot: num(key, recoilRaw.traumaPerShot, "recoil.traumaPerShot", 0, 1),
+    },
+    viewmodel: parseViewmodelPose(key, w.viewmodel),
+    audio: strMap(key, w.audio, "audio"),
+    assets: strMap(key, w.assets, "assets"),
+  };
+}
+
+function parseEnemy(key: string, raw: unknown): EnemyConfig {
+  const e = obj(key, raw, "root");
+  const speed = obj(key, e.speed, "speed");
+  const perception = obj(key, e.perception, "perception");
+  const flight = obj(key, e.flight, "flight");
+  const stability = obj(key, e.stability, "stability");
+  const weapon = obj(key, e.weapon, "weapon");
+
+  const fovDeg = num(key, perception.fovDeg, "perception.fovDeg", 1, 360);
+
+  return {
+    id: idOf("enemy", key),
+    key,
+    name: str(key, e.name, "name"),
+    behaviour: str(key, e.behaviour, "behaviour"),
+    health: num(key, e.health, "health", 1, 65535),
+    hitbox: hitboxByName(str(key, e.hitbox, "hitbox")),
+    hoverHeight: num(key, e.hoverHeight, "hoverHeight", 0, 64),
+    patrolSpeed: num(key, speed.patrol, "speed.patrol", 0, 64),
+    engageSpeed: num(key, speed.engage, "speed.engage", 0, 64),
+    accel: num(key, speed.accel, "speed.accel", 0, 512),
+    // Half-angle, because perception compares against a dot product.
+    fovCos: Math.cos((fovDeg * 0.5) * DEG_TO_RAD),
+    rangeM: num(key, perception.rangeM, "perception.rangeM", 0, 512),
+    loseTargetTicks: num(key, perception.loseTargetTicks, "perception.loseTargetTicks", 0, 65535),
+    flight: {
+      turnRateRad: num(key, flight.turnRateDeg, "flight.turnRateDeg", 1, 3600) * DEG_TO_RAD,
+      pitchRateRad: num(key, flight.pitchRateDeg, "flight.pitchRateDeg", 1, 3600) * DEG_TO_RAD,
+      hoverStiffness: num(key, flight.hoverStiffness, "flight.hoverStiffness", 0, 512),
+      hoverDamping: num(key, flight.hoverDamping, "flight.hoverDamping", 0, 512),
+      bobAmplitude: num(key, flight.bobAmplitude, "flight.bobAmplitude", 0, 4),
+      bobPerSec: num(key, flight.bobPerSec, "flight.bobPerSec", 0, 32),
+    },
+    stability: {
+      aimToleranceRad:
+        num(key, stability.aimToleranceDeg, "stability.aimToleranceDeg", 0, 180) * DEG_TO_RAD,
+      knockPerDamage: num(key, stability.knockPerDamage, "stability.knockPerDamage", 0, 16),
+      knockUpFrac: num(key, stability.knockUpFrac, "stability.knockUpFrac", 0, 4),
+      instabilityPerDamage: num(
+        key,
+        stability.instabilityPerDamage,
+        "stability.instabilityPerDamage",
+        0,
+        4,
+      ),
+      recoverPerSec: num(key, stability.recoverPerSec, "stability.recoverPerSec", 0.01, 64),
+      fireThreshold: num(key, stability.fireThreshold, "stability.fireThreshold", 0, 4),
+      wobbleRad: num(key, stability.wobbleDeg, "stability.wobbleDeg", 0, 180) * DEG_TO_RAD,
+      spreadAddRad: num(key, stability.spreadAddDeg, "stability.spreadAddDeg", 0, 180) * DEG_TO_RAD,
+      breakOffAbove: num(key, stability.breakOffAbove, "stability.breakOffAbove", 0, 4),
+    },
+    weapon: {
+      damage: num(key, weapon.damage, "weapon.damage", 0, 255),
+      intervalTicks: num(key, weapon.intervalTicks, "weapon.intervalTicks", 1, 65535),
+      burst: num(key, weapon.burst, "weapon.burst", 1, 255),
+      burstGapTicks: num(key, weapon.burstGapTicks, "weapon.burstGapTicks", 1, 65535),
+      spreadRad: num(key, weapon.spreadDeg, "weapon.spreadDeg", 0, 180) * DEG_TO_RAD,
+      rangeM: num(key, weapon.rangeM, "weapon.rangeM", 0, 512),
+      windUpTicks: num(key, weapon.windUpTicks, "weapon.windUpTicks", 0, 65535),
+    },
+  };
+}
+
+// ---------------------------------------------------------------------------
+// Registries, built once at module load.
+// ---------------------------------------------------------------------------
+
+function build<T extends { id: number; key: string }>(
+  raw: Readonly<Record<string, unknown>>,
+  parse: (key: string, value: unknown) => T,
+): { byKey: Map<string, T>; byId: Map<number, T>; all: T[] } {
+  const byKey = new Map<string, T>();
+  const byId = new Map<number, T>();
+  const all: T[] = [];
+  for (const key of Object.keys(raw).sort()) {
+    const cfg = parse(key, raw[key]);
+    byKey.set(key, cfg);
+    byId.set(cfg.id, cfg);
+    all.push(cfg);
+  }
+  return { byKey, byId, all };
+}
+
+const weapons = build(RAW_WEAPONS, parseWeaponConfig);
+const enemies = build(RAW_ENEMIES, parseEnemy);
+
+export const ALL_WEAPONS: readonly WeaponConfig[] = weapons.all;
+export const ALL_ENEMIES: readonly EnemyConfig[] = enemies.all;
+
+export function weaponByKey(key: string): WeaponConfig {
+  const cfg = weapons.byKey.get(key);
+  if (cfg === undefined) throw new Error(`no weapon config "${key}"`);
+  return cfg;
+}
+
+/** Undefined rather than a throw: the id came off the wire and may be garbage. */
+export function weaponById(id: number): WeaponConfig | undefined {
+  return weapons.byId.get(id);
+}
+
+export function enemyByKey(key: string): EnemyConfig {
+  const cfg = enemies.byKey.get(key);
+  if (cfg === undefined) throw new Error(`no enemy config "${key}"`);
+  return cfg;
+}
+
+export function enemyById(id: number): EnemyConfig | undefined {
+  return enemies.byId.get(id);
+}
+
+/** The weapon every player spawns with in M1. M4's loadouts replace this. */
+export const M1_WEAPON = weaponByKey("vk9");
+export const M1_DRONE = enemyByKey("sentry_drone");
+
+/**
+ * Damage after distance falloff, before the zone multiplier.
+ * Exported so the feel lab can plot the curve rather than describing it.
+ */
+export function damageAtRange(cfg: WeaponConfig, distanceM: number): number {
+  const table = cfg.falloff;
+  if (distanceM <= table[0]![0]) return cfg.damage * table[0]![1];
+  for (let i = 1; i < table.length; i++) {
+    const [d1, m1] = table[i]!;
+    if (distanceM <= d1) {
+      const [d0, m0] = table[i - 1]!;
+      const span = d1 - d0;
+      const f = span <= 0 ? 1 : (distanceM - d0) / span;
+      return cfg.damage * (m0 + (m1 - m0) * f);
+    }
+  }
+  return cfg.damage * table[table.length - 1]![1];
+}
+
+/** Reload duration for the current magazine — empty reloads are slower. */
+export function reloadTicks(cfg: WeaponConfig, ammoInMag: number): number {
+  return ammoInMag > 0 ? cfg.reloadTacticalTicks : cfg.reloadEmptyTicks;
+}
+
+/**
+ * Overwrite a weapon's tunable numbers in place. **Dev only.**
+ *
+ * The feel lab needs to move rate of fire, cone and recoil and see the result
+ * without a restart, and it has to move them on the SERVER too — a sim number
+ * changed on the client alone does not change the game, it changes what the
+ * client PREDICTS, which shows up as reconciliation corrections and makes the
+ * lab measure its own desync instead of the gun.
+ *
+ * So this exists, it mutates the shared config through a cast, and the raid
+ * server exposes it behind `STEEL_FEEL_LAB=1` and nowhere else.
+ *
+ * Derived values are recomputed here rather than by the caller: `fireIntervalQ8`
+ * is a function of `rpm`, and a lab that set one without the other would
+ * produce a weapon whose displayed rate of fire and actual rate of fire
+ * disagree — which is the single most confusing thing a tuning tool can do.
+ */
+export interface WeaponOverrides {
+  rpm?: number;
+  damage?: number;
+  magazine?: number;
+  reloadTacticalTicks?: number;
+  reloadEmptyTicks?: number;
+  adsTicks?: number;
+  sprayResetTicks?: number;
+  coneHipDeg?: number;
+  coneAdsDeg?: number;
+  bloomPerShotDeg?: number;
+  bloomDecayDegPerSec?: number;
+}
+
+export function overrideWeapon(key: string, patch: WeaponOverrides): WeaponConfig {
+  const cfg = weaponByKey(key) as {
+    -readonly [K in keyof WeaponConfig]: WeaponConfig[K];
+  };
+  if (patch.rpm !== undefined && patch.rpm > 0) {
+    cfg.rpm = patch.rpm;
+    cfg.fireIntervalQ8 = Math.max(1, Math.round(((TICK_HZ * 60) / patch.rpm) * 256));
+  }
+  if (patch.damage !== undefined) cfg.damage = patch.damage;
+  if (patch.magazine !== undefined) cfg.magazine = patch.magazine;
+  if (patch.reloadTacticalTicks !== undefined) cfg.reloadTacticalTicks = patch.reloadTacticalTicks;
+  if (patch.reloadEmptyTicks !== undefined) cfg.reloadEmptyTicks = patch.reloadEmptyTicks;
+  if (patch.adsTicks !== undefined) cfg.adsTicks = patch.adsTicks;
+  if (patch.sprayResetTicks !== undefined) cfg.sprayResetTicks = patch.sprayResetTicks;
+
+  const cone = cfg.cone as { -readonly [K in keyof ConeConfig]: ConeConfig[K] };
+  if (patch.coneHipDeg !== undefined) cone.hipBase = patch.coneHipDeg * DEG_TO_RAD;
+  if (patch.coneAdsDeg !== undefined) cone.adsBase = patch.coneAdsDeg * DEG_TO_RAD;
+  if (patch.bloomPerShotDeg !== undefined) cone.bloomPerShot = patch.bloomPerShotDeg * DEG_TO_RAD;
+  if (patch.bloomDecayDegPerSec !== undefined) {
+    cone.decayPerSec = patch.bloomDecayDegPerSec * DEG_TO_RAD;
+  }
+  return cfg as WeaponConfig;
+}

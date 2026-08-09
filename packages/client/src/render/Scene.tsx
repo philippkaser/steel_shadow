@@ -1,0 +1,305 @@
+/**
+ * The scene graph, built ONCE.
+ *
+ * Nothing in here re-renders per frame. Geometry is created from the shared map
+ * definition on mount; every per-frame change happens in `useGameFrame`, which
+ * mutates Object3D refs directly. If you find yourself adding `useState` to
+ * this file, the thing you want is a ref and a line in `useGameFrame`.
+ *
+ * M2 added the lighting rig and the post stack. The scene graph is still built
+ * exactly once; the rig syncs four lights from the look store in a priority-0
+ * frame callback, and `<PostStack/>` renders nothing at all — it installs the
+ * pipeline that `useGameFrame` draws through.
+ */
+
+import { useFrame } from "@react-three/fiber";
+import { MOVE, RAMP, mapById } from "@steel/shared";
+import { useRef } from "react";
+import type {
+  DirectionalLight,
+  Group,
+  HemisphereLight,
+  InstancedMesh,
+  PointLight,
+} from "three";
+import { Color, Vector3 } from "three";
+import { look } from "../feel/look.ts";
+import { Combat } from "./Combat.tsx";
+import { Greybox } from "./Greybox.tsx";
+import { Viewmodel } from "./Viewmodel.tsx";
+import { PostStack } from "./post/PostStack.tsx";
+import { Perf } from "r3f-perf";
+
+/**
+ * `?perf=1` — the brief's "`r3f-perf` HUD wired in".
+ *
+ * Opt-in, and it is worth saying why rather than defaulting it on. `r3f-perf`
+ * drives its own display through React state at frame rate, which is the exact
+ * thing CLAUDE.md forbids in the game loop — "never `setState` at 60Hz". That
+ * is defensible for a dev tool and it does mean the tool perturbs the thing it
+ * measures, so it does not belong in a frame anyone is judging. The numbers
+ * that are always available (draw calls, triangles, programs, the post stack's
+ * own CPU cost) are in `LookHud`, which writes textContent through refs and
+ * costs nothing. Use this one when you want the GPU breakdown and a graph.
+ */
+const PERF = new URLSearchParams(location.search).get("perf") === "1";
+import {
+  DRONE_HEIGHT,
+  MAX_DRONES,
+  MAX_PICKUPS,
+  MAX_PROPS,
+  MAX_REMOTES,
+  MAX_TARGETS,
+  PROP_HALF,
+  useGameFrame,
+} from "./useGameFrame.ts";
+
+/**
+ * Remote players.
+ *
+ * One InstancedMesh with a fixed cap, not one mesh per player: the draw-call
+ * budget is 200 for the whole frame and players are the one entity class
+ * guaranteed to be present. Instances beyond the live count are scaled to zero.
+ */
+function RemotesAndProps() {
+  const capsules = useRef<InstancedMesh>(null);
+  const facings = useRef<InstancedMesh>(null);
+  const props = useRef<InstancedMesh>(null);
+  const drones = useRef<InstancedMesh>(null);
+  const droneCores = useRef<InstancedMesh>(null);
+  const targets = useRef<InstancedMesh>(null);
+  const ammoPickups = useRef<InstancedMesh>(null);
+  const healthPickups = useRef<InstancedMesh>(null);
+  const viewmodel = useRef<Group>(null);
+  const muzzleLight = useRef<PointLight>(null);
+  useGameFrame(
+    capsules,
+    facings,
+    props,
+    drones,
+    droneCores,
+    targets,
+    ammoPickups,
+    healthPickups,
+    viewmodel,
+    muzzleLight,
+  );
+
+  return (
+    <group>
+      <instancedMesh ref={capsules} args={[undefined, undefined, MAX_REMOTES]} frustumCulled={false}>
+        <capsuleGeometry args={[MOVE.hullRadius, MOVE.hullHeight - MOVE.hullRadius * 2, 4, 8]} />
+        <meshStandardMaterial color="#8d8d88" roughness={0.7} />
+      </instancedMesh>
+      {/* A stub off the front of each capsule, so facing is legible while
+          watching interpolation. Replaced by a viewmodel and a body in M1. */}
+      <instancedMesh ref={facings} args={[undefined, undefined, MAX_REMOTES]} frustumCulled={false}>
+        <boxGeometry args={[0.08, 0.08, 0.5]} />
+        <meshBasicMaterial color="#d8d8d2" />
+      </instancedMesh>
+
+      {/* Physics props — server-simulated by Rapier, replicated with a full
+          orientation and snapshot-interpolated like any other remote entity. */}
+      <instancedMesh ref={props} args={[undefined, undefined, MAX_PROPS]} frustumCulled={false}>
+        <boxGeometry args={[PROP_HALF * 2, PROP_HALF * 2, PROP_HALF * 2]} />
+        <meshStandardMaterial color="#9a968c" roughness={0.75} metalness={0.08} />
+      </instancedMesh>
+
+      {/* Sentry drones: a chassis and a distinctly smaller core. The core is
+          the ×3 crit zone in the hitbox config, and it is a separate mesh so
+          that aiming for it is a choice the player can see rather than a number
+          in a config file. Both are luminance-only — art-direction §4 spends
+          the five colours elsewhere. */}
+      <instancedMesh ref={drones} args={[undefined, undefined, MAX_DRONES]} frustumCulled={false}>
+        <capsuleGeometry args={[0.3, DRONE_HEIGHT * 0.45, 4, 10]} />
+        <meshStandardMaterial color="#7c7c80" roughness={0.55} metalness={0.35} />
+      </instancedMesh>
+      <instancedMesh
+        ref={droneCores}
+        args={[undefined, undefined, MAX_DRONES]}
+        frustumCulled={false}
+      >
+        <sphereGeometry args={[0.11, 10, 8]} />
+        <meshStandardMaterial
+          color="#d6d4cc"
+          emissive={new Color("#3a3a3e")}
+          roughness={0.3}
+          metalness={0.1}
+        />
+      </instancedMesh>
+
+      {/* Dev-room shooting dummies. Player-shaped and player-sized, because the
+          whole point is that what you learn on them transfers — a target with
+          its own dimensions would teach you the wrong lead. */}
+      <instancedMesh ref={targets} args={[undefined, undefined, MAX_TARGETS]} frustumCulled={false}>
+        <capsuleGeometry args={[MOVE.hullRadius, MOVE.hullHeight - MOVE.hullRadius * 2, 4, 8]} />
+        <meshStandardMaterial color="#b4b0a4" roughness={0.85} metalness={0.02} />
+      </instancedMesh>
+
+      {/* Pickups. Shape is the whole channel — art-direction §4 spends colour in
+          five places and a supply crate is not one of them, so ammunition is a
+          flat wide box and a health pack is a tall narrow one. Both are lifted
+          one step off the ramp's floor and slightly emissive so they read
+          against `void` at range without spending any of the accent budget. */}
+      <instancedMesh
+        ref={ammoPickups}
+        args={[undefined, undefined, MAX_PICKUPS]}
+        frustumCulled={false}
+      >
+        <boxGeometry args={[0.34, 0.16, 0.24]} />
+        <meshStandardMaterial
+          color={RAMP.steel}
+          emissive={new Color(RAMP.iron)}
+          roughness={0.55}
+          metalness={0.3}
+        />
+      </instancedMesh>
+      <instancedMesh
+        ref={healthPickups}
+        args={[undefined, undefined, MAX_PICKUPS]}
+        frustumCulled={false}
+      >
+        <boxGeometry args={[0.18, 0.34, 0.18]} />
+        <meshStandardMaterial
+          color={RAMP.bone}
+          emissive={new Color(RAMP.gunmetal)}
+          roughness={0.4}
+          metalness={0.1}
+        />
+      </instancedMesh>
+
+      {/* The weapon viewmodel — one of M1's two blocked assets, now supplied.
+          Every kick, sway, reload and heal system already wrote to this group;
+          `Viewmodel` only changes what is inside it, and falls back to M1's
+          placeholder box if the model fails to load.
+
+          The model's emissive map renders on the BASE layer, so the grade turns
+          it grey like every other surface. That is deliberate and it is also an
+          open question: `ACCENT_LAYER` would keep its hue, but art-direction §4
+          spends colour in five places and a gun's indicator lights are not one
+          of them. Putting it there would not make it brighter, it would make it
+          a sixth colour. */}
+      <Viewmodel groupRef={viewmodel} />
+
+      {/* The muzzle flash as a real light. No shadows — see the config note on
+          why M1 refused one and why it is affordable now. Colour is `flare`
+          rather than an accent: this lights the WORLD, which is graded to
+          luminance, so a hue here would be thrown away and would only risk
+          being mistaken for a sixth colour. */}
+      <pointLight
+        ref={muzzleLight}
+        intensity={0}
+        distance={16}
+        decay={2}
+        color={RAMP.flare}
+        castShadow={false}
+      />
+    </group>
+  );
+}
+
+/**
+ * The lighting rig — art-direction §6, and it is a rig rather than three
+ * `<light>` tags because §6's rules are about separation, not illumination.
+ *
+ *   "Silhouette first ... Rim light is the separation mechanism, not fill.
+ *    Hard, narrow, high-contrast ... Few lights, all motivated. The press kit
+ *    runs three practical sources for the whole shot."
+ *
+ * Three sources: a key and two rims, with the hemisphere fill kept deliberately
+ * low. The temptation with a crushed dark end is to lift the ambient until the
+ * corners are visible; §2 proves that cannot work, because `void`, `pitch` and
+ * `slate` are within 1.3:1 of each other and stay indistinguishable however
+ * bright they get. Brightness is not the missing channel — edges are.
+ *
+ * The angles and intensities are live in the look lab, which is the point:
+ * "one image that would be accepted as the target frame" is still missing, so
+ * every number here is a starting position rather than a decision.
+ */
+function Rig() {
+  const ambient = useRef<HemisphereLight>(null);
+  const key = useRef<DirectionalLight>(null);
+  const rim = useRef<DirectionalLight>(null);
+  const backRim = useRef<DirectionalLight>(null);
+
+  // Priority 0, so it runs BEFORE useGameFrame draws — R3F runs callbacks in
+  // ascending priority order and the draw is at 1. Eight float compares and a
+  // couple of `setFromSphericalCoords` when the lab actually moves something;
+  // no allocation, no setState, nothing per-frame in the common case.
+  useFrame(() => {
+    const l = look.lights;
+    if (ambient.current !== null && ambient.current.intensity !== l.ambient) {
+      ambient.current.intensity = l.ambient;
+    }
+    applyLight(key.current, l.key, l.keyAzimuth, l.keyElevation);
+    applyLight(rim.current, l.rim, l.rimAzimuth, l.rimElevation);
+    // The back rim opposes the key exactly. It is the one that separates a
+    // figure from the wall behind it, so it is placed by the key rather than
+    // given its own angles — two independent rims is two things to keep aimed.
+    applyLight(backRim.current, l.backRim, l.keyAzimuth + 180, l.rimElevation);
+  }, 0);
+
+  return (
+    <>
+      <hemisphereLight ref={ambient} args={["#c2c6cc", "#26262b", 0.28]} />
+      <directionalLight ref={key} />
+      <directionalLight ref={rim} />
+      <directionalLight ref={backRim} />
+    </>
+  );
+}
+
+const lightDir = new Vector3();
+
+/** Place a directional light from azimuth/elevation in degrees. */
+function applyLight(
+  light: DirectionalLight | null,
+  intensity: number,
+  azimuthDeg: number,
+  elevationDeg: number,
+): void {
+  if (light === null) return;
+  if (light.intensity !== intensity) light.intensity = intensity;
+  const az = azimuthDeg * DEG;
+  const el = elevationDeg * DEG;
+  // A directional light points from its position at the origin, so the
+  // distance is arbitrary; 30 keeps it clear of any map geometry that might
+  // one day cast into it.
+  lightDir.set(
+    Math.cos(el) * Math.sin(az),
+    Math.sin(el),
+    Math.cos(el) * Math.cos(az),
+  ).multiplyScalar(30);
+  if (!light.position.equals(lightDir)) light.position.copy(lightDir);
+}
+
+const DEG = Math.PI / 180;
+
+export function Scene({ mapId }: { mapId: number }) {
+  const map = mapById(mapId);
+  return (
+    <>
+      {/*
+        The background is `void` and there is NO scene fog.
+
+        M0 and M1 used three's fog for depth. M2 removes it because haze now
+        happens in the composite (art-direction §6, "atmospheric perspective is
+        the primary depth cue"), and it has to happen there rather than here:
+        scene fog is mixed into the base pass BEFORE the grade, so it would be
+        desaturated and split-toned along with everything else and its density
+        would fight the black point. Post-haze is applied to the graded image
+        and tinted to match, which is the only order that reads correctly.
+
+        Running both would be two hazes, and the one you tuned would be fighting
+        the one you forgot about.
+      */}
+      <color attach="background" args={[new Color(RAMP.void)]} />
+      <Rig />
+      <Greybox boxes={map.boxes} />
+      <RemotesAndProps />
+      <Combat />
+      <PostStack />
+      {PERF && <Perf position="bottom-left" />}
+    </>
+  );
+}

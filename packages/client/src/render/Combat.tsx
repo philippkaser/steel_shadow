@@ -1,0 +1,252 @@
+/**
+ * Combat visuals: muzzle flashes, tracers, and everything a round does when it
+ * arrives.
+ *
+ * Built once, mutated per frame from `game/effects.ts`. Seven InstancedMeshes
+ * for the whole thing, so an eight-player firefight costs seven draw calls
+ * against the 200-call budget however many people are shooting.
+ *
+ * ── Colour budget ────────────────────────────────────────────────────────────
+ *
+ * `docs/art-direction.md`: accent pixels ≤3% of the frame, hard-fail at 5%, and
+ * colour exists in exactly five places — muzzle flash, blood, player names,
+ * gear accents, data cores. THREE of those five are in this file, so what is
+ * accent-coloured and what is not is a budget decision, not a taste one:
+ *
+ *  - The flash is small and very short (`flashSeconds`, ~75 ms). A big soft
+ *    flash is the single easiest way to blow the accent budget, because it is
+ *    on screen exactly when the player is looking hardest.
+ *  - Tracers are accent, and they are the largest accent area in the frame by
+ *    a distance — a 9 m streak across the middle of the view. `tracerFraction`
+ *    exists to throttle them if the meter says so.
+ *  - **Blood is accent. Everything else about an impact is not.** The burst,
+ *    the debris and the dust are luminance, and they go through the grade with
+ *    every other surface. That is not a limitation to work around: a spark is
+ *    near-white by physics, and the budget metric is saturation AND value, so
+ *    white-hot debris costs nothing and still reads as bright.
+ *
+ * Putting the burst or the sparks on the accent layer would not make them
+ * brighter. It would make them a sixth colour, which CLAUDE.md calls a bug.
+ *
+ * ── Why an impact is five meshes and not one ─────────────────────────────────
+ *
+ * It was one: a single untextured 22 cm quad of pale grey, stuck to the wall
+ * for half a second. art-direction §4 makes the argument against that shape in
+ * the course of talking about blood — "the spray particle at the moment of
+ * impact is the hit feedback; the decal is just residue" — and the point
+ * generalises. A decal is what is LEFT. The event is the flash, the material
+ * coming off, and the dust, and none of the three existed.
+ */
+
+import { ACCENT } from "@steel/shared";
+import { useLayoutEffect, useMemo, useRef } from "react";
+import type { InstancedMesh } from "three";
+import { AdditiveBlending, Color } from "three";
+import {
+  MAX_BURSTS,
+  MAX_DEBRIS,
+  MAX_DUST,
+  MAX_FLASHES,
+  MAX_IMPACTS,
+  MAX_TRACERS,
+} from "../game/effects.ts";
+import { makeMuzzleFlashTexture } from "./accentTextures.ts";
+import {
+  makeChipTexture,
+  makePuffTexture,
+  makeSparkTexture,
+  makeTracerTexture,
+} from "./impactTextures.ts";
+import { enableInstanceAlpha } from "./instanceAlpha.ts";
+import { ACCENT_LAYER } from "./post/pipeline.ts";
+import { useCombatFrame } from "./useCombatFrame.ts";
+
+/**
+ * Impacts are luminance, not colour — a bright chip, not a spark.
+ *
+ * Deliberately NOT in `ACCENT`: that object is the five places colour is
+ * allowed to be, and a sixth entry there would be a sixth colour. This is a
+ * ramp value, one step below `bone`, and it goes through the grade like every
+ * other surface in the frame.
+ */
+const IMPACT_LUMINANCE = "#E8E6E0";
+
+export function Combat() {
+  const flashes = useRef<InstancedMesh>(null);
+  const tracers = useRef<InstancedMesh>(null);
+  const impacts = useRef<InstancedMesh>(null);
+  const bursts = useRef<InstancedMesh>(null);
+  const debris = useRef<InstancedMesh>(null);
+  const blood = useRef<InstancedMesh>(null);
+  const dust = useRef<InstancedMesh>(null);
+  useCombatFrame(flashes, tracers, impacts, bursts, debris, blood, dust);
+
+  // One upload each, disposed with the component. Not module constants: a
+  // texture outliving the WebGL context it was uploaded to is how a map change
+  // leaks.
+  const textures = useMemo(
+    () => ({
+      flash: makeMuzzleFlashTexture(),
+      chip: makeChipTexture(),
+      puff: makePuffTexture(),
+      beam: makeTracerTexture(),
+      spark: makeSparkTexture(),
+    }),
+    [],
+  );
+  useLayoutEffect(
+    () => () => {
+      for (const t of Object.values(textures)) t.dispose();
+    },
+    [textures],
+  );
+
+  /**
+   * Which meshes go on the ACCENT LAYER.
+   *
+   * That split is art-direction §4's list of the five places colour is allowed
+   * to be, made mechanical. Anything on this layer is composited after the
+   * grade — so it keeps its hue — and is the only thing the bloom can see.
+   * Flashes, tracers and blood qualify. The burst, the debris and the dust are
+   * luminance-only by design (see the header), so they belong in the base pass
+   * and get desaturated with everything else.
+   */
+  useLayoutEffect(() => {
+    flashes.current?.layers.set(ACCENT_LAYER);
+    tracers.current?.layers.set(ACCENT_LAYER);
+    blood.current?.layers.set(ACCENT_LAYER);
+
+    // Per-instance opacity, so `life` can drive the fade directly. Without it
+    // the only per-instance channel is the matrix, and "fading" has to be
+    // faked by shrinking — see `instanceAlpha.ts`.
+    for (const ref of [flashes, tracers, impacts, bursts, debris, blood, dust]) {
+      if (ref.current !== null) enableInstanceAlpha(ref.current);
+    }
+  }, []);
+
+  return (
+    <group>
+      {/* Muzzle flash. A flat quad rather than a light: a real light here is a
+          shadow-map update every time anyone pulls a trigger, and at 680 RPM
+          across 8 players that is 90 of them a second. The lighting
+          contribution comes from the one shared muzzle light in `Scene.tsx`
+          plus the accent bloom. */}
+      <instancedMesh
+        ref={flashes}
+        args={[undefined, undefined, MAX_FLASHES]}
+        frustumCulled={false}
+      >
+        {/* 1×1, so the instance scale IS the flash's width in metres. */}
+        <planeGeometry args={[1, 1]} />
+        {/* The three-stop ramp lives in the texture — see accentTextures.ts.
+            `color` stays white so the map's measured values arrive unmultiplied. */}
+        <meshBasicMaterial
+          map={textures.flash}
+          transparent
+          blending={AdditiveBlending}
+          depthWrite={false}
+          toneMapped={false}
+        />
+      </instancedMesh>
+
+      {/* Tracers. A camera-facing QUAD, not a box and not a Line.
+          - Line width is unimplemented in WebGL on every platform that matters,
+            so a "1px line" is not a thing that can be asked for.
+          - A box was the previous answer and it had two problems: its four
+            sides meant the streak changed brightness as you strafed past it,
+            and an untextured box is a uniform bar with hard edges. A quad
+            rolled to face the viewer around the tracer's own axis has neither,
+            and it takes the gradient in `impactTextures.ts` — hot head, fading
+            tail, soft edges. */}
+      <instancedMesh
+        ref={tracers}
+        args={[undefined, undefined, MAX_TRACERS]}
+        frustumCulled={false}
+      >
+        <planeGeometry args={[1, 1]} />
+        <meshBasicMaterial
+          map={textures.beam}
+          color={new Color(ACCENT.tracer)}
+          transparent
+          blending={AdditiveBlending}
+          depthWrite={false}
+          toneMapped={false}
+        />
+      </instancedMesh>
+
+      {/* The decal. Textured now — an irregular bright fractured rim around a
+          dark centre, which is what a fresh crater looks like. The flat pale
+          square this replaces read as a sticker because it was one. */}
+      <instancedMesh
+        ref={impacts}
+        args={[undefined, undefined, MAX_IMPACTS]}
+        frustumCulled={false}
+      >
+        <planeGeometry args={[1, 1]} />
+        <meshBasicMaterial
+          map={textures.chip}
+          color={new Color(IMPACT_LUMINANCE)}
+          transparent
+          depthWrite={false}
+          toneMapped={false}
+        />
+      </instancedMesh>
+
+      {/* The burst: the flash at the moment of arrival. Additive and
+          near-white, so it reads as light without being a hue. */}
+      <instancedMesh ref={bursts} args={[undefined, undefined, MAX_BURSTS]} frustumCulled={false}>
+        <planeGeometry args={[1, 1]} />
+        <meshBasicMaterial
+          map={textures.puff}
+          transparent
+          blending={AdditiveBlending}
+          depthWrite={false}
+          toneMapped={false}
+        />
+      </instancedMesh>
+
+      {/* Debris: sparks and chips, stretched along their own velocity. */}
+      <instancedMesh ref={debris} args={[undefined, undefined, MAX_DEBRIS]} frustumCulled={false}>
+        <planeGeometry args={[1, 1]} />
+        <meshBasicMaterial
+          map={textures.spark}
+          transparent
+          blending={AdditiveBlending}
+          depthWrite={false}
+          toneMapped={false}
+        />
+      </instancedMesh>
+
+      {/* Blood spray. The same geometry as the debris and a different mesh
+          purely because this one is on the accent layer and that one is not —
+          which is the whole of the difference between a hue and a value here.
+          NOT additive: blood is dark (art-direction §4 measures it at 1.13:1
+          against mid-grey), and adding a dark colour to a dark room does
+          nothing at all. */}
+      <instancedMesh ref={blood} args={[undefined, undefined, MAX_DEBRIS]} frustumCulled={false}>
+        <planeGeometry args={[1, 1]} />
+        <meshBasicMaterial
+          map={textures.spark}
+          color={new Color(ACCENT.bloodFresh)}
+          transparent
+          depthWrite={false}
+          toneMapped={false}
+        />
+      </instancedMesh>
+
+      {/* Dust. Dim, slow, expanding — the longest-lived of the four and the
+          only one that is alpha-blended rather than additive, because dust
+          OCCLUDES what is behind it rather than glowing. */}
+      <instancedMesh ref={dust} args={[undefined, undefined, MAX_DUST]} frustumCulled={false}>
+        <planeGeometry args={[1, 1]} />
+        <meshBasicMaterial
+          map={textures.puff}
+          color={new Color(IMPACT_LUMINANCE)}
+          transparent
+          depthWrite={false}
+          toneMapped={false}
+        />
+      </instancedMesh>
+    </group>
+  );
+}

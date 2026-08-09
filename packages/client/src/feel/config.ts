@@ -1,0 +1,767 @@
+/**
+ * The feel store: every gun-feel number, in one mutable object.
+ *
+ * CLAUDE.md: "Every gun-feel constant is a `leva`-exposed value in the feel lab.
+ * **Never hardcode a feel number.** If you typed a magic number into recoil,
+ * particle, or camera code, it belongs in config." This is that config. Nothing
+ * under `game/`, `feel/` or `render/` may write a recoil, shake, tracer or flash
+ * constant inline — it reads from here, and the feel lab writes here.
+ *
+ * ── Which numbers the lab may actually move, and which it may not ────────────
+ *
+ * This is the part that is easy to get wrong, so it is enforced by the shape of
+ * the object rather than by a comment alone.
+ *
+ *  - `view` is client-only. Camera kick, viewmodel kick, trauma, tracers, the
+ *    flash. Nothing on the server has an opinion about any of it, so it can be
+ *    dragged live in a real match and the worst case is that it looks silly.
+ *  - `sim` MIRRORS the weapon's authoritative numbers — rate of fire, spray,
+ *    cone, damage. The server runs its own copy from `shared/config/weapons/`.
+ *    Changing these on a connected client does not change the game; it changes
+ *    what the client PREDICTS, which desynchronises prediction from authority
+ *    and shows up as corrections. So they are editable only in the offline feel
+ *    lab, where there is no server to disagree with, and the lab exports JSON to
+ *    paste back into the weapon file.
+ *
+ * `simEditable` is what the lab checks before it lets a slider move.
+ */
+
+import { M1_WEAPON, type WeaponConfig } from "@steel/shared";
+
+const DEG = 0.017453292519943295;
+
+export interface ViewFeel {
+  // --- camera kick ---------------------------------------------------------
+  /** Degrees of upward camera kick per shot. */
+  camKickPitch: number;
+  /** Degrees of horizontal camera kick per shot; sign alternates. */
+  camKickYaw: number;
+  /**
+   * Fraction of accumulated kick that returns. The brief's "returns to ~70% of
+   * origin" — 0.7 means 30% of the kick is permanent until the player pulls
+   * down, which is what makes a long spray require correction.
+   */
+  camReturnFrac: number;
+  /** Degrees/sec the kick is applied at. High = snappy, low = a shove. */
+  camRisePerSec: number;
+  /** Degrees/sec the kick recovers at while the trigger is DOWN. Must lose to
+   *  the climb, or the spray has no vertical pattern. */
+  camReturnPerSec: number;
+  /** Degrees/sec the view recentres at once the trigger is RELEASED. Must beat
+   *  the climb, or the view creeps upward across a session. */
+  camRecentrePerSec: number;
+
+  // --- viewmodel kick ------------------------------------------------------
+  // Deliberately a SECOND, independent system. CLAUDE.md: "Recoil is two
+  // independent systems: camera kick (returns to ~70%) and viewmodel kick
+  // (faster, more travel)." Coupling them to one spring is the classic mistake
+  // and it makes the gun feel attached to the camera rather than held.
+  vmKickBack: number;
+  vmKickUp: number;
+  vmKickRotDeg: number;
+  /**
+   * Approach rates, 1/s — NOT velocities, unlike the camera's deg/s above.
+   *
+   * A viewmodel offset is a few centimetres, so an absolute rate would be a
+   * number with no intuition attached, and supplying one means multiplying it
+   * by a constant somewhere in the spring. That constant would be a hardcoded
+   * feel number, which is the thing this file exists to prevent.
+   */
+  vmRisePerSec: number;
+  vmReturnPerSec: number;
+  /** Positional sway from look movement, metres per rad/s. */
+  vmSwayPerRadPerSec: number;
+  vmSwayMax: number;
+  vmSwayReturnPerSec: number;
+  /**
+   * How far the gun turns and rolls AT FULL SWAY, in degrees.
+   *
+   * These were `rotY = -swayX * 2.2` and `rotZ = swayX * 1.4` inline in the
+   * spring — two multipliers bolted onto a config value to make its units work,
+   * which CLAUDE.md calls "a hardcoded feel number wearing a disguise". A
+   * radians-per-metre coefficient is also not a number anyone can picture. The
+   * angle at the sway limit is: at 6.3° the gun visibly turns into the corner
+   * on a fast flick, at 0 it stays rigid and slides.
+   */
+  vmSwayYawDeg: number;
+  vmSwayRollDeg: number;
+  /**
+   * Resting viewmodel offset from the eye, metres, view space (+x right, +y up,
+   * +z back). Lived in `useGameFrame` as three constants commented "a feel
+   * number in waiting"; this is that wait being over.
+   */
+  vmRestX: number;
+  vmRestY: number;
+  vmRestZ: number;
+  /**
+   * How long the weapon is, in metres, along its longest axis.
+   *
+   * The model is scaled to this rather than being given a raw multiplier: a
+   * glb arrives in whatever units it was authored in, and "0.0037" is not a
+   * number anyone can sanity-check. A pistol is about 20 cm.
+   */
+  vmModelLengthMetres: number;
+  /** How the model is turned to face down the camera's forward axis, degrees. */
+  vmModelYawDeg: number;
+  vmModelPitchDeg: number;
+  vmModelRollDeg: number;
+
+  // --- reload ---------------------------------------------------------------
+  /**
+   * The reload animation, as a pose the gun moves through.
+   *
+   * Driven by `local.reloadProgress`, which is derived from the PREDICTED
+   * weapon, so the animation is on the same clock as the ammo — a reload that
+   * finishes visibly before or after the magazine refills is worse than no
+   * animation at all.
+   *
+   * Deliberately expressed as a target pose plus two timing fractions rather
+   * than as a keyframe list. There is no rigged model yet (one of M1's two
+   * blocked assets), so what exists is a box that dips out of frame, tilts, and
+   * comes back — and every one of those is a number somebody will want to argue
+   * about once a real viewmodel arrives.
+   */
+  /** How far the gun drops out of frame at the bottom of the reload, metres. */
+  reloadDipMetres: number;
+  /** How far it pulls back towards the camera at the same moment, metres. */
+  reloadPullMetres: number;
+  /** How far it rolls over, degrees — the wrist turning the weapon to the mag. */
+  reloadRollDeg: number;
+  /** How far it pitches down, degrees. */
+  reloadPitchDeg: number;
+  /** Fraction of the reload spent going down. The rest is the return. */
+  reloadDownFrac: number;
+  /**
+   * Fraction of the reload the gun sits at the bottom before coming back.
+   *
+   * This is the beat the magazine change happens on. Without it the pose is a
+   * single smooth dip and the reload reads as one motion rather than as three.
+   */
+  reloadHoldFrac: number;
+
+  /**
+   * The heal pose. Deeper than the reload and with no hold-and-return shape:
+   * the gun goes down and stays there for the whole channel, because the hand
+   * that would be holding it is holding a health pack.
+   */
+  healDipMetres: number;
+  healRollDeg: number;
+  /** Fraction of the channel spent lowering. The same again is spent raising. */
+  healSettleFrac: number;
+
+  // --- locomotion -----------------------------------------------------------
+  /**
+   * Metres of travel per full bob cycle.
+   *
+   * A DISTANCE, not a frequency, because the phase is driven by how far the
+   * feet have gone rather than by a clock — see `feel/locomotion.ts`.
+   *
+   * The number to sanity-check it against is CADENCE, not the distance itself.
+   * One cycle is two footfalls, so at `MOVE.maxGroundSpeed` of 6.2 m/s:
+   *
+   *     footfalls/s = 2 * speed / bobCycleMetres
+   *     stride      = speed / footfalls-per-second
+   *
+   * This was 1.6 m, which is 7.75 footfalls a second on an 80 cm stride — a
+   * sprint cadence played at double speed, and it read as hectic because it
+   * was. 4.6 m is 2.7 footfalls a second on a 2.3 m stride, which is a person
+   * running. `locomotion.test.ts` asserts the cadence stays human so this
+   * cannot drift back by someone nudging a number that looks like an amplitude.
+   */
+  bobCycleMetres: number;
+  /** Sideways and vertical bob amplitude at full walking speed, metres. */
+  bobSideMetres: number;
+  bobUpMetres: number;
+  /** Multipliers on the amplitude in each stance. ADS is near zero on purpose. */
+  bobSprintMult: number;
+  bobCrouchMult: number;
+  bobAdsMult: number;
+  /**
+   * How fast the STRIDE AMPLITUDE follows what the player is doing, 1/s.
+   *
+   * Everything that scales the bob is a step function: the stance multipliers
+   * above (press RMB and the target drops to 18% of itself in one frame), the
+   * ground solver's speed (Quake acceleration reaches full speed in about one
+   * tick), and being airborne (a boolean). Applied directly, each is a visible
+   * snap, and between them they cover aiming, sprinting, crouching, starting,
+   * stopping and jumping — very nearly everything a player does.
+   *
+   * So they are multiplied into one amplitude and this is the rate that
+   * amplitude eases at. At 9/s the half-life is 77 ms: fast enough that aiming
+   * still feels immediate, slow enough that nothing jumps.
+   */
+  strideBlendPerSec: number;
+  /** How far the gun slides and tips when strafing, metres and degrees. */
+  leanSideMetres: number;
+  leanRollDeg: number;
+  leanYawDeg: number;
+  /** How far it pushes away moving forward / pulls in moving back, metres. */
+  leanForwardMetres: number;
+  /** How fast the lean follows the input, 1/s. */
+  leanApproachPerSec: number;
+  /**
+   * The idle: what the frame does when the player does nothing.
+   *
+   * A held breath is the only thing in a first-person game that is on screen
+   * one hundred percent of the time, so it is the one animation that decides
+   * whether a still frame looks alive or looks paused. Deliberately small —
+   * the test is that you notice its ABSENCE, not its presence.
+   *
+   * `idlePeriodSeconds` is a breathing period; a resting adult is around four
+   * seconds. The second component runs at the golden ratio of it so the two
+   * never come back into phase and the motion has no visible loop.
+   */
+  idleSideMetres: number;
+  idleUpMetres: number;
+  idleYawDeg: number;
+  idlePitchDeg: number;
+  idlePeriodSeconds: number;
+  /** How fast the idle fades in as you stop and out as you move, 1/s. */
+  idleFadePerSec: number;
+  /** Held breath while aiming. Not zero — a held breath is still a breath. */
+  idleAdsMult: number;
+
+  /**
+   * The takeoff kick: what the gun does the instant you leave the ground.
+   *
+   * A one-shot impulse on the grounded→airborne edge, separate from the
+   * continuous float below. The float alone is too gentle to register at the
+   * moment of a jump — the interesting frame is the first one, where the legs
+   * have pushed and the arms have not caught up yet.
+   */
+  jumpKickMetres: number;
+  jumpKickPitchDeg: number;
+  jumpKickDecayPerSec: number;
+  /**
+   * The mid-air float, as inertia against vertical velocity.
+   *
+   * One rule covering the whole arc, which is why there is no state machine
+   * here and no "apex" anything: the gun LAGS the body. Accelerating upward it
+   * hangs low, at the top of the arc it settles, and falling it rides high —
+   * and the landing dip takes over from there. A pose keyed on "am I jumping"
+   * would need blending at both ends and would still be wrong on a fall you
+   * did not jump into.
+   *
+   * `airFloatMetres` is the displacement at `airFloatReferenceMps` of vertical
+   * speed, so both numbers mean something on their own.
+   */
+  airFloatMetres: number;
+  airFloatPitchDeg: number;
+  airFloatReferenceMps: number;
+  airFloatApproachPerSec: number;
+
+  /**
+   * Drop height that counts as a full-strength landing, metres.
+   *
+   * Honest units: the dip is normalised against the speed you reach falling
+   * this far, so "2.5" means a drop of two and a half metres lands at full
+   * strength rather than an unpicturable velocity threshold.
+   */
+  landingReferenceMetres: number;
+  /** How far the gun dips on a full-strength landing, metres and degrees. */
+  landingDipMetres: number;
+  landingPitchDeg: number;
+  landingDecayPerSec: number;
+  /** Trauma added by a full-strength landing. Feeds the same shake as recoil. */
+  landingTrauma: number;
+  /**
+   * How fast an IMPACT reaches full strength, 1/s. Landing and takeoff.
+   *
+   * These used to be step functions: touch down and the gun moved 13 cm in a
+   * single frame. That reads as an impact for exactly the reason it is wrong —
+   * it is a teleport that happens to be small, and at 30 fps it is a visible
+   * pop rather than a hit.
+   *
+   * So an impulse has an ATTACK as well as a decay, and this is the attack. At
+   * 55/s the half-life is 13 ms, which is under one frame at 60 Hz — sharp
+   * enough that nothing is softened, continuous enough that no frame teleports.
+   * The distinction worth keeping is that STATES ease and IMPACTS strike; this
+   * is what lets an impact strike without also being a discontinuity.
+   */
+  impactAttackPerSec: number;
+
+  // --- shake ---------------------------------------------------------------
+  /**
+   * Trauma added per shot.
+   *
+   * CLAUDE.md: "Camera shake is a trauma model: `shake = trauma²`, linear decay,
+   * sources add. Never drive a sine directly." The square is what makes a small
+   * trauma nearly invisible and a large one violent, and the linear decay is
+   * what stops a long fight from being a permanent earthquake.
+   */
+  traumaPerShot: number;
+  traumaPerHitTaken: number;
+  traumaDecayPerSec: number;
+  /** Maximum angular shake at trauma 1, degrees. */
+  shakeMaxDeg: number;
+  /** Maximum positional shake at trauma 1, metres. */
+  shakeMaxOffset: number;
+  /** Shake noise frequency, Hz. */
+  shakeFrequency: number;
+
+  // --- muzzle and tracers --------------------------------------------------
+  /** Seconds the muzzle flash is visible. Two frames at 60fps is 0.033. */
+  flashSeconds: number;
+  /**
+   * How wide the flash is, in METRES, seen from outside.
+   *
+   * Was `flashScale`, a multiplier on a 0.52 m quad — which is the shape
+   * CLAUDE.md calls "a multiplier bolted onto a config value to make its units
+   * work ... a hardcoded feel number wearing a disguise". A width is a width.
+   */
+  flashMetres: number;
+  /**
+   * And how wide it is when it is YOUR gun, in metres.
+   *
+   * A separate number, not a fraction, because the two are at wildly different
+   * distances from the eye — the world flash is metres away and this one is
+   * 55 cm, so what matters is the angle it subtends and only an explicit size
+   * can control that. It was a bare `0.55` multiplier in the render loop and
+   * the result was a flash covering ~60° of the screen: every shot whited out
+   * the impact it had just caused, so all the work at the far end of the round
+   * was invisible for the first 75 ms.
+   */
+  flashLocalMetres: number;
+  /**
+   * The muzzle flash as an actual LIGHT, and how far it reaches, in metres.
+   *
+   * M1 refused a light here — "a real light is a shadow-map update every time
+   * anyone pulls a trigger, and at 680 RPM across 8 players that is 90 of them
+   * a second". Two things changed. The gun now fires 3.7 rounds a second, and
+   * this light casts NO SHADOWS, so it costs a few extra terms in the forward
+   * pass and no render target at all.
+   *
+   * It matters more than it sounds: art-direction §6 wants "few lights, all
+   * motivated", and a gun going off in a dark room is the most motivated light
+   * source the game has. Without it the flash is a bright sticker in front of a
+   * scene that does not know it happened.
+   */
+  muzzleLightIntensity: number;
+  muzzleLightRangeMetres: number;
+  /**
+   * How far IN FRONT of the muzzle the light sits, metres.
+   *
+   * Not optional. A point light placed exactly at the muzzle is a few
+   * centimetres from the viewmodel's own geometry, and inverse-square falloff
+   * at that distance blows the gun to pure white on every shot while the room
+   * beyond it barely moves — the light ends up illuminating the one object it
+   * should be least interested in. Pushing it out past the barrel lights what
+   * the player is shooting AT, which is the point.
+   */
+  muzzleLightOffsetMetres: number;
+  /** Metres/sec a tracer travels. Real rounds are instant; tracers are legible. */
+  tracerSpeed: number;
+  tracerLength: number;
+  tracerSeconds: number;
+  /** Fraction of shots that draw a tracer. 1 is a laser show. */
+  tracerFraction: number;
+  /**
+   * How far along the ray the visible streak BEGINS, metres.
+   *
+   * Without this the streak is anchored at the muzzle, and the muzzle is at the
+   * camera — so a 90° FOV renders the first frame of every tracer as a bright
+   * bar across the middle of the screen. Starting it a few metres out is what
+   * makes a tracer read as a round leaving rather than as something happening
+   * to your face.
+   *
+   * Short shots keep a proportional streak instead of losing it entirely; see
+   * `useCombatFrame`.
+   */
+  tracerStartMetres: number;
+  /**
+   * How wide the tracer is across, in metres.
+   *
+   * A real 9 mm round is 9 mm. This is 13 cm, and that is not a mistake — at
+   * 640x360 internal, art-direction §7's resolution, one pixel subtends 0.14°,
+   * so a 9 mm streak 30 m away is 1/80th of a pixel and the dither eats it
+   * whole. The number is "how thick does the streak READ", which is the honest
+   * quantity for a thing whose entire job is legibility.
+   *
+   * Set at 6 cm first, which is about a pixel at 30 m and disappeared. The
+   * evidence for the larger number is that the tracers were LIKED when the
+   * billboard bug was accidentally scaling them by the camera distance — what
+   * was wrong with them was that the width changed shot to shot, not that they
+   * were fat. 13 cm is roughly 2 px at 30 m and 5 at 10 m.
+   */
+  tracerWidthMetres: number;
+  /** Seconds the decal a round leaves stays on the wall. */
+  impactSeconds: number;
+  /** How wide the chip is, metres. A 9mm crater in concrete is a few cm. */
+  impactDecalMetres: number;
+
+  // --- impacts --------------------------------------------------------------
+  //
+  // An impact is four effects: a burst, debris, dust, and the decal above.
+  // See `game/effects.ts`. The numbers below are what separates "a round hit
+  // that wall" from the single flat quad this used to be.
+  /** Seconds the impact flash lives. Shorter than the muzzle flash. */
+  impactBurstSeconds: number;
+  /** Metres across at spawn. It shrinks over its life, like the muzzle flash. */
+  impactBurstScale: number;
+  /** Material multipliers on that size. Metal sparks bright, flesh does not. */
+  impactBurstMetalMult: number;
+  impactBurstFleshMult: number;
+  /** Pieces of debris per impact, before the material multiplier. */
+  impactDebrisCount: number;
+  impactDebrisMetalMult: number;
+  /** Metres/sec each piece leaves at, before its own 0.45-1.0 variation. */
+  impactDebrisSpeed: number;
+  /**
+   * How wide the cone is, 0..1, where 1 is the full hemisphere around the
+   * surface normal and 0 is straight back along it.
+   */
+  impactDebrisSpread: number;
+  /** Metres/sec^2. Real gravity is 9.81; sparks read better a little heavier. */
+  impactDebrisGravity: number;
+  /** Air drag, 1/s. What stops a spark travelling in a clean parabola. */
+  impactDebrisDragPerSec: number;
+  impactDebrisSeconds: number;
+  /** Metres, the long axis of one piece before it is stretched by velocity. */
+  impactDebrisSize: number;
+  /**
+   * How far a piece is smeared along its own velocity, in SECONDS of travel.
+   *
+   * The cheap version of motion blur, and the reason a spark reads as moving
+   * rather than as a dot that teleports. Seconds rather than a multiplier
+   * because it then means something: at 0.02 a piece is drawn as the distance
+   * it covers in 20 ms, so fast debris streaks and slow debris does not, for
+   * free.
+   */
+  impactDebrisStretchSeconds: number;
+  /** Seconds the dust cloud lives, and how big it gets. */
+  impactDustSeconds: number;
+  impactDustScale: number;
+  /** How much it expands over its life, as a multiple of the spawn size. */
+  impactDustGrowth: number;
+  /** Peak opacity. Dust is dim — it is depth, not an event. */
+  impactDustOpacity: number;
+  /** Metal makes little dust. */
+  impactDustMetalMult: number;
+  /**
+   * Blood, which is the one impact effect allowed a hue.
+   *
+   * art-direction §4 is explicit that it is 1.13:1 against a mid-grey wall and
+   * therefore "sold by motion", never by colour, and never the only channel for
+   * "you hit someone". These numbers control the motion.
+   */
+  bloodSprayCountMult: number;
+  bloodSpraySpeed: number;
+  bloodSpraySpread: number;
+  bloodSpraySeconds: number;
+  bloodSpraySize: number;
+
+  // --- feedback ------------------------------------------------------------
+  hitmarkerSeconds: number;
+  killmarkerSeconds: number;
+  damageIndicatorSeconds: number;
+  /** Seconds of red vignette after taking damage. */
+  hurtFlashSeconds: number;
+
+  // --- health legibility ----------------------------------------------------
+  /**
+   * Fractions of maximum health at which the HUD changes state.
+   *
+   * Two thresholds, not one, because "hurt" and "one more round kills you" are
+   * different decisions: the first says take cover soon, the second says do not
+   * peek. art-direction §9 puts health on a SHAPE, and §2 rules out doing this
+   * with shadow detail — so what changes across these is stroke weight, segment
+   * count and pulse rate, with luminance supporting rather than carrying.
+   */
+  lowHealthFrac: number;
+  criticalHealthFrac: number;
+  /** Pulse rate of the low-health edge, Hz, at each threshold. */
+  lowHealthPulseHz: number;
+  criticalHealthPulseHz: number;
+  /** Peak opacity of the low-health edge. Kept small — it must not blind you. */
+  lowHealthEdge: number;
+
+  // --- aim ------------------------------------------------------------------
+  /** Mouse sensitivity multiplier while ADS. */
+  adsSensitivityMult: number;
+  /** Camera FOV, degrees, hip and ADS. */
+  fovHip: number;
+  fovAds: number;
+  /** Degrees/sec the FOV moves between them. */
+  fovLerpPerSec: number;
+  /**
+   * Degrees of FOV the shot punches outward, and how fast it comes back.
+   *
+   * The cue nothing else provides. Kick moves the aim, shake moves the frame,
+   * the flash lights it — but a momentary widening of the field is the one that
+   * reads as PRESSURE, because it is what a real lens does when something
+   * violent happens in front of it. It is also the difference between a gun
+   * that is loud and a gun that is heavy.
+   *
+   * Applied on top of the hip/ADS target rather than by moving that target, so
+   * it decays to whatever the player is currently doing instead of fighting
+   * the ADS lerp.
+   */
+  fovPunchDeg: number;
+  fovPunchReturnPerSec: number;
+}
+
+/** The sim numbers, mirrored so the lab can show and export them. */
+export interface SimFeel {
+  rpm: number;
+  damage: number;
+  magazine: number;
+  reloadTacticalTicks: number;
+  reloadEmptyTicks: number;
+  adsTicks: number;
+  coneHipDeg: number;
+  coneAdsDeg: number;
+  bloomPerShotDeg: number;
+  bloomDecayDegPerSec: number;
+  sprayResetTicks: number;
+}
+
+export interface FeelStore {
+  view: ViewFeel;
+  sim: SimFeel;
+  /** True only in the offline feel lab. See the header. */
+  simEditable: boolean;
+}
+
+function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
+  const cam = cfg.recoil.camera;
+  const vm = cfg.recoil.viewmodel;
+  const vp = cfg.viewmodel;
+  return {
+    camKickPitch: cam.kick / DEG,
+    camKickYaw: cam.kickYaw / DEG,
+    camReturnFrac: cam.returnFrac,
+    camRisePerSec: cam.risePerSec / DEG,
+    camReturnPerSec: cam.returnPerSec / DEG,
+    camRecentrePerSec: cam.recentrePerSec / DEG,
+
+    vmKickBack: vm.kickBack,
+    vmKickUp: vm.kickUp,
+    vmKickRotDeg: vm.kickRotDeg / DEG,
+    vmRisePerSec: vm.risePerSec,
+    vmReturnPerSec: vm.returnPerSec,
+    // ── weapon-owned, read from the weapon ────────────────────────────────
+    // See `ViewmodelPoseConfig` in shared/config/content.ts for where the line
+    // between "the gun's numbers" and "the body's numbers" is drawn and why.
+    // Equipping a different weapon re-runs this function, so a rifle brings its
+    // own rest pose, length, sway and reload without a line of client code.
+    vmSwayPerRadPerSec: vp.swayPerRadPerSec,
+    vmSwayMax: vp.swayMax,
+    vmSwayReturnPerSec: vp.swayReturnPerSec,
+    vmSwayYawDeg: vp.swayYaw / DEG,
+    vmSwayRollDeg: vp.swayRoll / DEG,
+    vmRestX: vp.restX,
+    vmRestY: vp.restY,
+    vmRestZ: vp.restZ,
+    vmModelLengthMetres: vp.lengthMetres,
+    vmModelYawDeg: vp.yaw / DEG,
+    vmModelPitchDeg: vp.pitch / DEG,
+    vmModelRollDeg: vp.roll / DEG,
+
+    reloadDipMetres: vp.reloadDipMetres,
+    reloadPullMetres: vp.reloadPullMetres,
+    reloadRollDeg: vp.reloadRoll / DEG,
+    reloadPitchDeg: vp.reloadPitch / DEG,
+    reloadDownFrac: vp.reloadDownFrac,
+    reloadHoldFrac: vp.reloadHoldFrac,
+
+    healDipMetres: 0.3,
+    healRollDeg: 46,
+    healSettleFrac: 0.22,
+
+    bobCycleMetres: 4.6,
+    bobSideMetres: 0.022,
+    bobUpMetres: 0.016,
+    bobSprintMult: 1.7,
+    bobCrouchMult: 0.55,
+    bobAdsMult: 0.18,
+    strideBlendPerSec: 9,
+    leanSideMetres: 0.03,
+    leanRollDeg: 4.5,
+    leanYawDeg: 2.2,
+    leanForwardMetres: 0.022,
+    leanApproachPerSec: 7,
+    idleSideMetres: 0.0075,
+    idleUpMetres: 0.006,
+    idleYawDeg: 0.55,
+    idlePitchDeg: 0.4,
+    idlePeriodSeconds: 4,
+    idleFadePerSec: 2.2,
+    idleAdsMult: 0.35,
+
+    jumpKickMetres: 0.075,
+    jumpKickPitchDeg: 6.5,
+    jumpKickDecayPerSec: 5.5,
+    airFloatMetres: 0.055,
+    airFloatPitchDeg: 5,
+    airFloatReferenceMps: 6,
+    airFloatApproachPerSec: 6,
+
+    landingReferenceMetres: 2.5,
+    landingDipMetres: 0.13,
+    landingPitchDeg: 9,
+    landingDecayPerSec: 3.4,
+    landingTrauma: 0.5,
+    impactAttackPerSec: 55,
+
+    traumaPerShot: cfg.recoil.traumaPerShot,
+    traumaPerHitTaken: 0.45,
+    traumaDecayPerSec: 2.2,
+    shakeMaxDeg: 3.4,
+    shakeMaxOffset: 0.075,
+    shakeFrequency: 11,
+
+    flashSeconds: 0.075,
+    flashMetres: 1.2,
+    flashLocalMetres: 0.34,
+    muzzleLightIntensity: 12,
+    muzzleLightRangeMetres: 18,
+    muzzleLightOffsetMetres: 1.1,
+    tracerSpeed: 260,
+    tracerLength: 9,
+    tracerSeconds: 0.42,
+    // Every shot, now that the gun fires 3.7 rounds a second rather than 11.
+    // The fraction existed because a tracer per round at 680 RPM is eleven
+    // accent-coloured lines a second per shooter, which is a laser show and a
+    // colour-budget problem. At this cadence it is neither.
+    tracerFraction: 1,
+    tracerStartMetres: 3.5,
+    tracerWidthMetres: 0.13,
+    // The decal outlives the event by an order of magnitude, which is the
+    // point: 0.55 s was short enough that a wall never accumulated evidence
+    // that anyone had been shooting at it.
+    impactSeconds: 6,
+    impactDecalMetres: 0.13,
+
+    // Tuned against real frames, not by eye in a vacuum. The first pass at
+    // these was half this size and read as dust motes at two metres — the
+    // mechanism was right and the numbers were timid, which is exactly the
+    // failure mode a slider is for.
+    impactBurstSeconds: 0.075,
+    impactBurstScale: 0.9,
+    impactBurstMetalMult: 1.35,
+    impactBurstFleshMult: 0.5,
+    impactDebrisCount: 12,
+    impactDebrisMetalMult: 1.8,
+    impactDebrisSpeed: 9,
+    impactDebrisSpread: 0.72,
+    // Heavier than real gravity. Debris on a 0.5 s life barely falls under
+    // 9.81, and the arc is most of what says "these are pieces of something".
+    impactDebrisGravity: 22,
+    impactDebrisDragPerSec: 2.6,
+    impactDebrisSeconds: 0.5,
+    impactDebrisSize: 0.075,
+    impactDebrisStretchSeconds: 0.035,
+    impactDustSeconds: 0.85,
+    impactDustScale: 0.5,
+    impactDustGrowth: 4,
+    impactDustOpacity: 0.5,
+    impactDustMetalMult: 0.35,
+    bloodSprayCountMult: 1.7,
+    bloodSpraySpeed: 4.2,
+    bloodSpraySpread: 0.85,
+    bloodSpraySeconds: 0.42,
+    bloodSpraySize: 0.055,
+
+    hitmarkerSeconds: 0.18,
+    killmarkerSeconds: 0.45,
+    damageIndicatorSeconds: 1.2,
+    hurtFlashSeconds: 0.35,
+
+    lowHealthFrac: 0.4,
+    criticalHealthFrac: 0.16,
+    lowHealthPulseHz: 1.1,
+    criticalHealthPulseHz: 2.6,
+    lowHealthEdge: 0.42,
+
+    adsSensitivityMult: 0.62,
+    fovHip: 90,
+    fovAds: 62,
+    fovLerpPerSec: 420,
+    fovPunchDeg: 4.2,
+    fovPunchReturnPerSec: 9,
+  };
+}
+
+function simFromWeapon(cfg: WeaponConfig): SimFeel {
+  return {
+    rpm: cfg.rpm,
+    damage: cfg.damage,
+    magazine: cfg.magazine,
+    reloadTacticalTicks: cfg.reloadTacticalTicks,
+    reloadEmptyTicks: cfg.reloadEmptyTicks,
+    adsTicks: cfg.adsTicks,
+    coneHipDeg: cfg.cone.hipBase / DEG,
+    coneAdsDeg: cfg.cone.adsBase / DEG,
+    bloomPerShotDeg: cfg.cone.bloomPerShot / DEG,
+    bloomDecayDegPerSec: cfg.cone.decayPerSec / DEG,
+    sprayResetTicks: cfg.sprayResetTicks,
+  };
+}
+
+/**
+ * The live store. Mutated in place — never replaced — so every system that
+ * captured a reference at startup sees changes without a subscription.
+ */
+export const feel: FeelStore = {
+  view: viewFromWeapon(M1_WEAPON),
+  sim: simFromWeapon(M1_WEAPON),
+  simEditable: false,
+};
+
+/** Reset to what the weapon JSON says. The lab's "revert" button. */
+export function resetFeel(): void {
+  Object.assign(feel.view, viewFromWeapon(M1_WEAPON));
+  Object.assign(feel.sim, simFromWeapon(M1_WEAPON));
+}
+
+/**
+ * Serialise the current values back into the shape of the weapon JSON.
+ *
+ * The feel lab's whole point is that the numbers it produces end up in
+ * `shared/config/weapons/vk9.json`, not in someone's notes. This is the
+ * copy-paste bridge until there is a tool that writes the file directly.
+ */
+export function exportFeelJson(): string {
+  const v = feel.view;
+  const s = feel.sim;
+  return JSON.stringify(
+    {
+      rpm: s.rpm,
+      magazine: s.magazine,
+      damage: { base: s.damage },
+      reloadTicks: { tactical: s.reloadTacticalTicks, empty: s.reloadEmptyTicks },
+      adsTicks: s.adsTicks,
+      sprayResetTicks: s.sprayResetTicks,
+      cone: {
+        hipBase: round(s.coneHipDeg),
+        adsBase: round(s.coneAdsDeg),
+        bloomPerShot: round(s.bloomPerShotDeg),
+        decayPerSec: round(s.bloomDecayDegPerSec),
+      },
+      recoil: {
+        camera: {
+          kick: round(v.camKickPitch),
+          kickYaw: round(v.camKickYaw),
+          returnFrac: round(v.camReturnFrac),
+          risePerSec: round(v.camRisePerSec),
+          returnPerSec: round(v.camReturnPerSec),
+          recentrePerSec: round(v.camRecentrePerSec),
+        },
+        viewmodel: {
+          kickBack: round(v.vmKickBack),
+          kickUp: round(v.vmKickUp),
+          kickRotDeg: round(v.vmKickRotDeg),
+          risePerSec: round(v.vmRisePerSec),
+          returnPerSec: round(v.vmReturnPerSec),
+        },
+        traumaPerShot: round(v.traumaPerShot),
+      },
+    },
+    null,
+    2,
+  );
+}
+
+function round(v: number): number {
+  return Math.round(v * 1000) / 1000;
+}

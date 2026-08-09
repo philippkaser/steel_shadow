@@ -1,0 +1,28 @@
+{
+  "name": "steel-shadow",
+  "private": true,
+  "type": "module",
+  "workspaces": [
+    "packages/*"
+  ],
+  "scripts": {
+    "dev": "bun run --filter '*' dev",
+    "dev:raid": "bun run --cwd packages/server-raid dev",
+    "dev:client": "bun run --cwd packages/client dev",
+    "test": "bun test",
+    "check": "bun run check:types && bun run check:boundaries && bun run check:ids && bun run check:protocol",
+    "check:types": "tsc -p packages/shared && tsc -p packages/server-raid && tsc -p packages/client && tsc -p tsconfig.json",
+    "check:boundaries": "bun run tools/check-boundaries.ts",
+    "check:ids": "bun run tools/config-lock.ts --verify",
+    "check:protocol": "bun run tools/protocol-size.ts",
+    "ids:sync": "bun run tools/config-lock.ts --write",
+    "check:frame": "bun run tools/measure-frame.mjs",
+    "check:palette": "python3 tools/measure_reference.py --verify"
+  },
+  "devDependencies": {
+    "@steel/shared": "workspace:*",
+    "@types/bun": "latest",
+    "playwright": "^1.62.1",
+    "typescript": "^5.9.2"
+  }
+}

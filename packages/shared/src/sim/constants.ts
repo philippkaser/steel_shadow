@@ -1,0 +1,304 @@
+/**
+ * Simulation constants shared by prediction (client) and authority (server).
+ *
+ * Anything in here that is a *feel* number becomes a `leva`-exposed value in the
+ * M1 feel lab. It lives here rather than inline so there is exactly one
+ * definition and the feel lab can rebind it without touching sim code.
+ */
+
+/** Fixed server tick rate. Decoupled from render framerate on both sides. */
+export const TICK_HZ = 30;
+export const TICK_MS = 1000 / TICK_HZ;
+export const TICK_DT = 1 / TICK_HZ;
+
+/** Entity budget. Ids fit u16 with room to spare for generation bits later. */
+export const MAX_ENTITIES = 4096;
+
+/** Max players in one raid (brief: 8). */
+export const MAX_PLAYERS = 8;
+
+/**
+ * Remote-entity interpolation delay.
+ * architecture.md §11.5 proposes making this adaptive (60–100ms); that change is
+ * NOT accepted, so this stays the brief's fixed 100ms.
+ */
+export const INTERP_BUFFER_MS = 100;
+export const INTERP_BUFFER_TICKS = INTERP_BUFFER_MS / TICK_MS;
+
+/**
+ * Lag-compensation rewind clamp.
+ * architecture.md §11.4 proposes 200ms; NOT accepted, so this is the brief's 250.
+ * Unused in M0 (no hitscan yet) — defined here so M1 has one place to read it.
+ */
+export const LAG_COMP_MAX_MS = 250;
+
+/** Ticks of hitbox history kept for lag comp: 16 ticks = 533ms vs a 250ms clamp. */
+export const LAG_COMP_HISTORY_TICKS = 16;
+
+/**
+ * Entities the lag-comp history has room for.
+ *
+ * 16 ticks × 64 entities × 3 volumes × 8 floats = 96 KB, the figure in
+ * architecture.md §4. 64 is 8 players plus 20 drones plus headroom; entities
+ * beyond it are not rewindable, so this is a hard cap on how many things can be
+ * SHOT AT in one raid, not on how many can exist.
+ */
+export const LAG_COMP_MAX_TRACKED = 64;
+
+/**
+ * Damage a player and a drone start with.
+ * `Health` is replicated as a u8, so nothing may exceed 255.
+ */
+export const PLAYER_HEALTH = 100;
+
+/**
+ * Ticks a dead player stays down before respawning.
+ *
+ * M1 respawns because M1 is a shooting range with netcode attached — you need
+ * to die repeatedly to tune a gun. M3 deletes this: an extraction shooter does
+ * not respawn you, it takes your kit and sends you to the menu.
+ */
+export const RESPAWN_TICKS = 90;
+
+/** How many commands ride in one C_INPUT packet (newest + N-1 previous). */
+export const COMMAND_REDUNDANCY = 3;
+
+/** Per-client snapshot history ring, for resolving a delta baseline by tick. */
+export const SNAPSHOT_HISTORY_TICKS = 32;
+
+/** World bounds. Compile-time constant on both sides; changing it is a protocol bump. */
+export const WORLD_MIN_XZ = -256;
+export const WORLD_MAX_XZ = 256;
+export const WORLD_MIN_Y = -64;
+export const WORLD_MAX_Y = 192;
+
+/** Max linear speed representable on the wire (see protocol/quantize.ts). */
+export const MAX_SPEED = 128;
+
+/**
+ * Character movement. Every one of these is a feel number and every one is
+ * exposed in the feel lab in M1.
+ */
+export const MOVE = {
+  /** m/s on the ground, walking. */
+  maxGroundSpeed: 6.2,
+  /** m/s reachable through air control. */
+  maxAirSpeed: 6.2,
+  groundAccel: 60,
+  airAccel: 14,
+  /** Fraction of accel authority retained in air. */
+  airControl: 0.35,
+  friction: 8.0,
+  /** Below this speed friction is applied as if at this speed — kills sliding. */
+  stopSpeed: 1.2,
+  gravity: 22.0,
+  jumpSpeed: 6.4,
+  crouchSpeedMult: 0.45,
+  sprintSpeedMult: 1.45,
+  /** Half-extent of the collision hull on X/Z. See sim/collision.ts. */
+  hullRadius: 0.36,
+  hullHeight: 1.8,
+  hullCrouchHeight: 1.2,
+  /** Eye height as a fraction of current hull height. */
+  eyeHeightFrac: 0.9,
+  /** Ticks of grace after leaving ground during which jump still works. */
+  coyoteTicks: 4,
+  /** Downward probe distance used for the grounded test. */
+  groundProbe: 0.06,
+} as const;
+
+/**
+ * Physics props (sandbox crates, later dropped kit and debris).
+ * Shared because the player collides against props on BOTH sides — the server
+ * from Rapier, the client from the newest snapshot — so the two must agree on
+ * how big a crate is.
+ */
+export const PROP = {
+  /** Half-extent of a cube prop, metres. */
+  half: 0.28,
+  /**
+   * Fastest a player can push a crate, m/s.
+   *
+   * The push targets the speed the player is actually moving at, so a crate you
+   * lean on keeps pace with you rather than being launched. Keeping the cap at
+   * or above sprint speed matters for more than feel: a crate that cannot keep
+   * up is a crate you walk into the space of, and a moving crate is not solid
+   * (see `PROP_STATE.Solid`).
+   */
+  maxPushSpeed: 9.2,
+  /** Fraction of the speed difference converted to impulse each tick. */
+  pushResponse: 0.6,
+  /** Contacts flatter than this are "walked into"; steeper is "stood on". */
+  maxPushNormalY: 0.5,
+  /**
+   * How long a crate stays out of the way after you lean on it, in ticks.
+   *
+   * Without this the client stays blocked until a snapshot tells it the crate
+   * moved — a full round trip of standing still against something that has
+   * already been shoved on the server. The client cannot predict where the
+   * crate goes, but it CAN predict that contact makes it yield, because that is
+   * a function of the command stream both sides run. So it does, and pushing
+   * costs one tick instead of one RTT.
+   */
+  yieldTicks: 8,
+  /** Below this impact speed a touch is a graze, not a push. */
+  minPushSpeed: 0.35,
+  /**
+   * Rapier material for a crate. Here rather than in `server-raid/physics.ts`
+   * because `PROP.half` already is, and the mass a round has to move is a
+   * gameplay number — the two belong together.
+   *
+   * Density 35 kg/m³ over a 0.56 m cube is 6.1 kg: a crate you can shove, not a
+   * shipping container. Friction was 0.9, which is grippier than rubber on dry
+   * concrete and meant a shoved crate stopped almost where it started.
+   */
+  density: 35,
+  friction: 0.55,
+  restitution: 0.12,
+} as const;
+
+/**
+ * Replicated `stateFlags` bits for physics props.
+ *
+ * `Solid` is the load-bearing one, and it is replicated rather than inferred
+ * because both sides collide the player against crates and must agree on the
+ * geometry exactly, or prediction corrects forever.
+ *
+ * A crate is solid when it is asleep AND no player is standing inside it:
+ *
+ *  - Asleep means its transform cannot change, so every client holds it at the
+ *    identical position however stale their snapshot is. Agreement by
+ *    construction rather than by timing. A crate in motion is deliberately not
+ *    solid — its position is the one thing the two sides cannot agree on, and
+ *    it is also the crate you are shoving away from yourself, so yielding is
+ *    what pushing ought to look like anyway.
+ *  - Nobody inside means a crate that settles around a player never becomes a
+ *    wall they are embedded in. It goes solid again the moment they step clear.
+ */
+export const PROP_STATE = {
+  Solid: 1 << 0,
+} as const;
+
+/** Bit positions in the command `buttons` bitfield. Wire-visible — append only. */
+export const BUTTON = {
+  Fire: 0,
+  Ads: 1,
+  Reload: 2,
+  Jump: 3,
+  Crouch: 4,
+  Sprint: 5,
+  Interact: 6,
+  Use: 7,
+  LeanL: 8,
+  LeanR: 9,
+  Melee: 10,
+} as const;
+
+/** Bit positions in the replicated `stateFlags` byte. Wire-visible — append only. */
+export const STATE = {
+  Grounded: 1 << 0,
+  Crouched: 1 << 1,
+  Ads: 1 << 2,
+  Reloading: 1 << 3,
+  Extracting: 1 << 4,
+  Downed: 1 << 5,
+  Sprinting: 1 << 6,
+  /**
+   * Using a health pack. The byte's last bit.
+   *
+   * PREDICTED, not server-owned: it is a pure function of the command stream
+   * plus a pack count the local block already carries, so the client runs the
+   * same channel the server does and the animation starts on the frame the key
+   * went down rather than a round trip later. The HEALTH it produces is
+   * server-owned, like all health — the client predicts the rule, not the result.
+   */
+  Healing: 1 << 7,
+} as const;
+
+/**
+ * State bits the SERVER owns outright, as opposed to the ones the client
+ * predicts from its own command stream.
+ *
+ * Grounded, Crouched, Ads, Sprinting and Reloading are all functions of the
+ * commands the client already has, so it predicts them and the server agrees.
+ * Downed and Extracting are not: nothing in the command stream says "you have
+ * been shot". The client has to be told, and it has to be told on EVERY ack
+ * rather than only when a position correction happens to carry the flags across
+ * — otherwise a player killed while standing still never finds out, keeps
+ * predicting as if alive, and the HUD never says so.
+ */
+export const SERVER_OWNED_STATE = STATE.Downed | STATE.Extracting;
+
+/**
+ * Dev-only per-player state.
+ *
+ * Deliberately NOT part of the replicated `stateFlags` byte, for two reasons.
+ * That byte is full — seven of its eight bits are spoken for — and widening it
+ * would cost a byte per entity per tick for something no other client needs to
+ * know. And nobody else SHOULD know: whether you are noclipping is your
+ * business, so it rides in the local block, which only the owning client
+ * receives.
+ *
+ * These reach the sim through `CharacterState.devFlags`, which the shared
+ * movement step honours — so the client predicts noclip and freeze rather than
+ * being corrected into them. Death taught that lesson (architecture §17.2).
+ */
+export const DEV_STATE = {
+  /** Fly, and pass through everything. */
+  Noclip: 1 << 0,
+  /** Take no damage. */
+  God: 1 << 1,
+  /** Do not move at all, on either side. The sim's pause button. */
+  Frozen: 1 << 2,
+} as const;
+
+/** Replicated entity archetypes. Wire-visible — append only. */
+export const ARCHETYPE = {
+  Player: 1,
+  Drone: 2,
+  Loot: 3,
+  Container: 4,
+  ExtractZone: 5,
+  /** Dynamic physics debris: crates, dropped kit, anything that tumbles. */
+  Prop: 6,
+  /** A dev-room shooting dummy. Server-simulated, damageable, respawning. */
+  Target: 7,
+  /** Walk-over ammunition resupply. */
+  AmmoPickup: 8,
+  /** A health pack to carry, not to consume where it lies. */
+  HealthPickup: 9,
+} as const;
+
+/**
+ * Pickups and the health pack.
+ *
+ * ── Why ammo is instant and health is not ───────────────────────────────────
+ *
+ * Walking over ammunition is a movement decision that has already been made by
+ * the time you reach it, so making it a channel would only add a wait. A health
+ * pack is the opposite: it is the decision "I am going to be useless for a
+ * second" and the cost IS the second. Take that away and low health stops being
+ * a state worth avoiding, which is most of what makes a firefight have a shape.
+ *
+ * So a pack is picked up instantly and CARRIED, and spending it is the channel.
+ */
+export const PICKUP = {
+  /**
+   * How close you have to be, metres, measured to the pickup's centre from the
+   * player's centre. Generous on purpose: a pickup you have to stand exactly on
+   * is a pickup you miss while being shot at.
+   */
+  radiusMetres: 1.15,
+  /** Ticks before a taken pickup comes back. 20 s at 30 Hz. */
+  respawnTicks: 600,
+  /** Rounds a single ammo pickup adds to the reserve. */
+  ammoRounds: 60,
+  /** Packs a single health pickup adds. */
+  packsPerPickup: 1,
+  /** Most packs a player may carry. */
+  maxPacks: 3,
+  /** Ticks the heal channel takes. 1 s at 30 Hz — "should take a sec". */
+  healTicks: 30,
+  /** Health restored when the channel COMPLETES. Nothing is granted early. */
+  healAmount: 45,
+} as const;

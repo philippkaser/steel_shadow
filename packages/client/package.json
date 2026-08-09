@@ -1,0 +1,25 @@
+{
+  "name": "@steel/client",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "bun --watch dev.ts"
+  },
+  "dependencies": {
+    "@react-three/fiber": "^9.1.2",
+    "@steel/shared": "workspace:*",
+    "bitecs": "0.3.40",
+    "leva": "^0.10.1",
+    "react": "^19.1.0",
+    "react-dom": "^19.1.0",
+    "three": "^0.180.0",
+    "zustand": "^5.0.5"
+  },
+  "devDependencies": {
+    "@types/react": "^19.1.0",
+    "@types/react-dom": "^19.1.0",
+    "@types/three": "^0.180.0",
+    "r3f-perf": "^7.2.3"
+  }
+}

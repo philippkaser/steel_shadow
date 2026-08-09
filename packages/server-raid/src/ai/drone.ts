@@ -1,0 +1,610 @@
+/**
+ * The M1 enemy: one sentry drone, server-simulated.
+ *
+ * Two decisions from `docs/architecture.md` §15 are load-bearing here and both
+ * are deliberate rather than incidental:
+ *
+ *  1. **A drone is a kinematic body, not a dynamic one.** It steers, it does not
+ *     get simulated by Rapier. Dynamic-body solvers are not reproducible enough
+ *     to sit anywhere near hit registration, and a drone that tumbles is a death
+ *     animation — client-side, cosmetic, never networked.
+ *  2. **A drone is not solid to player movement in M1.** §15 lists three ways to
+ *     make it solid and recommends server-side rewind for player-vs-drone, with
+ *     a prerequisite (per-command collision bounds during reconciliation replay)
+ *     that is real work and is scoped to M3. Until then you can walk through a
+ *     drone. That is the cheapest option that is correct by construction rather
+ *     than correct by timing, and the alternative is a prediction correction
+ *     every time you brush one. **This is still an open design decision** — §15
+ *     calls it a design call, not a technical one.
+ *
+ * A drone IS solid to hitscan, from the moment it spawns, through the same
+ * lag-compensated resolver players use. It shoots through that resolver too,
+ * with zero rewind, because the server has no past to reconcile with itself.
+ *
+ * ── Why it flies the way it does ─────────────────────────────────────────────
+ *
+ * The first version steered like a cursor: its facing snapped to the target, it
+ * held a fixed height with a stiff proportional controller, and being shot did
+ * nothing to it at all. That reads as a turret with a model attached, and it
+ * reacts unfairly fast — it can acquire and fire in the same tick from any
+ * angle, because pointing at you costs it nothing.
+ *
+ * Three changes make it read as a machine instead:
+ *
+ *  1. **It has to turn before it can shoot.** Yaw and pitch slew at a rate, and
+ *     the trigger is gated on actually being pointed at the target within
+ *     `aimToleranceRad`. Rounding a corner now costs it the half second a
+ *     physical thing would take to swing round.
+ *  2. **Height is a damped spring, not a clamp.** It settles, it overshoots
+ *     slightly, and it can be knocked off its hover and have to recover.
+ *  3. **Being shot destabilises it.** Hits knock it bodily off its line, add
+ *     instability that widens its spread and blocks its trigger, and past a
+ *     threshold make it break off and back away. Shooting first is therefore
+ *     worth something, which is the entire point of shooting first.
+ *
+ * All of it is server-side and none of it is replicated beyond the position and
+ * rotation that were already going out: the client sees a drone lurch, dip, and
+ * stop firing, and infers the rest. That is also the anti-ESP position.
+ */
+
+import {
+  AIState,
+  Health,
+  MOVE,
+  Position,
+  Rng,
+  Rotation,
+  STATE,
+  TICK_DT,
+  Velocity,
+  aimDirection,
+  dsin,
+  eyeHeight,
+  moveAndSlide,
+  raycastWorld,
+  type Aabb,
+  type CollisionWorld,
+  type EnemyConfig,
+  type FiredShot,
+  type Hull,
+} from "@steel/shared";
+
+export const DroneBehaviour = {
+  Patrol: 0,
+  Engage: 1,
+  /** Target lost: hold position on the last known point for a while, then patrol. */
+  Search: 2,
+} as const;
+
+/** Collision hull. Narrow, because a drone that snags on doorframes reads as broken. */
+const DRONE_HULL: Hull = { radius: 0.3, height: 0.55 };
+
+/** How close a drone tries to get before it stops closing. */
+const STANDOFF_M = 7.5;
+/** Within this it backs off, so it never ends up inside the player's face. */
+const TOO_CLOSE_M = 4.5;
+/** Waypoint is reached within this. */
+const WAYPOINT_EPS_M = 1.2;
+
+/**
+ * Server-only per-drone state.
+ *
+ * A side table rather than ECS components, for the reason architecture §7 gives
+ * for inventory: this is variable-length and cold, and the component stores are
+ * for fixed-size hot data. Nothing here is replicated — the client sees a drone's
+ * position and health and infers the rest, which is also the anti-ESP position.
+ */
+interface DroneRuntime {
+  cfg: EnemyConfig;
+  rng: Rng;
+  waypoints: { x: number; z: number }[];
+  waypointIndex: number;
+  /** Ticks left in the current burst, and the gap after it. */
+  burstLeft: number;
+  nextShotTick: number;
+  /** Set when a target is first acquired; the drone cannot fire before it. */
+  readyTick: number;
+  /**
+   * How badly it has been knocked about, 0..1.
+   *
+   * Rises with damage taken, sheds at `recoverPerSec`. Gates the trigger,
+   * widens the spread, wobbles the attitude, and past `breakOffAbove` sends it
+   * backwards. This is the whole of "you have to stabilise when you get shot".
+   */
+  instability: number;
+  /** Phase offset for the idle bob, so a flight of drones does not pulse in unison. */
+  bobPhase: number;
+  lastSeenTick: number;
+  lastSeenX: number;
+  lastSeenY: number;
+  lastSeenZ: number;
+  /**
+   * Closest this drone has got to its current waypoint, and when.
+   *
+   * Patrol used to be "fly at the waypoint until you are within 1.2 m of it",
+   * with nothing checking that the waypoint could be reached. A point inside a
+   * wall is a drone pressed against that wall at zero speed for the rest of the
+   * raid — which is what "running in one direction and never turning" was.
+   *
+   * Rather than trying to prove a waypoint is reachable (which is pathfinding,
+   * and is M3's problem), the drone gives up on one it is not making progress
+   * towards. That is robust against geometry nobody thought about, including
+   * geometry added later.
+   */
+  bestDistToWaypoint: number;
+  progressTick: number;
+}
+
+const runtimes = new Map<number, DroneRuntime>();
+
+// Module scratch. `stepDrone` runs once per drone per tick and must not
+// allocate — 20 drones at 30 Hz is 600 vectors a second straight to the GC.
+const dirScratch = { x: 0, y: 0, z: -1 };
+const facingScratch = { x: 0, y: 0, z: -1 };
+
+export interface DroneTargetInfo {
+  eid: number;
+  x: number;
+  y: number;
+  z: number;
+  flags: number;
+  alive: boolean;
+}
+
+/** Ticks of no progress towards a waypoint before the drone gives up on it. */
+const STUCK_TICKS = 45;
+/** Progress smaller than this does not count as progress. */
+const PROGRESS_EPS_M = 0.1;
+/** Attempts to find a waypoint in open space before accepting whatever came out. */
+const WAYPOINT_TRIES = 12;
+
+const boxScratch: Aabb[] = [];
+
+/**
+ * Is there room for a drone at this point?
+ *
+ * Cheap and approximate on purpose: one box query at hover height. It rejects
+ * waypoints inside walls, which is the case that pins a drone forever, and it
+ * does not pretend to know whether a path exists — `STUCK_TICKS` handles that.
+ */
+function isClear(world: CollisionWorld, x: number, y: number, z: number): boolean {
+  boxScratch.length = 0;
+  const r = DRONE_HULL.radius + 0.25;
+  world.query(x - r, y - r, z - r, x + r, y + r, z + r, boxScratch);
+  return boxScratch.length === 0;
+}
+
+/**
+ * Register a drone and give it a patrol route. Seeded — never `Math.random`.
+ *
+ * Waypoints are rejected if they are inside geometry. A map's patrol area is a
+ * rectangle and rooms are not, so some of it is always solid.
+ */
+export function spawnDroneRuntime(
+  eid: number,
+  cfg: EnemyConfig,
+  seed: number,
+  bounds: { minX: number; maxX: number; minZ: number; maxZ: number },
+  world: CollisionWorld,
+  waypointCount = 4,
+): void {
+  const rng = new Rng(seed);
+  const waypoints: { x: number; z: number }[] = [];
+  for (let i = 0; i < waypointCount; i++) {
+    let x = 0;
+    let z = 0;
+    for (let attempt = 0; attempt < WAYPOINT_TRIES; attempt++) {
+      x = rng.range(bounds.minX, bounds.maxX);
+      z = rng.range(bounds.minZ, bounds.maxZ);
+      if (isClear(world, x, cfg.hoverHeight, z)) break;
+    }
+    waypoints.push({ x, z });
+  }
+  runtimes.set(eid, {
+    cfg,
+    rng,
+    waypoints,
+    waypointIndex: 0,
+    burstLeft: 0,
+    nextShotTick: 0,
+    readyTick: 0,
+    instability: 0,
+    bobPhase: rng.range(0, 6.283185307179586),
+    lastSeenTick: -100000,
+    lastSeenX: 0,
+    lastSeenY: 0,
+    lastSeenZ: 0,
+    bestDistToWaypoint: Infinity,
+    progressTick: 0,
+  });
+}
+
+/** A clear spot inside `bounds` for a drone to start at. */
+export function droneSpawnPoint(
+  seed: number,
+  bounds: { minX: number; maxX: number; minZ: number; maxZ: number },
+  hoverHeight: number,
+  world: CollisionWorld,
+): { x: number; z: number } {
+  const rng = new Rng(seed ^ 0x51de);
+  let x = (bounds.minX + bounds.maxX) / 2;
+  let z = (bounds.minZ + bounds.maxZ) / 2;
+  for (let attempt = 0; attempt < WAYPOINT_TRIES; attempt++) {
+    const cx = rng.range(bounds.minX, bounds.maxX);
+    const cz = rng.range(bounds.minZ, bounds.maxZ);
+    if (isClear(world, cx, hoverHeight, cz)) return { x: cx, z: cz };
+    x = cx;
+    z = cz;
+  }
+  return { x, z };
+}
+
+export function removeDroneRuntime(eid: number): void {
+  runtimes.delete(eid);
+}
+
+/**
+ * Advance one drone by a tick. Returns the number of shots it fired into `out`.
+ *
+ * The caller resolves those shots through the same `resolveShot` players use —
+ * one implementation of "what did this ray hit", which is the rule that stops
+ * AI accuracy and player accuracy from drifting apart.
+ */
+export function stepDrone(
+  eid: number,
+  world: CollisionWorld,
+  targets: readonly DroneTargetInfo[],
+  tick: number,
+  out: FiredShot[],
+): number {
+  const rt = runtimes.get(eid);
+  if (rt === undefined) return 0;
+  if (Health.current[eid]! === 0) return 0;
+
+  const cfg = rt.cfg;
+  const x = Position.x[eid]!;
+  const y = Position.y[eid]!;
+  const z = Position.z[eid]!;
+  const eyeY = y + cfg.hitbox.referenceHeight * 0.55;
+
+  // --- stability ------------------------------------------------------------
+  // Sheds first, so everything below reads this tick's value and a drone that
+  // took a hit last tick is already a little better off than it was.
+  if (rt.instability > 0) {
+    rt.instability -= cfg.stability.recoverPerSec * TICK_DT;
+    if (rt.instability < 0) rt.instability = 0;
+  }
+  const shaken = rt.instability;
+
+  // --- perception -----------------------------------------------------------
+  const target = acquire(rt, world, x, eyeY, z, Rotation.yaw[eid]!, targets, tick);
+  if (target !== null) {
+    rt.lastSeenTick = tick;
+    rt.lastSeenX = target.x;
+    rt.lastSeenY = target.y;
+    rt.lastSeenZ = target.z;
+    if (AIState.behaviour[eid] !== DroneBehaviour.Engage) {
+      // Wind-up on acquisition. Without it a drone that rounds a corner kills
+      // you before you have seen it, which reads as unfair rather than as hard.
+      rt.readyTick = tick + cfg.weapon.windUpTicks;
+      AIState.behaviour[eid] = DroneBehaviour.Engage;
+    }
+    AIState.targetEid[eid] = target.eid;
+  } else if (AIState.behaviour[eid] === DroneBehaviour.Engage) {
+    AIState.behaviour[eid] =
+      tick - rt.lastSeenTick > cfg.loseTargetTicks ? DroneBehaviour.Patrol : DroneBehaviour.Search;
+  } else if (
+    AIState.behaviour[eid] === DroneBehaviour.Search &&
+    tick - rt.lastSeenTick > cfg.loseTargetTicks
+  ) {
+    AIState.behaviour[eid] = DroneBehaviour.Patrol;
+    AIState.targetEid[eid] = 0;
+  }
+
+  // --- steering -------------------------------------------------------------
+  const behaviour = AIState.behaviour[eid]!;
+  let desiredX = 0;
+  let desiredZ = 0;
+  let speed = cfg.patrolSpeed;
+  let faceX = 0;
+  let faceZ = 0;
+
+  if (behaviour === DroneBehaviour.Engage && target !== null) {
+    speed = cfg.engageSpeed;
+    const dx = target.x - x;
+    const dz = target.z - z;
+    const dist = Math.sqrt(dx * dx + dz * dz);
+    faceX = dx;
+    faceZ = dz;
+    if (dist > 1e-4) {
+      // Close to the standoff ring, back off inside it, strafe on it. The
+      // strafe is what stops a drone from being a stationary target once it has
+      // arrived, and it is the cheapest thing that makes one feel alive.
+      let along = 0;
+      if (dist > STANDOFF_M) along = 1;
+      else if (dist < TOO_CLOSE_M) along = -1;
+      // Badly shaken: break off. It keeps facing the threat — it is backing
+      // away, not fleeing — but it stops closing and it stops being an easy
+      // second target in the same place.
+      if (shaken > cfg.stability.breakOffAbove) along = -1;
+      const strafe = along === 0 ? 1 : 0.35;
+      desiredX = (dx / dist) * along + (-dz / dist) * strafe;
+      desiredZ = (dz / dist) * along + (dx / dist) * strafe;
+    }
+  } else if (behaviour === DroneBehaviour.Search) {
+    const dx = rt.lastSeenX - x;
+    const dz = rt.lastSeenZ - z;
+    const dist = Math.sqrt(dx * dx + dz * dz);
+    faceX = dx;
+    faceZ = dz;
+    if (dist > WAYPOINT_EPS_M) {
+      desiredX = dx / dist;
+      desiredZ = dz / dist;
+    }
+  } else {
+    const wp = rt.waypoints[rt.waypointIndex % rt.waypoints.length]!;
+    const dx = wp.x - x;
+    const dz = wp.z - z;
+    const dist = Math.sqrt(dx * dx + dz * dz);
+    faceX = dx;
+    faceZ = dz;
+
+    // Arrived, or given up. A waypoint the drone cannot get closer to is
+    // abandoned rather than flown at forever: the alternative needs a path
+    // query the M1 sim does not have, and the failure mode of not doing this is
+    // a drone pinned against a wall for the whole raid at zero speed.
+    if (dist < rt.bestDistToWaypoint - PROGRESS_EPS_M) {
+      rt.bestDistToWaypoint = dist;
+      rt.progressTick = tick;
+    }
+    if (dist <= WAYPOINT_EPS_M || tick - rt.progressTick > STUCK_TICKS) {
+      rt.waypointIndex = (rt.waypointIndex + 1) % rt.waypoints.length;
+      rt.bestDistToWaypoint = Infinity;
+      rt.progressTick = tick;
+    } else {
+      desiredX = dx / dist;
+      desiredZ = dz / dist;
+    }
+  }
+
+  // Normalise the steering vector so combining "close" and "strafe" cannot
+  // produce a drone that moves faster diagonally than it does straight.
+  const dlen = Math.sqrt(desiredX * desiredX + desiredZ * desiredZ);
+  if (dlen > 1) {
+    desiredX /= dlen;
+    desiredZ /= dlen;
+  }
+
+  const wantVx = desiredX * speed;
+  const wantVz = desiredZ * speed;
+  const k = Math.min(1, cfg.accel * TICK_DT);
+  let vx = Velocity.x[eid]! + (wantVx - Velocity.x[eid]!) * k;
+  let vz = Velocity.z[eid]! + (wantVz - Velocity.z[eid]!) * k;
+
+  // --- hover ---------------------------------------------------------------
+  // A drone holds a height above whatever is under it rather than above y=0, so
+  // it rises over crates instead of clipping through them. One downward cast.
+  //
+  // A damped SPRING, not the stiff `(wantY - y) * k` this used to be. The old
+  // form is a position clamp wearing a velocity's clothes: it cannot overshoot,
+  // cannot settle, and — the part that matters — cannot be knocked off its
+  // hover, because it recomputes the whole vertical velocity from scratch every
+  // tick and throws away whatever a hit just did to it.
+  const groundT = raycastWorld(world, x, y, z, 0, -1, 0, 12);
+  const floorY = groundT >= 0 ? y - groundT : 0;
+  const bob = cfg.flight.bobAmplitude * dsin(rt.bobPhase + tick * TICK_DT * cfg.flight.bobPerSec);
+  const wantY = floorY + cfg.hoverHeight + bob;
+  const vy =
+    Velocity.y[eid]! +
+    ((wantY - y) * cfg.flight.hoverStiffness - Velocity.y[eid]! * cfg.flight.hoverDamping) *
+      TICK_DT;
+
+  const move = moveAndSlide(x, y, z, vx, vy, vz, TICK_DT, DRONE_HULL, world);
+  Position.x[eid] = move.x;
+  Position.y[eid] = move.y;
+  Position.z[eid] = move.z;
+  Velocity.x[eid] = move.vx;
+  Velocity.y[eid] = move.vy;
+  Velocity.z[eid] = move.vz;
+
+  // --- attitude -------------------------------------------------------------
+  // Slewed at a rate, not snapped. This is the single change that stops a drone
+  // reacting faster than anything physical could: acquiring a target behind it
+  // now costs the time to swing round, and the trigger below is gated on
+  // actually being pointed at the thing.
+  //
+  // The wobble is deliberately folded into the REPLICATED angles rather than
+  // left as a client-side effect: it has to move the drone's actual aim, or a
+  // destabilised drone would look shaken and shoot straight.
+  const wobble = shaken * cfg.stability.wobbleRad;
+  if (faceX !== 0 || faceZ !== 0) {
+    const wantYaw = Math.atan2(-faceX, -faceZ) + (wobble > 0 ? rt.rng.range(-wobble, wobble) : 0);
+    Rotation.yaw[eid] = slew(Rotation.yaw[eid]!, wantYaw, cfg.flight.turnRateRad * TICK_DT);
+  }
+  let wantPitch = 0;
+  if (behaviour === DroneBehaviour.Engage && target !== null) {
+    const dy = target.y + eyeHeight(target.flags) * 0.85 - eyeY;
+    const flat = Math.sqrt(faceX * faceX + faceZ * faceZ);
+    wantPitch = Math.atan2(dy, flat);
+  }
+  if (wobble > 0) wantPitch += rt.rng.range(-wobble, wobble) * 0.5;
+  Rotation.pitch[eid] = slewAngle(
+    Rotation.pitch[eid]!,
+    wantPitch,
+    cfg.flight.pitchRateRad * TICK_DT,
+  );
+
+  // --- firing ---------------------------------------------------------------
+  if (behaviour !== DroneBehaviour.Engage || target === null) {
+    rt.burstLeft = 0;
+    return 0;
+  }
+  if (tick < rt.readyTick || tick < rt.nextShotTick) return 0;
+
+  // Too shaken to shoot. The burst is abandoned rather than paused: a drone
+  // that soaks three rounds and then calmly resumes mid-burst is the turret
+  // behaviour this is here to remove.
+  if (shaken > cfg.stability.fireThreshold) {
+    rt.burstLeft = 0;
+    return 0;
+  }
+
+  const aimX = target.x - move.x;
+  const aimY = target.y + eyeHeight(target.flags) * 0.75 - eyeY;
+  const aimZ = target.z - move.z;
+  const yaw = Math.atan2(-aimX, -aimZ);
+  const pitch = Math.atan2(aimY, Math.sqrt(aimX * aimX + aimZ * aimZ));
+
+  // It has to actually be pointed at you. Without this the turn rate above is
+  // cosmetic — the drone would shoot down its aim line while its model was
+  // still swinging round, which is the same instant reaction with extra steps.
+  if (
+    Math.abs(angleDelta(Rotation.yaw[eid]!, yaw)) > cfg.stability.aimToleranceRad ||
+    Math.abs(angleDelta(Rotation.pitch[eid]!, pitch)) > cfg.stability.aimToleranceRad
+  ) {
+    return 0;
+  }
+
+  if (rt.burstLeft === 0) rt.burstLeft = cfg.weapon.burst;
+
+  const shot = out[0]!;
+
+  // Spread is drawn from the drone's own seeded stream. Nothing predicts a
+  // drone's shot, so a stateful RNG is safe here in a way it never is for a
+  // player's weapon — but it is still seeded, because "no Math.random in sim
+  // code" is not a rule with exceptions for the easy cases.
+  const spread = cfg.weapon.spreadRad + shaken * cfg.stability.spreadAddRad;
+  const dir = aimDirection(
+    yaw + rt.rng.range(-spread, spread),
+    pitch + rt.rng.range(-spread, spread),
+    dirScratch,
+  );
+
+  shot.shotIndex = 0;
+  shot.originX = move.x;
+  shot.originY = eyeY;
+  shot.originZ = move.z;
+  shot.dirX = dir.x;
+  shot.dirY = dir.y;
+  shot.dirZ = dir.z;
+  shot.subtick = 0;
+
+  rt.burstLeft--;
+  rt.nextShotTick =
+    tick + (rt.burstLeft > 0 ? cfg.weapon.burstGapTicks : cfg.weapon.intervalTicks);
+  return 1;
+}
+
+/**
+ * A drone took a hit: knock it off its line and destabilise it.
+ *
+ * Called from the shot resolver, so it lands AFTER this tick's flight step and
+ * is felt on the next one — which is the right order, and the same one the
+ * player's own damage takes.
+ *
+ * The knock goes into `Velocity` directly rather than into a separate impulse
+ * field, because the hover spring integrates velocity now: a drone shoved
+ * downward dips and climbs back rather than teleporting to its hover height.
+ * That only works because the spring replaced the old position clamp.
+ */
+export function staggerDrone(
+  eid: number,
+  dirX: number,
+  dirY: number,
+  dirZ: number,
+  damage: number,
+): void {
+  const rt = runtimes.get(eid);
+  if (rt === undefined) return;
+  const st = rt.cfg.stability;
+
+  const knock = damage * st.knockPerDamage;
+  Velocity.x[eid] = Velocity.x[eid]! + dirX * knock;
+  Velocity.z[eid] = Velocity.z[eid]! + dirZ * knock;
+  // Lifted as well as shoved: a round into a hovering machine unloads its
+  // rotors, and a purely horizontal knock reads as a shopping trolley.
+  Velocity.y[eid] = Velocity.y[eid]! + (Math.abs(dirY) + st.knockUpFrac) * knock;
+
+  rt.instability += damage * st.instabilityPerDamage;
+  if (rt.instability > 1) rt.instability = 1;
+}
+
+/** Instability of a drone, 0..1. Diagnostics and tests; nothing replicates it. */
+export function droneInstability(eid: number): number {
+  return runtimes.get(eid)?.instability ?? 0;
+}
+
+/** Shortest signed difference between two angles, in (-π, π]. */
+function angleDelta(from: number, to: number): number {
+  let d = (to - from) % TWO_PI;
+  if (d > Math.PI) d -= TWO_PI;
+  else if (d < -Math.PI) d += TWO_PI;
+  return d;
+}
+
+/** Move `from` towards `to` by at most `maxStep`, the short way round. */
+function slew(from: number, to: number, maxStep: number): number {
+  const d = angleDelta(from, to);
+  if (d > maxStep) return from + maxStep;
+  if (d < -maxStep) return from - maxStep;
+  return to;
+}
+
+/** Same, for an angle that does not wrap — pitch is clamped, not cyclic. */
+function slewAngle(from: number, to: number, maxStep: number): number {
+  const d = to - from;
+  if (d > maxStep) return from + maxStep;
+  if (d < -maxStep) return from - maxStep;
+  return to;
+}
+
+const TWO_PI = 6.283185307179586;
+
+/**
+ * Nearest visible living target, or null.
+ *
+ * Range, then field of view, then line of sight — cheapest test first, and the
+ * raycast last because it is the only one that touches the world.
+ */
+function acquire(
+  rt: DroneRuntime,
+  world: CollisionWorld,
+  x: number,
+  eyeY: number,
+  z: number,
+  yaw: number,
+  targets: readonly DroneTargetInfo[],
+  _tick: number,
+): DroneTargetInfo | null {
+  const cfg = rt.cfg;
+  const rangeSq = cfg.rangeM * cfg.rangeM;
+  const facing = aimDirection(yaw, 0, facingScratch);
+
+  let best: DroneTargetInfo | null = null;
+  let bestDistSq = rangeSq;
+
+  for (let i = 0; i < targets.length; i++) {
+    const t = targets[i]!;
+    if (!t.alive) continue;
+    const dx = t.x - x;
+    const dz = t.z - z;
+    const distSq = dx * dx + dz * dz;
+    if (distSq > bestDistSq) continue;
+
+    const dist = Math.sqrt(distSq);
+    if (dist > 1e-4 && (dx / dist) * facing.x + (dz / dist) * facing.z < cfg.fovCos) continue;
+
+    // Line of sight to the chest, not the feet — a player behind a waist-high
+    // crate is visible and shootable, and testing the feet would say otherwise.
+    const ty = t.y + MOVE.hullHeight * 0.55 * ((t.flags & STATE.Crouched) !== 0 ? 0.67 : 1);
+    const dy = ty - eyeY;
+    const len = Math.sqrt(distSq + dy * dy);
+    if (len < 1e-4) continue;
+    const wall = raycastWorld(world, x, eyeY, z, dx / len, dy / len, dz / len, len);
+    if (wall >= 0 && wall < len) continue;
+
+    best = t;
+    bestDistSq = distSq;
+  }
+  return best;
+}

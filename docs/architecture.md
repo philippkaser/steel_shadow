@@ -302,6 +302,13 @@ cannot cost you ammo).
 | 5 | `u32` | `ackedClientTick` — last input consumed from *this* client |
 | 9 | `u16` | `baselineTick` — 0 means keyframe |
 | 11 | `u8` | `flags` — bit0 keyframe, bit1 more-follows |
+| 12 | `i8` | `inputBacklog` — commands still queued for this client, −1 if none |
+
+`inputBacklog` is the feedback signal for the client's tick-rate steering. Client
+and server both run at 30Hz but from unrelated clocks (rAF against a timer
+deadline), so without a control loop the server's input queue wanders between
+empty and backed up — and an empty queue means the server has no command for a
+tick the client has already predicted. See §14.
 
 **Local player block — always full, never delta** (23 B). Reconciliation needs an
 unambiguous authoritative state every tick; delta-compressing it saves 15 bytes and
@@ -340,6 +347,12 @@ Per-entity record (2 B header + present fields):
 | `u8` | `stateFlags` | bit 3 |
 | `u8` | `health` | bit 4 |
 | … | spawn descriptor | bit 5 |
+| `u32` | orientation — smallest-three quaternion | bit 6 |
+
+Bit 6 exists for entities that tumble: physics props, and later dropped kit and
+debris. Players never set it — they replicate `yaw`/`pitch` instead, which is
+smaller and is what the sim actually stores. A packed quaternion is 4 bytes for
+under 0.2° of error, against 16 for four floats.
 
 Spawn descriptor: `u8 archetype`, `u16 configId`, `u8 team`, `u8 nameLen`,
 `utf8[nameLen]`. Sent once when the entity enters the client's interest set; if a
@@ -358,6 +371,16 @@ header 12 + local 23 + removed 1 + count 1
                             -------
                           ≈ 13.8 KB/s   against a 30 KB/s budget
 ```
+
+**The 14 bytes per entity above exclude velocity, and that is load-bearing.**
+Remote entities are snapshot-interpolated between received positions; nothing
+reads their velocity. Replicating it anyway would add 6 B per moving entity per
+tick — 18.2 KB/s instead of 13.4, about 30% of the budget, for a field with no
+consumer. As implemented, remote velocity is left at zero so the delta mask never
+sets the bit and server and client baselines cannot disagree. `CHANGE.Velocity`
+stays in the protocol for the case that will eventually want it: extrapolating an
+entity whose interpolation buffer has run dry. `tools/protocol-size.ts` asserts
+this in CI.
 
 That fits, with roughly 2× headroom — but only because of two things that must be
 built, not deferred:
@@ -411,7 +434,8 @@ victim**. Broadcasting either is a free ESP feed.
 | `0x03` | `C_ACTION` | interact / loot / equip / drop — reliable, sequenced, ack'd |
 | `0x04` | `C_PING` | `u32 clientTimeMs` |
 | `0x05` | `C_ACK_EVENT` | `u16 eventSeq` |
-| `0x80` | `S_WELCOME` | `u8 protoVer`, `u16 yourEntityId`, `u32 serverTick`, `u16 mapId`, `u32 raidEndTick` |
+| `0x06` | `C_DEV` | `u8 cmd`, `i32 arg` — dev room only; **dropped entirely unless the server was started with `STEEL_DEV=1`** |
+| `0x80` | `S_WELCOME` | `u8 protoVer`, `u16 yourEntityId`, `u32 serverTick`, `u16 mapId`, `u32 raidEndTick`, `u32 weaponSeed`, `u8 flags` (`WELCOME_FLAG` — what this server will honour) |
 | `0x81` | `S_REJECT` | `u8 reason` (bad ticket, version mismatch, room full) |
 | `0x84` | `S_PONG` | echo + `u32 serverTimeMs` |
 | `0x85` | `S_INVENTORY` | full inventory state, reliable, **only on change** — not per tick |
@@ -473,7 +497,7 @@ budget 4096 (id fits `u16` with room for generation bits).
 | `Health` | `current: ui16, max: ui16, lastDamageTick: ui32` | |
 | `Team` | `id: ui8` | |
 | `MoveState` | `flags: ui8, coyoteTicks: ui8, lastGroundTick: ui32` | grounded/crouch/ads/sprint |
-| `WeaponSlot` | `configId: ui16, ammoMag: ui16, ammoReserve: ui16, nextFireTick: ui32, shotIndex: ui16, reloadEndTick: ui32` | `shotIndex` drives the deterministic spray |
+| `WeaponSlot` | `configId: ui16, ammoMag: ui16, ammoReserve: ui16, nextFireTick: ui32, shotIndex: ui16, shotSeq: ui16, reloadEndTick: ui32` | `shotIndex` drives the spray; `shotSeq` is monotonic and keys the cone (§19.1) |
 | `Hitbox` | `configId: ui16` | *dimensions live in config, not per-entity* |
 | `Extracting` | `zoneId: ui8, startTick: ui32, progressTicks: ui16` | |
 | `Corpse` | `ownerClientId: ui16, despawnTick: ui32` | |
@@ -487,7 +511,6 @@ Tags (zero-size): `PlayerTag`, `DroneTag`, `LootTag`, `ContainerTag`, `ExtractZo
 | `AIState` | `behaviour: ui8, targetEid: ui16, alertLevel: ui8, lastSeenTick: ui32, nodeIndex: ui8` |
 | `Perception` | `fovCos: f32, rangeSq: f32, lastLosTick: ui32` |
 | `PatrolRoute` | `routeId: ui16, nodeIndex: ui8, waitUntilTick: ui32` |
-| `RapierHandle` | `body: ui32, collider: ui32` |
 | `LootTable` | `tableId: ui16, seed: ui32, opened: ui8` |
 
 ### Client-only
@@ -495,7 +518,6 @@ Tags (zero-size): `PlayerTag`, `DroneTag`, `LootTag`, `ContainerTag`, `ExtractZo
 | Component | Fields |
 |---|---|
 | `RenderRef` | `index: ui32` — into a plain JS array of `Object3D` |
-| `InterpBuffer` | ring of 4 `{tick, pos, rot}` — feeds the 100 ms buffer |
 | `PrevTransform` | `x,y,z,yaw,pitch: f32` — for render-time smoothing |
 | `Predicted` | tag — the local player only |
 | `AudioEmitter` | `busId: ui8, lastPlayTick: ui32` |
@@ -734,14 +756,16 @@ the post stack behind a thin interface and revisit after M5.
 
 ## 12. What I need from you
 
-Blocking — M0 cannot start without these:
+**Answered — settled before M0. See CLAUDE.md for the full wording.**
 
-1. **Target browser matrix.** Chrome-only for v1, or Safari too? Safari's WebGL2
-   float-target support, WebAudio behaviour, and `SharedArrayBuffer` availability
-   all differ, and it changes the post stack.
-2. **`ids.lock.json` policy** (§8): confirm append-only with retirement flags.
-3. **Raid-server crash policy** (§9): if a raid server dies mid-match, do players
-   get their escrowed loadout back, or lose it? This is a design decision with a
+1. ~~**Target browser matrix.**~~ **All of them** — Chrome/Edge, Firefox, Safari.
+   The cost lands in M2: Safari's WebGL2 float-target support, WebAudio
+   behaviour and `SharedArrayBuffer` availability differ, so the pass stack goes
+   behind a capability probe rather than assuming Chromium.
+2. ~~**`ids.lock.json` policy**~~ (§8): **append-only with retirement flags**,
+   ids never reused. Enforced by `tools/config-lock.ts`.
+3. ~~**Raid-server crash policy**~~ (§9): **full refund.** On timeout the meta
+   service returns every escrowed loadout and credits no in-raid loot. This is a design decision with a
    direct code path and there is no safe default.
 
 Blocking for M1:
@@ -775,11 +799,1272 @@ Non-blocking but needed before M4:
 
 ---
 
-## 13. One process note
+## 13. What M0 actually built, and where it differs from this document
 
-`instructions.md` says to paste the kickoff "with `CLAUDE.md` in place", but there
-is no `CLAUDE.md` in the repo. The non-negotiables table, the React rule, the
-palette budget, and the module-boundary rules in §1 are exactly the things that
-should be in it so they survive into every future session. I have not written one,
-because you asked me to stop after these documents — say the word and it's ten
-minutes.
+M0 is in. The parts of this document it exercises held up; three things came out
+differently and are flagged in CLAUDE.md rather than changed here silently.
+
+- **Rapier is not in M0.** The greybox room is entirely axis-aligned, where a
+  swept-AABB solver is exact, needs no wasm init on two runtimes, and is
+  trivially identical on both sides — which is the one property M0 exists to
+  prove. It arrives in M1 as a second implementation of `CollisionWorld`.
+  §3's kinematic-controller argument is unaffected and still stands.
+- **Players collide as an AABB, render as a capsule.** §7's `Hitbox` component
+  is untouched; this is the *movement* hull only.
+- **Velocity is not replicated** for remote entities — see the note added to
+  §5.3. This is what makes §5.3's own 415 B/tick figure exact.
+
+Two things this document did not anticipate and that turned out to matter:
+
+- **`Math.sin`/`Math.cos` are not safe in sim code.** IEEE-754 guarantees
+  reproducibility for `+ − × ÷ √`; it guarantees nothing about the transcendental
+  library routines, which differ in the last ulp between JavaScriptCore on the
+  server and V8 or SpiderMonkey or JSC on the client. A last-ulp difference in
+  yaw→direction is a correction every tick. `shared/sim/trig.ts` provides `dsin`
+  and `dcos` built from arithmetic only. Treat this as sitting alongside the
+  existing `Math.random` ban.
+- **The client must predict from quantised input.** If it integrates raw mouse
+  deltas while the server integrates the rounded ones, prediction disagrees every
+  single tick and it looks exactly like a netcode bug. `InputSampler` emits
+  already-quantised commands, and `prediction.test.ts` fails if that stops being
+  true.
+
+The M0 acceptance evidence: `packages/client/test/prediction.test.ts` runs a real
+authoritative sim and a real client `Prediction` over one command stream and
+asserts **zero corrections** at 400ms latency with one-in-three snapshots
+dropped. If any of the above is ever violated, that number stops being zero.
+
+---
+
+## 14. Movement stutter, and what the M0 tests could not see
+
+M0 shipped visibly stuttery in play while every test passed. Worth recording,
+because the gap was in what was being measured, not in how hard.
+
+`prediction.test.ts` drives an *idealised* server that consumes exactly one
+command per tick. Real client and server clocks — rAF against a timer deadline —
+drift and jitter against each other constantly, so the server's input queue is
+regularly empty. That case never occurred in the test, and three faults lived in
+it. Measured on a localhost-quality link: **148 backwards jumps in 20 seconds**,
+each up to a full tick of travel (~0.21m at walking speed).
+
+1. **The client discarded its command history whenever it adopted server state.**
+   The next ack then named a tick it no longer held, so it adopted again, and
+   again — 593 adoptions in 600 ticks. Commands newer than the ack are still in
+   flight and must survive; only what the server has actually consumed may be
+   retired.
+2. **The client acted on repeated acks.** A server with no command for a tick
+   repeats its last ack, and the local block that comes with it is staler than
+   what the client has already folded in. Reconciling against it means adopting
+   a stale position and dropping live input. Acks that do not advance now return
+   immediately.
+3. **The server invented a command when its queue was dry.** That puts it one
+   simulation step ahead of the client for a tick the client already predicted —
+   a guaranteed disagreement. **One client command is one simulation step,
+   always.** When the queue is dry the server now *holds* the player rather than
+   fabricating input, and only simulates them without input after a 200ms grace
+   window, at which point their connection is in trouble anyway.
+
+On top of that, `inputBacklog` (§5.3) closes a control loop: the client trims its
+tick production by a few percent to hold the server's queue at ~1.5 commands.
+That is worth ~2× fewer held ticks under clock drift. It is the smallest of the
+four fixes and it is stated that way in the tests.
+
+The regression suite is `test/netcode-loop.test.ts`, which drives the **real**
+`Room` and the **real** `Prediction` through a link with configurable latency,
+jitter, loss and clock drift. It lives in the root `test/` directory because
+client may not import server and server may not import client — the boundary
+rule that CI enforces is exactly what kept this seam untested. It asserts what a
+player would actually notice: that the rendered position never moves backwards.
+
+### Rapier is in, on the server only
+
+Props (crates, and later dropped kit and debris) are simulated by Rapier on the
+authority and replicated like any other entity — position plus a packed
+quaternion, snapshot-interpolated. **Nobody predicts a crate**, so props need
+none of the cross-engine determinism that player movement needs, and player
+movement stays on the swept-AABB solver where that determinism is provable.
+
+Players appear in the Rapier world as kinematic bodies driven from ECS
+`Position`, so they shove props without props ever shoving them back. The
+asymmetry is deliberate: a prop that could displace a player would be a prop
+that could desync prediction.
+
+Bandwidth: a prop at rest is asleep, so its quantised transform is byte-identical
+tick to tick, the delta mask comes out empty, and it appears in no snapshot at
+all. Only props actually in motion are paid for. `tools/protocol-size.ts` models
+the pathological case (24 awake simultaneously: 22.6 KB/s, still inside budget).
+
+### Players collide with props, and solidity is replicated
+
+The player's movement step collides against crates on **both** sides — the
+server from its Rapier state, the client from the newest snapshot it holds. That
+is what makes crates something you can be stopped by, stand on, and shove.
+
+Doing that naively desyncs prediction, because the client only knows where a
+crate was as of its last snapshot while the server knows where it is now. The
+resolution is a single rule, carried on the wire as `PROP_STATE.Solid`:
+
+> **A crate is solid only while it is asleep and unoccupied.**
+
+Asleep means its transform *cannot change*, so every client holds it in exactly
+the same place however stale their snapshot is. Agreement stops depending on
+timing and becomes a property of the data. Unoccupied means a crate that settles
+around a player never becomes a wall they are embedded in.
+
+A crate in motion is therefore deliberately not solid. That is the one position
+the two sides cannot agree on — and it is also, almost always, the crate the
+player is shoving away from themselves, so yielding is what pushing ought to
+look like anyway.
+
+Two supporting pieces:
+
+- **Pushing is velocity-targeted, not impulse-based.** A contact accelerates the
+  crate towards the speed the player is actually moving, capped at
+  `PROP.maxPushSpeed`. Without this, making crates solid would make them
+  immovable: the movement solver stops the player dead at the crate face, so the
+  kinematic body has no velocity left to push with.
+- **Depenetration is rate-limited** (`MAX_DEPEN_PER_STEP`). Resolving a
+  penetration in one tick is a teleport; at ~1.5 m/s it reads as being shoved.
+
+Measured with the real `Room` and the real `Prediction` over a jittery, lossy
+link: **zero backwards motion, zero penetration of a solid crate, and client and
+server agreeing to within wire quantisation (3mm)** while walking into crates,
+standing on them and pushing them. `test/netcode-loop.test.ts` holds it there.
+
+### Pushing must be predicted, or it costs a round trip
+
+Making crates solid introduced a second problem, and it is worth stating the
+shape of it because it recurs for every movable thing.
+
+The client cannot predict *where* a shoved crate ends up — that is Rapier
+running on the server. So if the client waits to be told, it stays blocked
+against a crate that has already moved, for a full round trip, and then lurches
+forward. Measured: **167ms of standstill at 66ms RTT, 300ms at 198ms, 533ms at
+396ms** — the stall scales with latency, which is exactly what "laggy" feels
+like.
+
+The fix is to notice that the client cannot predict the *result* but can predict
+the *rule*. "Contact above a threshold makes this crate yield" is a function of
+the command stream, which both sides run. So `stepCharacter` sets a
+`yieldPropEid` on contact and passes through that body for a few ticks, on both
+sides, deriving it identically and sending nothing. The stall becomes **one
+simulation tick, 33ms, at every latency**.
+
+Two details that matter:
+
+- The yield is held open while the hull still overlaps the yielded body, so a
+  crate that stops around a player never re-solidifies and ejects them.
+- The server keeps pushing the yielded crate from the player's own velocity.
+  Once a crate yields there are no more contacts to drive a push from, so
+  without this it would get one nudge and coast to a stop.
+
+This generalises: **predict the rule, not the result.** It is how a client can
+interact with server-owned physics without simulating it.
+
+### One bug worth remembering
+
+`isPropSolid` tested occupancy against the *un-rotated* half-extent while the
+collision bounds used the *oriented* one, which is up to √3 larger. A tilted
+crate could therefore be declared solid while its real box overlapped the
+player, and depenetration then shoved them out of it — the "bumps the player
+back" report. Both now go through `orientedCubeExtents`. If two pieces of code
+answer "where is this thing" differently, one of them is a bug waiting.
+
+**Known artifact, not yet addressed.** Props are snapshot-interpolated at the
+brief's fixed 100ms like every other remote entity, but collision uses the
+newest snapshot. So for the fraction of a second in which a crate settles, the
+player can be touching where it *is* while seeing where it *was* — up to ~0.2m
+of visual overlap, decaying as interpolation catches up. It causes no
+correction, no desync and no snap. Fixing it means either a shorter
+interpolation delay for props specifically, or the adaptive buffer proposed in
+§11.5 — which is still an open question, so neither has been done.
+
+---
+
+## 15. Physics-driven enemies — what will and will not transfer
+
+Asked during M0, worth answering before M3 builds on the wrong assumption.
+
+**Drones are not dynamic rigid bodies.** §3 already settles this: drones use a
+kinematic controller driven by AI, like players. Genuinely dynamic-body enemies
+— ragdolls, a drone tumbling from an explosion — are death and gib animation,
+and the brief puts those in tier-2 client-side cosmetic particles: never
+networked, never authoritative. That part is easy and unchanged.
+
+**The crate trick does not transfer.** Crates are collidable because
+`PROP_STATE.Solid` means "asleep", and asleep means the position cannot change,
+so every client holds it identically however stale their snapshot. A drone is
+never asleep. There is no equivalent flag, so player-vs-drone collision needs a
+different answer. Three options:
+
+1. **Drones are not solid to movement**, only to hitscan (which is already
+   lag-compensated, §4). Cheapest and correct by construction — but you can walk
+   through a drone, which is bad in a game whose fights happen in corridors.
+2. **Server-side rewind for player-vs-drone**, the same tool §4 specifies for
+   hitboxes: resolve a player's movement against the drone's position at the
+   tick that client acknowledged. Both sides then use the same geometry by
+   construction, so prediction stays exact. The cost is the one already accepted
+   for shooting — you can be blocked by where a drone *was*.
+3. **Soft separation**: never block, have the server push players apart. Every
+   push is unpredicted, so every push is a correction. Not recommended.
+
+**Recommendation: (2), with a prerequisite.** I built the rewind for crates and
+measured it before replacing it with the sleep rule — it cut disagreement 4× but
+could not close it, because the client's *reconciliation replay* re-ran old
+commands against current geometry. For drones that gap has to be closed: the
+client must keep per-command collision bounds and replay command K against the
+bounds it was originally predicted with. It already retains 32 snapshots of
+absolute state, so this is an indexing change, not new storage. That work is the
+real cost of solid drones, and it should be scoped into M3 rather than
+discovered there.
+
+**The yield generalises, and is also a design lever.** A drone you walk into can
+yield exactly as a crate does — and unlike a crate, a drone can be *told* to
+step aside, which is AI behaviour rather than netcode. "Enemies give ground when
+shoved" may be the cheapest correct answer of all.
+
+**Open decision:** whether drones are solid to player movement at all. It
+changes the M3 budget and it is a design call, not a technical one.
+
+---
+
+## 16. What M1 built, and the four bugs that got through review
+
+M1's systems are in. This section records where they differ from what §1–§15
+assumed, and — more usefully — the faults that survived writing and reading the
+code and were caught only by tests. All four were invisible on the page.
+
+### 16.1 Where M1 differs from this document
+
+**Fire timing is not a tick count.** §5 and §8 assume a weapon's rate of fire
+can be expressed against the tick. It cannot: 30 Hz gives 1800/n RPM — 600, 900,
+450 — and the VK-9 is 680. Credit accrues at 256 per tick in
+`WeaponSlot.fireCreditQ8` and a shot costs `fireIntervalQ8`, so the rate is
+exact in the long run, the arithmetic stays integer, and client and server stay
+bit-equal. `WeaponSlot.nextFireTick` from §7 is gone; the field replaced it.
+
+**Recoil is split, and the split is not what §4's neighbourhood implied.** The
+spray pattern and the random cone are applied to the *bullet*, on both sides,
+derived from state that is a pure function of the command stream. Camera kick is
+a *client view effect*. Because a command carries absolute yaw and pitch, the
+kicked angles are what the server receives and honours — there is no
+server→client angle push and no unpredicted camera state.
+
+The anti-cheat cost, stated plainly: a modified client can ignore its own camera
+kick and hold a steadier crosshair, and the server cannot tell. It cannot escape
+the spray pattern, which is the larger of the two effects and is resolved
+server-side. The alternative — server-pushed view angles — is unpredictable by
+construction and would put a correction on the camera every time the trigger is
+pulled. If this trade is unacceptable, say so; it is one of the few M1 decisions
+that would be expensive to reverse later.
+
+**Events cost real bandwidth, and §5.3 did not model them.** Gunfire is not
+state. Every round anyone fires costs every *other* client a `SHOT_FIRED` and an
+`IMPACT`. At 680 RPM with eight players holding the trigger that is 4.1 KB/s on
+top of 13.5 KB/s of snapshots: **17.6 KB/s against the 30 KB/s budget, 1.71×
+headroom, down from 2.23×**. `tools/protocol-size.ts` now measures it, so a
+faster weapon or a bigger lobby fails the build rather than the playtest.
+
+The naive reliability implementation is what makes this dangerous. Resending
+everything unacked every tick — the obvious approach — is ~16 KB/s of pure
+duplication on its own. `net/events.ts` sends once and resends only after 200 ms
+of silence.
+
+**The tick order is now load-bearing and explicit.** Everything moves, *then*
+hitbox history is recorded, *then* shots resolve. Resolving inside the movement
+loop means the newest history row is current for whoever `Map` iteration reached
+first and one tick stale for everyone else — an advantage that depends on
+insertion order and would never show up as a bug report anyone could reproduce.
+
+**Hitboxes are yaw-invariant.** Every volume is a vertical capsule or a sphere
+about the entity's own axis, so the history buffer stores no rotation, a rewound
+volume is a straight lerp of two positions, and spinning on the spot cannot dodge
+a bullet. Anatomical hitboxes need per-bone history and an animation system.
+Neither exists and neither is an M1 problem.
+
+### 16.2 The four bugs
+
+**A capsule swallowed the head, and headshots were impossible.**
+`HUMANOID_STD` first read: legs 0.10–0.86, torso 0.86–1.50 radius 0.26, head a
+sphere at 1.62 radius 0.135. Anatomically sensible, and completely broken. A
+capsule is a segment *swept* by its radius, so a torso ending at the collarbone
+actually reaches y=1.76 — over the head, and twice as wide. A horizontal shot at
+head height entered the torso cap 10 cm nearer than the head sphere. Headshots
+were geometrically unreachable from the front and every one registered silently
+as a body shot, identically on client and server, so nothing else in the system
+could notice. The drone's core had the same fault, worse, because the whole
+design of that enemy is a small exposed crit zone.
+
+Nothing about this is visible by reading the numbers; it needed a ray.
+`hitbox.test.ts` now sweeps a ray up every hitbox config and asserts each
+present zone is reachable.
+
+**Ammo reconciliation gave rounds back.** The client adopts the server's
+magazine on a fresh ack. The first version assigned it to the *current* weapon
+state — which is several rounds newer than the acked tick — so every
+reconciliation refunded whatever had been fired during the latency window, and a
+burst that should have run dry kept going. It now rewinds the whole weapon to
+the acked tick and lets the existing command replay carry it forward, exactly as
+position already worked. Caught by running prediction against an authoritative
+sim through 6 ticks of latency and counting rounds.
+
+**A hardcoded feel number in a disguise.** The viewmodel spring multiplied its
+config rates by 0.05 and 0.35 to make the units work. CLAUDE.md forbids
+hardcoded feel numbers; a multiplier bolted onto a config value is one wearing a
+hat, and it made the kick decay before the model had travelled anywhere. Fixed
+by giving the config rates honest units (approach rates, 1/s) rather than
+correcting them at the call site.
+
+**A closure that could never see the answer.** The feel lab's authoritative
+slider group is gated on a probe of the raid server. `useControls` evaluates an
+object schema once and keeps the closures it was handed, so the group's `render`
+predicate read the mount-time mode forever and the sliders never appeared. Fixed
+with the function-plus-dependencies form. Worth recording because the failure
+mode — a control that is simply absent — looks like a missing feature rather
+than a bug.
+
+### 16.3 What is still open after M1
+
+- **Are drones solid to player movement?** §15 calls this a design call, not a
+  technical one. M1 says no, which is §15's option 1.
+- **Is the camera-kick anti-cheat trade acceptable?** §16.1 above.
+- **Is 250 ms the right lag-comp clamp?** §11.4 proposes 200 ms and is still
+  unaccepted, so it is still 250. One constant.
+- **The gun is not signed off.** It cannot be, without audio and a viewmodel.
+
+
+---
+
+## 17. The M1 desync, and the five faults behind it
+
+M1 shipped and played terribly: being stuck on nothing, the view drifting off
+target, hits not registering, and the player teleporting. Five separate faults,
+all in code that reviewed cleanly and all invisible to a 280-test suite. They
+are recorded together because the pattern behind them is more useful than any
+one of them.
+
+**The pattern: every fault was a place where the two sides did the same thing
+from different starting points, or one side did something the other never saw.**
+M0 learned this about movement and wrote it into CLAUDE.md as "one client
+command is one simulation step, always". M1 broke it four more ways without
+touching movement at all.
+
+### 17.1 Two equip paths, one integer apart
+
+`Room.equipM1Weapon` and `Prediction.equip` each built a fresh `WeaponState`.
+They agreed on everything except `fireCreditQ8`: the client started a weapon
+fully credited so the first trigger pull fires immediately, the server started
+it at zero. The client therefore fired its first round three ticks before the
+server did, and the magazines were one apart from that moment on.
+
+That alone was survivable. What made it catastrophic is 17.3.
+
+Fixed by `equipWeapon` in `shared/sim/weapons.ts` — one implementation, called
+by both. This is exactly the "any gameplay rule implemented twice will diverge"
+rule, and it cost a single integer to prove.
+
+### 17.2 A dead player's command was acked but not simulated
+
+```
+client.advance();                        // consumes the command, sets the ack
+if (!this.isAlive(client.eid)) continue; // ...and then does not simulate it
+```
+
+The server told the client "I processed tick N" and did not move. The client,
+which had no way to know it was dead, kept predicting. For the 90 ticks of a
+death that is 90 corrections — felt as being stuck on nothing while something
+drags you backwards, then a teleport when the respawn lands.
+
+Fixed by making death a **simulated state** rather than a skipped step.
+`STATE.Downed` is replicated, `stepCharacter` reads it and does almost nothing
+(gravity still runs, so bodies fall), and `stepWeapon` refuses to fire. One
+command is one step again; the step is just nearly empty.
+
+### 17.3 A weapon disagreement moved the player
+
+The ammo check added during M1 escalated any magazine mismatch into a full
+positional correction — adopt the server's position, replay. So 17.1's
+one-round divergence became a correction on **every snapshot**, on a perfect
+link, while standing still. This is the fault that produced most of what the
+player actually felt.
+
+It also could not converge: adopting the magazine without the fire-rate
+accumulator behind it left the client agreeing on the round count and then
+firing the next round on a different tick, diverging again immediately. It
+oscillated ±1 forever.
+
+Fixed in two parts. The local block now carries `fireCreditQ8` and `shotIndex`
+(protocol v4, +4 bytes to a block only the owning client receives), so weapon
+reconciliation is exact rather than approximate — the same standard position has
+always been held to. And the correction rewinds the weapon to the acked tick and
+replays, rather than assigning the server's magazine to the present.
+
+Leaving those two fields off the wire was justified at the time on the grounds
+that both are pure functions of the command stream and therefore cannot diverge.
+That is true right up until one side runs a step the other did not, which is
+what 17.4 does.
+
+### 17.4 The server accrued fire credit on steps the client never ran
+
+`ClientConn.advance` fabricates a command in two cases: a client that has just
+joined and one that has gone silent past the grace window. Movement is allowed
+to run on those — gravity and settling do not wait for a packet, and M0 settled
+that deliberately. The **weapon** is not: credit accrued on a tick the client
+never simulated puts the server permanently ahead, so it fires a round earlier
+than the client predicted and the magazines diverge for the rest of the raid.
+Every join hit this, because the server runs neutral ticks before the first
+command arrives.
+
+Fixed by stepping the weapon only when `stepKind === Apply`.
+
+### 17.5 The client was never told it was dead
+
+The subtlest of the five, and it survived the first four fixes. `STATE.Downed`
+reached the client only inside a positional correction, because that is the only
+path that copied `block.stateFlags` into the predicted state. A player killed
+while standing still never diverged, was never corrected, and so never found
+out — they kept predicting as a live player, and the HUD kept saying they were
+fine. It only *looked* correct because a player who is not moving cannot
+visibly fail to move.
+
+Fixed with `SERVER_OWNED_STATE`: the bits nothing in the command stream implies
+(`Downed`, `Extracting`) are merged from the authoritative block on every fresh
+ack, while the predicted bits (`Grounded`, `Crouched`, `Ads`, `Sprinting`,
+`Reloading`) stay predicted.
+
+### 17.6 The view drifted upward all session
+
+Not a netcode fault, but it produced the same complaint — "suddenly looking in a
+different direction". Camera recovery pulled back to `1 − returnFrac` of the
+peak and stopped there. That is correct *within* a spray and it is the brief's
+"returns to ~70% of origin". As a permanent rest point it is a slow disaster:
+every burst leaves another 30% behind, nothing gives it back, and after a while
+the player is aiming at the ceiling with no idea why.
+
+Compounding it, recovery ran at 7.5°/s against a climb of 15.9°/s, so no pause
+short enough to be a pause could catch up.
+
+Fixed with two rates instead of one, because they have opposite jobs.
+`returnPerSec` applies while the trigger is down and must LOSE to the climb, or
+the spray has no vertical pattern. `recentrePerSec` applies once it is released
+and must BEAT the climb, or the view never comes home. One value cannot do both;
+picking one is choosing which failure you prefer.
+
+### 17.7 Why the tests did not catch any of it
+
+`test/netcode-loop.test.ts` drives the real `Room` against the real
+`Prediction` through a lossy link and was written precisely to catch this class
+of bug. It missed all five for one reason: **its client never equipped a
+weapon**, so every M1 code path was dark. The 280 tests around it all passed
+because each tested a piece in isolation, and every one of these faults lives in
+the seam between two pieces.
+
+`test/combat-loop.test.ts` closes it: the same harness, with the gun in it, plus
+death and respawn. On a clean link, standing still, holding the trigger, it
+asserts **zero** corrections — which is where this started, at sixty.
+
+The lesson worth keeping: an integration test that does not exercise a feature
+is not neutral about that feature, it is actively misleading, because the green
+suite reads as coverage.
+
+---
+
+## 18. The dev room
+
+A second map, and the first thing in the project whose purpose is to be
+measured against rather than played.
+
+### 18.1 Maps became data, because there were two of them
+
+`S_WELCOME` has carried a `mapId` since M0 and nothing read it. The client
+hardcoded `GREYBOX_M0_WORLD`, the room hardcoded `GREYBOX_M0`, and the scene
+graph hardcoded `GREYBOX_M0.boxes`. Harmless with one map; with two it is the
+server simulating one room while the client collides against another, which
+presents as prediction corrections in mid-air and nothing else.
+
+So `shared/map/` now holds a `GameMap` (boxes, spawns, and optionally stations,
+targets and a `propOrigin`) and a registry that is the **only** place an id
+becomes geometry. `mapById` throws on an unknown id rather than falling back to
+the greybox: failing loudly at the handshake is far cheaper than two sides
+quietly disagreeing about where the walls are.
+
+The `CollisionWorld` per map is built once, at module load, and shared. Per
+connection it would be wasted work; per tick it would be a bug.
+
+Writing the map tests immediately found three **M0** spawn points inside solid
+geometry. They had never been noticed because the room only ever used the first
+one.
+
+### 18.2 Everything in it is derived, not chosen
+
+The room is built from `MOVE` and the weapon config so it stays correct when
+those change:
+
+| Feature | Derivation |
+|---|---|
+| Step blocks 0.5 / 0.75 / 0.9 / 1.05 m | bracket `jumpSpeed²/(2·gravity)` = **0.93 m** |
+| Gaps 2 / 3 / 3.6 / 4.2 m | bracket `maxGroundSpeed · 2·jumpSpeed/gravity` = **3.61 m** |
+| Crouch tunnel 1.3 m | between `hullCrouchHeight` (1.2) and `hullHeight` (1.8) |
+| Range marks 25 / 55 m | the VK-9's falloff breakpoints; 10, 40 and 90 fill the curve in |
+| Spray wall at 20 m | 1° of spray is 35 cm there, so the pattern reads at a known scale |
+
+What is deliberately absent is ramps. `sim/collision.ts` is exact against
+axis-aligned boxes and only against those; a slope would silently make the
+movement solver approximate, and that is a netcode decision rather than a level
+design one. Stairs do the same job — and the staircase in the movement gym is
+there as *evidence*, because there is no step-up in the solver, so every 0.3 m
+riser has to be jumped. Whether that is acceptable is an M2 question; the room
+is where you see it.
+
+### 18.3 Targets are entities
+
+The dummies are tracked in the lag-comp history, resolved by the same
+`resolveShot` a player is, and report the same zones off the same
+`HUMANOID_STD`. A painted target would confirm that the crosshair was in the
+right place. This confirms the server agreed, which is the only version of the
+question worth asking.
+
+Railed targets slide on a sine — `x = span·sin(ωt)` with `ω = speed/span`, so
+peak speed is exactly the configured m/s. Position is a pure function of the
+tick, with no integration and no accumulated state, so a target is in the same
+place after a restart, cannot drift, and its history rows are exactly
+reproducible. That last part matters when the thing being debugged *is* the
+history.
+
+### 18.4 Dev powers are simulated state
+
+Noclip, god and freeze are `DEV_STATE` bits on the connection. They are
+deliberately **not** in the replicated `stateFlags` byte: seven of its eight
+bits are spoken for, widening it would cost a byte per entity per tick for
+something no other client needs, and nobody else should know anyway. They ride
+in the local block, which only the owning client receives.
+
+They reach the sim through `CharacterState.devFlags` and are honoured by the
+**shared** movement step, so the client predicts noclip and freeze rather than
+being corrected into them. This is §17.2's lesson applied before the bug: a
+server that moved a noclipping player by itself would produce a correction every
+tick for as long as the power was on. The toggle itself costs exactly one
+correction, because nothing in the command stream can say "you now fly", and
+that is the same irreducible cost death has.
+
+`netcode-loop.test.ts` asserts it: toggling noclip mid-run over a lossy link
+costs ≤2 corrections across 600 ticks, and both sides end up 100 m outside the
+room rather than one of them pressed against the wall.
+
+Two smaller decisions worth recording. Freezing the *world* (drones, targets) is
+tracked separately from a player's own `Frozen` bit, because freezing the world
+while still being able to walk around it is the more useful half. And a step
+budget masks the player's `Frozen` bit rather than clearing it, so the freeze
+resumes by itself after the stepped ticks.
+
+### 18.5 A map change is a re-insertion
+
+Not a mutation. Every entity belonging to the old map is destroyed, the
+collision world and Rapier's static geometry are swapped, drones and crates are
+respawned into the new room, and every client is welcomed again as if it had
+just connected.
+
+The part with no compile error when it is wrong is that **each client's input
+state must be reset with it**. A client restarts its tick counter at 0 on
+`S_WELCOME`, so a server still holding `highestSeenTick` from the old map treats
+every command from the new one as a redundant copy of something already seen.
+Nothing throws. The player simply cannot move, in a room they cannot leave,
+while the server insists it has already processed their input.
+`ClientConn.resetForReinsert()` exists for exactly that, and
+`devroom.test.ts` walks a player forward on both sides of a switch to hold it
+down.
+
+### 18.6 Rendering the map cost a draw-call decision
+
+M0 drew one `<mesh>` plus one wireframe overlay per box. At the greybox's 16
+boxes that is 32 draw calls and nobody noticed; the dev room has 60, which would
+be 120 against a **200-call budget for the entire frame**. Instanced it is 2,
+whatever the map does next. Built once per map from the same box list the sim
+collides against, so what you see and what you hit cannot drift apart.
+
+### 18.7 Still open
+
+- Dev commands are gated on `STEEL_DEV=1` and nothing else. There is no notion
+  of an authenticated operator, because the raid server has no accounts — that
+  is M4. A dev-enabled server on a public port is a server where any client can
+  fly, and the flag is the whole of the defence. Do not enable it in production.
+- The dev room is not lit and not art-directed. It is greybox by intent; M2's
+  post stack will make parts of it unreadable and that is fine — it is a
+  measuring instrument, not a level.
+
+### 18.8 The client stopped guessing what the server can do
+
+Follow-up to the above, and a small protocol bump (v6).
+
+The dev panel was opened by `?dev=1` and the feel lab by `?lab=1`. Both are the
+client asserting something only the server knows. `?dev=1` against a server
+started without `STEEL_DEV=1` produced a fully drawn panel every one of whose
+buttons was silently dropped on arrival — no error, no feedback, just a control
+surface connected to nothing.
+
+`S_WELCOME` now carries a capability byte (`WELCOME_FLAG`), and the dev panel
+appears if and only if the server said it accepts `C_DEV`. `?dev=` survives as
+an explicit override in both directions, because making a dev server look like a
+plain one without restarting it is how you check the real HUD.
+
+The feel lab is deliberately **not** gated on a flag, and the asymmetry is the
+interesting part. Its view half — camera kick, viewmodel, trauma shake, tracers,
+hitmarker timings — is client-only and works against any server at all. Hiding
+it where the authoritative half is unavailable would hide something that works.
+The lab already probes the endpoint itself and says which of its four modes it
+is in, so a second signal would have added a flag and no information. That is
+also why `WELCOME_FLAG` has one bit rather than the two it briefly had: an
+unused capability bit is speculative abstraction with a wire cost.
+
+`STEEL_DEV=1` became one switch with three effects — dev commands, the dev room
+as the starting map, and the feel lab's endpoint — because in practice you want
+all three together, and remembering three variables is how you end up debugging
+a dev panel that was never enabled. Each remains individually overridable, so
+`STEEL_MAP=m0_room bun run dev` is a dev server that starts in the greybox.
+
+It stays **opt-in**. The tempting shape is "dev unless NODE_ENV=production",
+which fails open: a deployment that forgets to set the variable becomes a public
+server where any client can fly, noclip, and freeze the world. Failing closed
+costs one word in one npm script.
+
+
+---
+
+## 19. The feel pass: spray, the shove, and drones that fly
+
+Three complaints from a play session, and one of them turned out to be a bug
+rather than a tuning problem.
+
+### 19.1 "The spray is unaligned from the crosshair"
+
+It was, and not by accident. The random cone was
+`hash32(seed, shotIndex)` — and `shotIndex` is the SPRAY index, which resets to
+zero after `sprayResetTicks` of not firing. So every burst of the match drew the
+identical cone sequence, and the first round of every burst was thrown in the
+same direction by the same amount for the entire raid. Measured at the old
+2.4° hip cone, that was 0.4–1.0 m off the crosshair at 25 m depending on the
+player's seed, forever.
+
+That is not randomness. It is a fixed per-player aiming bias that happens to be
+computed with a hash, and it is exactly what a player would describe as the gun
+not shooting where they are pointing.
+
+The fix is a monotonic counter, `WeaponState.shotSeq`, which never resets. It
+has to be command-stream derived so both sides agree, and it has to be
+replicated so a reconciliation replay resumes on the same line the server
+resolved against — hence protocol v7 and two more bytes in the local block.
+The tick cannot be used for this: the client's tick and the server's tick are
+different numbers.
+
+The general rule, which is worth more than the fix: **a derived random value
+must be keyed on something monotonic.** Key it on a cyclic counter and you have
+built a lookup table with extra steps.
+
+### 19.2 Bloom was inert, in both configs
+
+Found while retuning. Bloom decayed every tick, unconditionally, which puts the
+cooling rate in a race against the heating rate: the config has to satisfy
+`bloomPerShot × shotsPerSecond > decayPerSec` or bloom never accumulates at all.
+At 680 RPM that is 11.3 shots a second, and the shipped numbers — 0.22° per shot
+against 3.1°/s — lost that race. So the entire bloom system did nothing,
+silently, while appearing in the feel lab as a tuned feature with four sliders.
+
+Decay now runs only while the weapon is not firing, measured from the last round
+out of the barrel rather than from this tick's shot count (at 680 RPM a third of
+the ticks in a sustained burst fire nothing, and gating on those reintroduces
+the same race in weaker form). `weapons.test.ts` asserts the cap is actually
+reachable, which is the test that was missing.
+
+### 19.3 What the retune actually did
+
+The random cone is the part a player cannot do anything about, so it took the
+larger cut; the spray pattern is learnable, so it was reduced rather than
+gutted, and its horizontal wander — the hardest part to compensate — was halved
+while the climb came down 40%.
+
+Residual after perfect spray compensation, which is the cone alone:
+
+| | shot 1 | shot 8 | shot 30 |
+|---|---|---|---|
+| ADS @ 25 m, before | 4.0 cm (fixed bias) | 2.16 m | 3.17 m |
+| ADS @ 25 m, after | 1.7 cm | 20 cm | 34 cm |
+
+The four design intents are now assertions rather than adjectives: an aimed
+first round is on the crosshair, an aimed eight-round burst holds a torso at
+25 m, sustained fire stops being reliable, and hip fire is a close-range tool.
+
+### 19.4 The shove is gone
+
+`E` applied an off-centre impulse to the nearest crate. It was a sandbox toy
+from M0 and it duplicated something the movement solver already does better —
+walking into a crate shoves it, at the speed you are walking, predicted, with
+the impulse landed at chest height so a stack topples. Two ways to push a crate
+is two things to keep agreeing.
+
+`BUTTON.Interact` stays in the protocol. It is wire-visible and append-only, and
+M3 needs it for looting and the extraction channel.
+
+### 19.5 Drones flew like cursors
+
+The first drone steered by assignment: `Rotation.yaw = atan2(...)` every tick,
+height held by a stiff proportional controller, and being shot did nothing to it
+whatsoever. Every one of those is invisible in a screenshot and obvious in a
+fight.
+
+**Facing snapped, so reacting cost nothing.** A drone could acquire a target
+behind it and shoot them in the same tick. That is what "it reacts too fast" is,
+mechanically — not the fire rate, the fact that pointing at you was free. Yaw
+and pitch now slew at a configured rate, and the trigger is gated on the drone
+actually being pointed at the target within `aimToleranceRad`. The gate is not
+optional: without it the turn rate is cosmetic, because the drone would shoot
+down its aim line while its model was still swinging round.
+
+**The hover was a position clamp wearing a velocity's clothes.**
+`vy = (wantY - y) * k` recomputes the whole vertical velocity from scratch every
+tick, so it cannot overshoot, cannot settle, and — the part that matters —
+cannot be knocked off its hover, because whatever a hit did to it is discarded
+before anyone sees it. It is a damped spring now, which is what made the
+knockback possible at all.
+
+**Being shot destabilises it.** Hits knock it bodily off its line (into
+`Velocity`, so the spring integrates it), and add instability that widens its
+spread, wobbles the replicated aim angles, blocks its trigger, and past
+`breakOffAbove` sends it backwards instead of closing. The wobble goes into the
+replicated angles deliberately rather than staying a client effect: a
+destabilised drone that looked shaken and shot straight would be a lie.
+
+Measured, one drone, eight seconds in the open: **100 damage if you never shoot
+back, 28 with aimed single shots, 91 if you hold the trigger.** Shooting first
+is worth something and aiming is worth more than volume, which is the same claim
+the weapon makes.
+
+None of it is replicated beyond the position and rotation that were already
+going out. The client sees a drone lurch, dip and stop firing, and infers the
+rest — the anti-ESP position, and free.
+
+### 19.6 Two things the drone tests taught
+
+Both were tests measuring something other than what they claimed, and both would
+have passed a review.
+
+**A drone's patrol heading is seeded from its entity id**, and bitECS recycles
+ids across the `Room`s a test file creates. So a drone left to itself faces a
+different way depending on which tests ran before it, and its 150° field of view
+then decides whether it ever notices the player. A test about reaction time was
+silently a test about test ordering; the drone's facing is now set explicitly.
+
+**A test that aims at a drone's live position measures lag compensation, not
+aim.** The server rewinds one interpolation buffer, so a strafing drone is 34 cm
+from where the test was pointing — a clean miss against a 26 cm chassis. The
+first version of the suppression test did this and reported a 9% effect for a
+mechanic worth 72%. It aims where the drone *was* now, which is what a real
+client renders.
+
+
+---
+
+## 20. Two things a play session found that the tests could not
+
+### 20.1 Drones patrolled the wrong map
+
+`Room.spawnOneDrone` passed a hardcoded `{-17..17, -11..11}` patrol box — the
+greybox's interior — to every drone on every map, and picked spawn points from
+the same numbers. Exactly the failure §18.1 was written about, in the one place
+that had not been converted: **nothing may hardcode which map it is on**, and
+this did, twice.
+
+On the dev room that box overlaps the physics bay's east wall. A waypoint landed
+inside it, and since patrol was "fly at the waypoint until you are within 1.2 m",
+the drone pressed itself against the wall at zero speed for the rest of the
+session. Reported as *"drones all over the place, running in one direction"* —
+which is precisely what one stuck drone and two wandering ones look like.
+
+Two fixes, and both were needed:
+
+1. **The map declares its patrol area.** `GameMap.patrol`, alongside `spawns`
+   and `propOrigin`. A map that omits it gets no patrol rather than inheriting
+   the last map's dimensions.
+2. **A drone gives up on a waypoint it is not getting closer to.** Bounded on
+   progress rather than on arrival, because proving a point is reachable is
+   pathfinding and abandoning one is four lines. This is the half that survives
+   geometry nobody thought about, including geometry added later — with the
+   hardcoded box put back, the regression test still passes on this alone.
+
+Waypoints are also rejected at spawn if they are inside geometry. A patrol area
+is a rectangle and rooms are not, so some of any area is always solid.
+
+### 20.2 Rounds carried no momentum
+
+*"Bullets have no power, not applying any form of physics to things they hit."*
+They did not. `resolveShot` knew perfectly well that a round had landed on a
+physics prop — it reported `IMPACT_MATERIAL.Metal` for exactly that case — and
+then discarded the box id, so nothing downstream could act on it.
+
+Three things had to change together:
+
+**The resolver surfaces what it hit.** `ShotResolution.hitBoxEid`, set only when
+no entity was hit, because a round stops at the first thing it meets.
+
+**Rounds resolve against a different set of crates than movement does.** Movement
+may only collide against crates both sides agree on, which means the asleep ones
+(`PROP_STATE.Solid`), because movement is predicted. Hit registration has no such
+constraint: the server alone decides what a round hit. Sharing the movement set
+would have made rounds pass clean through any crate already in motion — which is
+every crate you are in the middle of shooting. So there are two prop worlds now,
+on both sides, and the asymmetry is the point rather than an oversight.
+
+**The impulse is a config number in honest units, and it is deliberately not
+real.** `impulseNs: 12`, landed at the impact point so a corner hit spins a crate
+and a face hit slides it. A real 5.56 round carries about 3.6 N·s; measured, that
+moves a 6.1 kg crate five millimetres against floor friction — physically correct
+and completely invisible, which is what "no power" was. 12 N·s is a 2 m/s nudge
+per round and about 2.6 m of travel from a twenty-tick burst. Crate friction came
+down from 0.9 (grippier than rubber on concrete) to 0.55 and moved into
+`PROP` alongside the half-extent it belongs with.
+
+**Rounds do not push players**, and that asymmetry is also deliberate: it would
+be movement the client cannot predict, so every hit would cost a correction, and
+being shot would shove your aim.
+
+### 20.3 What the tests missed, and why
+
+Both bugs are in the same blind spot. Every drone test parked the drone or
+forced its position, because acquisition and turn rate were what was being
+measured — so nothing ever ran a patrol to completion on a map other than the
+greybox. And the prop tests drove crates by walking into them, which is the
+other push path; no test ever shot one.
+
+The pattern worth naming: **a test that controls the thing under test cannot see
+the system that was supposed to control it.** The new patrol test deliberately
+runs both maps for 30 seconds with nothing held in place and asserts only that
+no drone stalls, which is the weakest possible claim and the one that would have
+caught this.
+
+
+---
+
+## 21. M2 — the look, and the four things only a browser could tell us
+
+M2 is in: the low-res target, the split-tone grade, spatial GTAO, depth haze,
+the accent composite, bloom, ordered dither and grain, then a NEAREST upscale.
+No TAA. Plus the thing art-direction §5 asked for and called "impossible to
+retrofit once there are three weapons and two enemy types" — something that
+actually counts the colour budget.
+
+### 21.1 The measurement came first, and it had to
+
+CLAUDE.md forbids adjusting a palette value without re-measuring, and §10 of
+art-direction described the method but shipped no script. That makes the rule
+unfollowable: a number nobody can reproduce is a number nobody can legitimately
+change. `tools/measure_reference.py` is §10 made runnable, and
+`--verify` re-derives §5's colour-budget table from `reference/` on demand.
+
+It reproduces the document. All four documented shares land within 0.1
+percentage points (0.04%, 2.61%, 2.05%→2.15%, 7.62%→7.65%), and `ui.jpg`'s ink
+comes back at H=60.0 S=0.078 over **exactly** the 66,462 pixels §9 quotes, at
+the same 4.62% coverage. Two entries in §2's table carry the document's own
+rounding — `ash` is quoted at 0.2953 where the hex gives 0.29681, and `flare`
+vs `void` at 18.69 where it gives 18.63 — so `art.test.ts` asserts a relative
+tolerance sized to the document's precision rather than an absolute one, which
+would be meaningless across a table spanning 0.0015 to 18.69.
+
+### 21.2 One metric, three callers, and a one-pixel disagreement
+
+The accent-share metric exists in TypeScript (the runtime meter) and in Python
+(the document, and the frame check). That is the same rule implemented twice,
+which CLAUDE.md says will diverge. It cannot be avoided — Bun has no JPEG
+decoder and the document has to be checkable against its own sources — so the
+mitigation is a fixture: Python exports what it measured and
+`budget-reference.test.ts` asserts TypeScript lands on the same number for the
+same pixels.
+
+It caught them disagreeing immediately, by **one pixel in 9216** on the
+counterexample image. `(mx/255 - mn/255) / (mx/255)` and `(mx - mn) / mx` differ
+in the last ulp, and one pixel in that image sits close enough to S=0.45 for the
+last ulp to decide which side it lands on. The metric is now defined on the
+8-bit integers both implementations actually consume — readback bytes on one
+side, decoded image bytes on the other — where there is no rounding left to
+disagree about.
+
+A one-pixel error does not matter for a 3% budget. It matters as a
+demonstration: "any rule implemented twice will diverge" is not a claim about
+sloppiness, it is a claim about arithmetic.
+
+### 21.3 The accent layer is a render pass, not a shader branch
+
+art-direction §4 says the accents "bypass the desaturate and are composited from
+the colour target". Mechanically that has to be a second scene render, because
+§3's grade is a pure function of luminance — anything sitting in the buffer
+being graded comes out grey, a muzzle flash included.
+
+It is split with a **camera layer** rather than multiple render targets.
+MRT would mean a custom material on every object in the game to write the second
+attachment; the accent objects are two InstancedMeshes. The accent pass shares
+the base pass's depth texture, so a tracer behind a wall is still hidden by the
+wall, and its materials write no depth so the haze term still has the base's.
+
+The list of things on layer 1 is art-direction §4's list and nothing else.
+Impacts stay on layer 0 — they are luminance, not colour — so moving one onto
+the accent layer would not make it brighter, it would make it a sixth colour.
+
+### 21.4 Four faults that only a browser could find
+
+None of the GLSL had ever been compiled by anything. `bun test` cannot parse a
+shader, so M2 got a Playwright harness (`tools/measure-frame.mjs`) that drives a
+real browser through the dev room's stations and measures what the game actually
+drew. Everything below was green in the test suite and wrong on screen.
+
+**The frame was two stops too dark.** This pipeline owns `gl.render`, and
+three's output encoding runs only when rendering to the default framebuffer — so
+it never ran, and the canvas was receiving linear values. The transfer now
+happens at the end of the composite pass, which is also the only place it can
+be: the meter reads that target back, and §5's S>0.45 ∧ V>0.45 thresholds were
+measured on sRGB images. Measuring linear values against them would report a
+fraction of the true share and the budget would have silently always passed.
+
+**The accent target was cleared to `void`, not black.** It inherits the
+renderer's clear colour, which is the scene background. The composite *adds*
+that buffer, so every pixel in the frame was getting a free `void` of extra
+light — a black-point lift applied after the black point, on a look whose entire
+dark end lives inside 1.3:1. It presented as the accent buffer having no zero in
+it anywhere.
+
+**The greybox was lit like a room.** Measured against §1's table it sat at 38%
+below V=0.10 with *no pixels at all* above V=0.85, and that is not just flat —
+it is why the colour budget read 0.00% while the gun was firing. A flash added
+onto a mid-grey floor clamps to white and stops being colour. §2's crushed dark
+end is not a stylistic preference, it is the mechanism that makes a small amount
+of saturated colour legible. Rim-first lighting and a real black point put the
+stations at 43–58% below V=0.10 with 0.4% above V=0.85, and the tracer reads
+amber against the floor.
+
+**The draw-call readout said 1.** Three resets `info.render` at the start of
+every `render()` call and a frame here is eight of them, so the number was
+whatever the last fullscreen blit cost — 1, forever, against a budget of 200.
+The pipeline now owns `info.autoReset`. The real figure in the dev room is 19.
+
+### 21.5 Chromatic aberration was removed, and it was mine
+
+It was in neither the brief's M2 list nor art-direction; it went in because it
+is genre-standard, which is not a reason. On a real frame it did two things
+wrong at once. It **manufactures hue** — splitting R and B on a high-contrast
+edge in an image that is otherwise a pure function of luminance produces visible
+coloured fringes, and "a sixth colour is a bug" has no exception for colour that
+arrives as an artefact. And its config number **could not be honest**: the
+composite is sampled NEAREST, so a sub-texel offset displaces by a whole texel
+or by none, and "0.35 pixels" actually meant "a full texel of fringe on about a
+third of the edges" — a disguised constant of exactly the kind `feel/look.ts`
+exists to prevent.
+
+Both are fixable. Neither is worth fixing for an effect nobody asked for.
+
+### 21.6 Where M2 differs from this document
+
+- **No SSR, and no planar reflections either.** §11.1 proposed replacing SSR
+  with planar reflections and that is still unaccepted, so neither was built.
+  The wet floors that would justify either are M2 content that does not exist
+  yet — the greybox has no authored materials. The proposal stands; this is
+  not a decision against it.
+- **No baked lightmaps.** §10.6 is right that this is "a content pipeline nobody
+  has budgeted" — Blender bake, atlas, second UV set, glTF, and a re-bake every
+  time the greybox changes. It needs scoping as a task, not absorbing into a
+  rendering milestone. The lighting is three dynamic sources, which is what §6
+  asks for anyway ("the press kit runs three practical sources for the whole
+  shot"); the bake is what makes that cheap, not what makes it correct.
+- **No shader warmup pass.** §10.2's stall is real and the fix is scoped there.
+  The program count is on the look HUD so the stall is at least visible, but
+  `KHR_parallel_shader_compile` and an off-screen warmup are not done.
+- **GTAO reconstructs normals from depth** rather than reading a G-buffer.
+  At 640×360 the error on a curved surface is smaller than a texel, and the
+  alternative is MRT and a custom material on everything.
+- **The internal resolution is stored as a DIVISOR**, not a target size. §7's
+  rule is arithmetic — a width can be set to 853, a divisor cannot.
+
+### 21.7 What M2 does not settle
+
+The three things art-direction §11 lists as blocking M2 are all still blocking,
+and none of them can be produced here:
+
+- **The font.** Nothing was chosen. §9's HUD vocabulary is implemented as
+  luminance and layout only.
+- **The data cores.** `core.green` is still invented. `UNGROUNDED` in
+  `palette.ts` names it in code so anything shipping a core glow can say it is
+  running on a colour with no reference behind it.
+- **The target frame.** This is the one that matters. Everything in the look
+  store is a live slider precisely because measurement cannot answer "which of
+  two defensible grades do you want" — it can only say where a frame sits
+  relative to the references, which is what `bun run check:frame` prints.
+
+The numbers now default to something inside the reference's tonal band. They are
+a starting position, not a decision.
+
+
+---
+
+## 22. Viewmodel animation, and where the seam is
+
+The viewmodel is driven by **four independent systems, summed** — not blended,
+not sequenced through a state machine:
+
+| System | Owns | Lives in |
+|---|---|---|
+| `CameraKick` | what recoil does to the AIM | `feel/recoil.ts` |
+| `ViewmodelKick` | what recoil does to the GUN | `feel/recoil.ts` |
+| `ViewmodelLocomotion` | bob, lean, jump, air, landing, idle | `feel/locomotion.ts` |
+| `reloadPose` / `healPose` | the two scripted actions | `feel/recoil.ts` |
+
+Summing rather than blending is the decision that keeps this tractable. Each
+system owns exactly one cause, so they compose without knowing about each
+other: firing while running produces the same recoil as firing while standing,
+and landing mid-reload does both. A blend tree would need a rule for every pair
+and would still be wrong for the third thing that happens at the same time.
+
+Adding a fifth is additive — a new class with `update(dt, input)` and offset
+fields, summed at the one place in `game/loop.ts` where the viewmodel is
+written. Nothing existing has to be touched.
+
+### 22.1 The gun's numbers travel with the gun
+
+The question that decides whether this survives M5's "second and third weapons"
+is not the systems — it is where the CONSTANTS live. Until now they all lived
+in one global `feel.view`, which meant a second weapon could not have a
+different rest pose, length, reload or sway. That would have surfaced as a
+rewrite on the day the second weapon landed.
+
+The split is now explicit, and it is a single question: **would this number be
+wrong if you swapped the model?**
+
+- **Yes → the weapon owns it.** Rest offset, model length and orientation,
+  sway, and the reload pose. These live in `ViewmodelPoseConfig` in the weapon
+  JSON, next to recoil, because architecture §8 already says a weapon is data
+  and recoil already proved the shape. A rifle rests further out, is four times
+  as long, and holds its magazine change longer — and none of that is client
+  code. `content.test.ts` asserts a second weapon can differ in every one.
+- **No → the body owns it.** Walk bob, strafe lean, the jump arc, the landing
+  dip, breathing, the trauma model, the FOV punch. One global set, because
+  duplicating them per weapon would mean a player whose GAIT changed when they
+  swapped guns.
+
+The pose block is **optional with defaults**, which is what lets a new weapon be
+a fire rate and a damage number on day one and grow a hand-tuned pose later.
+Optional is not unvalidated: a key that is present goes through the same range
+checks as everything else, so a gun resting three metres inside the camera is a
+build failure rather than something that ships.
+
+### 22.2 What is still global and probably should not be
+
+Two honest gaps, neither urgent:
+
+- **The heal pose is on the body, and it should be.** Using a health pack is
+  the player putting the gun down, not the gun doing something — so it stays
+  global even though it moves the viewmodel. Worth revisiting if a weapon ever
+  needs a different one-handed pose.
+- **The idle is on the body, and that is the call.** Breathing is the player,
+  so the phase, the period and the two amplitudes are global. How much a given
+  gun sways while you breathe is a function of its weight, and the cheap
+  version of that when it matters is a single `idleMult` in
+  `ViewmodelPoseConfig` rather than a second copy of all seven numbers.
+
+### 22.3 The tests that were quietly about nothing
+
+Two tests in `locomotion.test.ts` asserted a value was ZERO where the real
+property was "no cycle" — mid-air offset, and standing-still offset. Both were
+true only because the feature that would break them did not exist yet, so each
+one silently became an assertion about a missing feature and failed the moment
+it arrived. Both now measure the thing they are named for: the mid-air one
+checks the pose does not oscillate, and the tests about other systems settling
+zero the idle explicitly rather than loosening their claims.
+
+That pattern — a test that passes because a feature is absent — is worth
+watching for. It is the same shape as §17.7's "the suite stayed green because
+every M1 path was dark".
+
+### 22.4 Every transition is a rate, and the tests measure that directly
+
+Summing the systems solves how they COMPOSE. It says nothing about how each one
+gets from one state to the next, and that turned out to be where the visible
+problems were. Six of them, all the same shape: a value that a player changes
+with a keypress or an edge, written straight into the frame.
+
+The rule that came out of it:
+
+> **Nothing in the viewmodel may be assigned. Every value is approached at a
+> rate, and the rate is `1 - exp(-r·dt)`.**
+
+`client/src/feel/smoothing.ts` is the one implementation. It exists as a file
+rather than as four copies of one line because the two forms are easy to mix up
+and only one of them is correct:
+
+| Form | What it does | Where it breaks |
+|---|---|---|
+| `x += (t - x) · min(1, r·dt)` | linear fraction, clamped | reaches 1 on any frame longer than `1/r` — becomes an assignment |
+| `x += (t - x) · (1 - exp(-r·dt))` | same fraction per unit TIME | nowhere |
+
+The clamped form is not a rounding difference. `vmRisePerSec` is 110, so
+`min(1, 110·dt)` clamps to exactly 1 at both 30 and 60 fps: the viewmodel kick
+was **not a spring at all** on an ordinary machine, it was an assignment, and it
+only started behaving like a spring above 110 fps. Measured peak across
+30/60/144/240 fps was 0.180 → 0.210 → 0.206 → 0.201 — a 17% spread, and not
+monotonic, so the gun hit hardest at exactly 60 and got weaker in both
+directions. The same defect had already been found once, in the FOV punch (§20),
+which is why the rule is now a file.
+
+**States ease, impacts strike.** Two rates, and the distinction is the whole of
+the tuning:
+
+- A **state** is something the player is doing — sprinting, crouching, aiming,
+  moving, being airborne. It eases at `strideBlendPerSec` (9/s, 77 ms
+  half-life). All five multiply into ONE amplitude, `stride`, which is then
+  eased once. Anything that scales the bob and is not in that product is a step
+  function by construction, which is exactly what the speed factor and the
+  `grounded` gate used to be.
+- An **impact** is something that happened to the player — a takeoff, a
+  landing. It gets an attack–decay envelope: an impulse is set on the edge and
+  decays, and a shown value chases it at `impactAttackPerSec` (55/s, 13 ms
+  half-life). Two lines each. Fast enough to read as a hit, not so fast that any
+  single frame teleports — the landing used to move the gun 13 cm in one frame.
+
+The test is a REFINEMENT, not a threshold, because a threshold cannot tell the
+two cases apart. `locomotion.test.ts`'s `continuity` block runs one scripted
+timeline — every stance entered and left, both edges of a jump, a strafe
+reversal through zero, a stop — at 60 Hz and at 240 Hz, and requires the largest
+single-frame movement in all six output channels to at least halve. A continuous
+animation moves proportionally less per frame at a finer timestep; a step
+function moves exactly as far, because a step is not a rate. That is what caught
+the bob amplitude: `offsetX` came back at **1.17**, larger at the higher
+framerate, because a shorter frame lands the cut nearer the peak of the sine.
+
+Two more things fell out of writing it, which is the argument for the test:
+
+- `stride` initialised to 1, which meant every spawn and respawn began at full
+  bob amplitude and eased down — a 1.6 cm dip nobody had asked for.
+- The scripted poses were SELECTED (`healProgress > 0 ? healPose : reloadPose`),
+  a hard cut between two curves. They are summed now, like everything else in
+  §22.
+
+The one thing deliberately left abrupt is the frame you hit the floor.
+
+---
+
+## 23. M2's second half: what a round actually does
+
+M2 is "the look", and the first pass at it was the *frame*: the low-res target,
+GTAO, the split-tone grade, haze, the accent composite, bloom, dither, the
+NEAREST upscale. All of that is about how the world is presented. None of it is
+about the thing the player is doing eleven times a second.
+
+What was still there when the frame was finished:
+
+| Effect | What it was |
+|---|---|
+| Muzzle flash | a three-stop ramp on a billboard — the one part that was done |
+| Tracer | an untextured `boxGeometry`, uniform colour, hard edges |
+| Impact | **one untextured 22 cm quad of `#E8E6E0`, 0.55 s** |
+| Blood | did not exist, despite being one of the five allowed accents |
+
+The impact is the one that matters. A pale square stuck on a wall is a
+placeholder, and it had survived two milestones because nothing in the test
+suite asserted that a round arriving produced anything in particular — "it
+produces one flat quad" and "it works" were indistinguishable.
+
+### 23.1 An impact is an EVENT, and a decal is what is left over
+
+art-direction §4 makes the argument in the course of talking about blood, and
+the point generalises to concrete:
+
+> "Blood must be sold by **motion**. The spray particle at the moment of impact
+> is the hit feedback; the decal is just residue."
+
+So a round arriving is now four things, in `game/effects.ts`:
+
+- a **burst** — the flash at the moment of arrival, ~75 ms, `life²` so it
+  collapses rather than dimming;
+- **debris** — thrown into the hemisphere around the surface NORMAL, integrated
+  with gravity and drag in honest units, and stretched along its own velocity by
+  the distance it covers in `impactDebrisStretchSeconds`, which is the cheap
+  version of motion blur and most of what makes a spark read as fast;
+- **dust** — the only one that GROWS while it fades;
+- the **decal**, which now lasts 6 s rather than 0.55 and is a textured chip
+  rather than a square.
+
+The material never changes their colour, because impacts are luminance and
+art-direction gives no impact palette. It changes their PROPORTIONS: concrete
+dusts and barely sparks, metal sparks and barely dusts, flesh does neither and
+sprays the one hue on the list. Behaviour is the only channel available, and it
+turns out to be enough.
+
+### 23.2 Per-instance alpha, because "it fades" was a comment and not a fact
+
+An `InstancedMesh` shares one material, so `opacity` belongs to the whole pool.
+The old effect layer worked around this by SCALING — the decal shrank as it
+aged — which reads wrong for a mark rather than a cloud: a crater is a fixed
+size and one that shrinks makes the wall look like it is healing over.
+
+three's `instanceColor` solves it for additive materials, where multiplying
+toward black *is* a fade. It does not solve it for the decal or the dust, which
+are alpha-blended: darkening them produces a dark smudge, and against §2's
+crushed dark end a dark smudge is indistinguishable from a shadow.
+
+`render/instanceAlpha.ts` is a float attribute and eleven lines of shader
+injection. It carries one non-obvious line — `customProgramCacheKey`. three
+caches programs by material class plus that key, and the combat layer has seven
+`MeshBasicMaterial`s; without the override a patched material can be handed the
+unpatched program, and the symptom is one mesh silently ignoring its alpha while
+its neighbour works.
+
+### 23.3 Three bugs a browser found, and one a test should have
+
+`bun test` and `bun run check` were both green while all four of these were
+live. §21 said the same thing about the GLSL; it is worth restating that the
+effect layer has exactly the same property, because most of it is arithmetic
+whose only output is a pixel.
+
+1. **The billboard basis carried a scale factor of the camera distance in
+   metres.** `billboardX.copy(axis).multiplyScalar(towards.dot(axis))` mutates
+   `billboardX` — it is left holding `axis × (towards·axis)` rather than the
+   unit axis, and `towards` is `cameraPos − position`, unnormalised. Tracers
+   rendered as amber bars fanning across the entire frame, and the colour-budget
+   meter measured them at **2.65%** — most of the 3% budget spent on five
+   tracers. After the fix the same five read 0.00%. This one is now
+   `render/billboard.ts` with `billboard.test.ts` asserting the basis is
+   orthonormal across four orders of magnitude of camera distance, which is two
+   lines and would have caught it before a browser ever ran.
+2. **A billboard centred on a surface is half INSIDE that surface.** The burst
+   and the dust were offset 2 cm along the normal, which is right for a decal
+   lying flat and nowhere near enough for a 90 cm camera-facing quad: most of
+   each one z-failed and the effects were invisible while their pools reported
+   them live. They are now held clear by their own radius, which matters most
+   for the dust, since a fixed offset that clears the surface at spawn is buried
+   by the time the cloud has quadrupled.
+3. **Negative alpha wrapped to 255 in a `Uint8Array`.** The chip texture's edge
+   window used the unragged radius, which is 1.41 at a corner, so `(1 - r) * 4`
+   was −1.6 and `Math.round` wrote −408 into an unsigned array. The corners of
+   every decal came out fully opaque — the exact hard-edged square the line was
+   written to remove, only brighter.
+4. **Texel centres never reach a texture's edge.** `(y + 0.5) / H` runs from
+   `0.5/H` to `1 − 0.5/H`, so a cross-section falloff of `1 − v²` leaves the
+   outer rows at 23% alpha on the beam and 41% on the spark — a hard-edged
+   rectangle around every tracer and every piece of debris. Anything additive
+   has to reach zero at its own boundary or it is drawing its own geometry.
+   `nothing has a hard edge` in `effects.test.ts` checks all four textures.
+
+The fourth is the interesting one, because it is a pure function with no engine
+involved and was caught by a unit test the moment one existed. The first three
+needed a frame. That ratio — one in four catchable without a browser — is worth
+knowing when estimating a rendering task.
+
+### 23.4 Two feel numbers that were wearing disguises
+
+CLAUDE.md: "a multiplier bolted onto a config value to make its units work —
+that is a hardcoded feel number wearing a disguise. Give the config number
+honest units instead." Two turned up here.
+
+- `flashScale` was a multiplier on a 0.52 m quad. It is `flashMetres` now.
+- The first-person flash was `flashScale × 0.55`, a bare literal in the render
+  loop. It is `flashLocalMetres`, and it is a separate number rather than a
+  fraction because the two flashes are at wildly different distances from the
+  eye — what matters is the angle each subtends, and only an explicit size
+  controls that. At the old value the flash covered roughly 60° of the screen:
+  every shot whited out the impact it had just caused, so all the work at the
+  far end of the round was invisible for its first 75 ms.
