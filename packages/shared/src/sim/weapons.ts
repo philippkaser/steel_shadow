@@ -545,6 +545,20 @@ export function stepWeapon(
     }
 
     case FireMode.Beam: {
+      // The amp only winds up when there is something in the magazine to
+      // discharge. Reloading, venting and raising are already handled — the
+      // `isBusy` branch above returns before this switch and zeroes the charge
+      // on the way past, which is the stronger behaviour and the right place
+      // for it.
+      //
+      // An empty magazine was not handled anywhere, and it did not merely cost
+      // nothing — it left the weapon lying. The charge climbed to
+      // `chargeTicks`, clamped, and STAYED pegged for as long as the trigger
+      // was down, so the orb sat at full brightness in front of the player's
+      // face and the HUD showed a fully wound amp on a gun that could do
+      // nothing at all. It was also the only dry trigger in the game that
+      // neither clicked nor started a reload, because with `wantsFire` false
+      // this branch never reached the empty-magazine path below.
       if (s.beamActive) {
         wantsFire = true;
         // Exactly one sample per tick. The beam is continuous, so "rate of
@@ -552,24 +566,28 @@ export function stepWeapon(
         // long it lasts, and that is a far more honest knob for a death ray
         // than an rpm nobody could hear.
         allowance = 1;
-      } else if (held) {
+      } else if (held && s.ammoMag > 0) {
         s.charge++;
         if (s.charge >= cfg.beam.chargeTicks) {
           s.charge = cfg.beam.chargeTicks;
-          if (s.ammoMag > 0) {
-            s.beamActive = true;
-            result.beamStarted = true;
-            wantsFire = true;
-            allowance = 1;
-          }
+          s.beamActive = true;
+          result.beamStarted = true;
+          wantsFire = true;
+          allowance = 1;
         }
-      } else if (s.charge > 0) {
-        // Releasing bleeds the charge away faster than holding built it, so
-        // feathering the trigger buys nothing. This is the entire cost of the
-        // weapon's accuracy: it has no cone at all, and it makes you announce
-        // yourself for three quarters of a second first.
-        s.charge -= cfg.beam.dischargePerTick;
-        if (s.charge < 0) s.charge = 0;
+      } else {
+        if (s.charge > 0) {
+          // Releasing bleeds the charge away faster than holding built it, so
+          // feathering the trigger buys nothing. This is the entire cost of the
+          // weapon's accuracy: it has no cone at all, and it makes you announce
+          // yourself for three quarters of a second first.
+          s.charge -= cfg.beam.dischargePerTick;
+          if (s.charge < 0) s.charge = 0;
+        }
+        // A dry amp with the trigger down is a dry trigger, and gets the click
+        // and the auto-reload every other weapon gets. Nothing reaches here
+        // while the weapon is busy, so the vent still swallows the press.
+        if (held && s.ammoMag === 0) wantsFire = true;
       }
       break;
     }
