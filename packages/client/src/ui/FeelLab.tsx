@@ -476,6 +476,11 @@ export function FeelLab({ raidHttpUrl }: FeelLabProps) {
         beamMuzzleMetres: slider(feel.view.beamMuzzleMetres, 0, 2.5, 0.02, (v) => {
           feel.view.beamMuzzleMetres = v;
         }),
+        /* How far down the beam the column starts. At 0 the quad begins inside
+           the gun and you can see the join; the emitter flare covers the gap. */
+        beamStartMetres: slider(feel.view.beamStartMetres, 0, 1, 0.01, (v) => {
+          feel.view.beamStartMetres = v;
+        }),
         beamMuzzlePulse: slider(feel.view.beamMuzzlePulse, 0, 0.8, 0.01, (v) => {
           feel.view.beamMuzzlePulse = v;
         }),
@@ -502,8 +507,30 @@ export function FeelLab({ raidHttpUrl }: FeelLabProps) {
         beamHoldSeconds: slider(feel.view.beamHoldSeconds, 0.04, 0.5, 0.01, (v) => {
           feel.view.beamHoldSeconds = v;
         }),
-        chargeMetres: slider(feel.view.chargeMetres, 0.05, 1.5, 0.01, (v) => {
+        /* The wind-up. A core that is small and bright, a ring that CLOSES IN,
+           and filaments running inward at a rate that climbs with the charge —
+           see `chargeRingMetres` in feel/config.ts for why one growing blob
+           could not read as an amp filling. */
+        chargeMetres: slider(feel.view.chargeMetres, 0.02, 1.5, 0.01, (v) => {
           feel.view.chargeMetres = v;
+        }),
+        chargeRingMetres: slider(feel.view.chargeRingMetres, 0, 4, 0.05, (v) => {
+          feel.view.chargeRingMetres = v;
+        }),
+        chargeRingWidth: slider(feel.view.chargeRingWidth, 0, 1, 0.01, (v) => {
+          feel.view.chargeRingWidth = v;
+        }),
+        chargeSpinHz: slider(feel.view.chargeSpinHz, 0, 4, 0.05, (v) => {
+          feel.view.chargeSpinHz = v;
+        }),
+        chargeArcPeak: slider(feel.view.chargeArcPeak, 0, 80, 1, (v) => {
+          feel.view.chargeArcPeak = v;
+        }),
+        chargeFlicker: slider(feel.view.chargeFlicker, 0, 1, 0.01, (v) => {
+          feel.view.chargeFlicker = v;
+        }),
+        chargeFlickerHz: slider(feel.view.chargeFlickerHz, 1, 40, 0.5, (v) => {
+          feel.view.chargeFlickerHz = v;
         }),
         chargeFovDeg: slider(feel.view.chargeFovDeg, 0, 20, 0.5, (v) => {
           feel.view.chargeFovDeg = v;

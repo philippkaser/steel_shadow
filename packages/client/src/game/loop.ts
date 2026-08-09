@@ -477,20 +477,18 @@ export class GameClient {
       // buries the impacts everyone ELSE is making. Every third tick still
       // reads as a continuous shower at the point of contact.
       const beaming = cfg.fireMode === FireMode.Beam;
+      const ix = shot.originX + shot.dirX * t;
+      const iy = shot.originY + shot.dirY * t;
+      const iz = shot.originZ + shot.dirZ * t;
+      const material = worldHit.id === 0 ? IMPACT_MATERIAL.Concrete : IMPACT_MATERIAL.Metal;
       if (!beaming || shot.shotIndex % BEAM_IMPACT_EVERY === 0) {
-        const ix = shot.originX + shot.dirX * t;
-        const iy = shot.originY + shot.dirY * t;
-        const iz = shot.originZ + shot.dirZ * t;
-        this.spawnImpact(
-          ix,
-          iy,
-          iz,
-          worldHit.nx,
-          worldHit.ny,
-          worldHit.nz,
-          worldHit.id === 0 ? IMPACT_MATERIAL.Concrete : IMPACT_MATERIAL.Metal,
-          beaming,
-        );
+        this.spawnImpact(ix, iy, iz, worldHit.nx, worldHit.ny, worldHit.nz, material, beaming);
+      } else if (beaming) {
+        // The MARK every tick even when the event is throttled. Throttling both
+        // gives a beam a dotted line of craters; what a cut looks like is an
+        // unbroken trail of char, and a mark is a matrix and an alpha rather
+        // than a burst plus twelve pieces of debris plus a cloud.
+        this.spawnMark(ix, iy, iz, worldHit.nx, worldHit.ny, worldHit.nz, material);
       }
     }
   }
@@ -519,6 +517,41 @@ export class GameClient {
     material: number,
     burn: boolean,
   ): void {
+    const placed = this.placeDecal(x, y, z, nx, ny, nz, material, burn);
+    effects.impact(x, y, z, nx, ny, nz, material, burn, placed ? decalPlacement : null);
+  }
+
+  /**
+   * The residue without the event — a beam cutting, between arrival throttles.
+   *
+   * See `Effects.mark`. Shares `placeDecal` with the full impact for the same
+   * reason both shot paths do: "where does the mark go" is one question.
+   */
+  private spawnMark(
+    x: number,
+    y: number,
+    z: number,
+    nx: number,
+    ny: number,
+    nz: number,
+    material: number,
+  ): void {
+    if (this.placeDecal(x, y, z, nx, ny, nz, material, true)) {
+      effects.mark(true, material, decalPlacement);
+    }
+  }
+
+  /** Fill `decalPlacement`, or return false if there is nowhere to put a mark. */
+  private placeDecal(
+    x: number,
+    y: number,
+    z: number,
+    nx: number,
+    ny: number,
+    nz: number,
+    material: number,
+    burn: boolean,
+  ): boolean {
     let placed = false;
     if (material !== IMPACT_MATERIAL.Flesh) {
       const half =
@@ -547,7 +580,7 @@ export class GameClient {
           );
       }
     }
-    effects.impact(x, y, z, nx, ny, nz, material, burn, placed ? decalPlacement : null);
+    return placed;
   }
 
   /**

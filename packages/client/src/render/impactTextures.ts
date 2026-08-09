@@ -394,6 +394,48 @@ export function makeScorchTexture(): DataTexture {
   return makeTexture(data, SCORCH_SIZE, SCORCH_SIZE);
 }
 
+const RING_SIZE = 64;
+
+/**
+ * An expanding ring — a shockwave, and a charge closing in.
+ *
+ * One texture for two effects that are the same shape run in opposite
+ * directions: an explosion's front widens and thins, and an amp's intake
+ * narrows and brightens. Both want a thin bright annulus with nothing inside it
+ * and nothing outside it, which is a thing neither the puff (solid) nor the
+ * chip (rimmed but opaque in the middle) can draw.
+ *
+ * Deliberately blank in the CENTRE. A shockwave with a filled middle is a
+ * flash, and the frame already has a flash — the ring's whole job is to give
+ * the eye an edge to track outward, which is what makes an explosion read as
+ * having a size rather than as a bright moment.
+ */
+export function makeRingTexture(): DataTexture {
+  const data = new Uint8Array(RING_SIZE * RING_SIZE * 4);
+  const core = hexToRgb(ACCENT.muzzleCore);
+  const body = hexToRgb(ACCENT.tracer);
+  for (let y = 0; y < RING_SIZE; y++) {
+    for (let x = 0; x < RING_SIZE; x++) {
+      const dx = (x + 0.5) / RING_SIZE - 0.5;
+      const dy = (y + 0.5) / RING_SIZE - 0.5;
+      const rBase = Math.sqrt(dx * dx + dy * dy) * 2.2;
+      // The ring sits at 82% of the usable radius, leaving the margin of empty
+      // texels every radial shape in this file needs — see `makeChipTexture`.
+      const ring = Math.exp(-((rBase - 0.82) * (rBase - 0.82)) / 0.004);
+      // Ragged, so an expanding front is a front and not a hoop.
+      const grain = 0.62 + noise(x >> 1, y >> 1, 0x7f21) * 0.38;
+      const alpha = clamp01(ring * grain) * clamp01((1 - rBase) * 5);
+      const hot = clamp01(ring);
+      const o = (y * RING_SIZE + x) * 4;
+      for (let c = 0; c < 3; c++) {
+        data[o + c] = Math.round((body[c]! + (core[c]! - body[c]!) * hot) * 255);
+      }
+      data[o + 3] = Math.round(alpha * 255);
+    }
+  }
+  return makeTexture(data, RING_SIZE, RING_SIZE);
+}
+
 const SPARK_W = 16;
 const SPARK_H = 6;
 

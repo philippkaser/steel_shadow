@@ -493,6 +493,17 @@ export interface ViewFeel {
   beamMuzzleMetres: number;
   beamMuzzlePulse: number;
   /**
+   * How far down the beam the COLUMN starts, metres.
+   *
+   * The column is a quad and a quad has to begin somewhere. Beginning it at the
+   * muzzle means beginning it inside the viewmodel, which is what "the laser is
+   * attached to the muzzle" is describing — you can see the join, and the join
+   * is a rectangle. Starting it clear of the barrel and letting the emitter
+   * flare cover the gap is the same trick `tracerStartMetres` already plays for
+   * exactly the same reason.
+   */
+  beamStartMetres: number;
+  /**
    * The arcs — the discharge's particles. `docs/architecture.md` §23.
    *
    * Rate, life, length and width in honest units: arcs per second from each
@@ -528,6 +539,27 @@ export interface ViewFeel {
    * the ARC-90's amp half a metre behind its own barrel.
    */
   chargeMetres: number;
+  /**
+   * The wind-up, as three things rather than one growing blob.
+   *
+   * One quad scaled by `amount²` was what the charge was, and it reads as a
+   * light being turned up — which is the opposite of the intended claim. What
+   * an amp filling looks like is energy arriving from somewhere: a ring
+   * CLOSING IN (`chargeRingMetres`, its radius at zero charge, contracting to
+   * nothing at full), filaments running inward at a rate that climbs with the
+   * charge (`chargeArcPeak`, arcs per second at full), and a core that is small
+   * and very bright rather than large and soft.
+   *
+   * `chargeSpinHz` turns the ring. A ring that only shrinks reads as a decal
+   * being scaled; one that also rotates reads as a mechanism.
+   */
+  chargeRingMetres: number;
+  chargeRingWidth: number;
+  chargeSpinHz: number;
+  chargeArcPeak: number;
+  /** How hard the orb flickers, and how fast, at full charge. */
+  chargeFlicker: number;
+  chargeFlickerHz: number;
   /**
    * How much the charge pulls the FOV IN, degrees, at full charge.
    *
@@ -854,6 +886,7 @@ function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
     beamContactHz: 11,
     beamMuzzleMetres: 0.62,
     beamMuzzlePulse: 0.3,
+    beamStartMetres: 0.22,
     beamArcHz: 34,
     beamArcSeconds: 0.09,
     beamArcMetres: 0.6,
@@ -864,7 +897,13 @@ function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
     burnSmokeMult: 1.7,
     burnSmokeSecondsMult: 1.6,
     burnDecalMult: 1.9,
-    chargeMetres: 0.42,
+    chargeMetres: 0.3,
+    chargeRingMetres: 1.1,
+    chargeRingWidth: 0.55,
+    chargeSpinHz: 0.7,
+    chargeArcPeak: 30,
+    chargeFlicker: 0.28,
+    chargeFlickerHz: 17,
     chargeFovDeg: 7,
     chargeTrauma: 0.28,
     // The decal outlives the event by an order of magnitude, which is the

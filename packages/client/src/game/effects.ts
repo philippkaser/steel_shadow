@@ -292,6 +292,15 @@ export interface Beam {
 export interface Charge {
   /** 0..1. Zero means nothing is charging. */
   amount: number;
+  /**
+   * Seconds since this wind-up started.
+   *
+   * A CLOCK, not the charge fraction, because the ring's spin and the core's
+   * flicker are rates rather than positions — driving either off `amount` would
+   * make them stop the instant the charge plateaued, which is exactly when the
+   * player is waiting hardest for something to be happening.
+   */
+  age: number;
   /** World-space muzzle position and direction, refreshed each frame. */
   x: number;
   y: number;
@@ -432,6 +441,7 @@ export class Effects {
   /** The local player's amp, winding up. See `Charge`. */
   readonly charge: Charge = {
     amount: 0,
+    age: 0,
     x: 0,
     y: 0,
     z: 0,
@@ -488,6 +498,8 @@ export class Effects {
 
   /** Carried remainder of the arc emission interval. See `emitBeamArcs`. */
   private arcClock = 0;
+  /** The same, for the wind-up, whose rate rises with the charge. */
+  private chargeArcCredit = 0;
 
   private take<T extends { active: boolean; life: number }>(pool: T[]): T {
     let oldest = pool[0]!;
@@ -732,6 +744,50 @@ export class Effects {
   }
 
   /**
+   * A mark, and nothing else.
+   *
+   * The residue without the event. `impact()` is a burst, twelve pieces of
+   * debris, a dust cloud and a mark, which is right for a round ARRIVING and
+   * wrong thirty times a second for a beam that is already there — it empties
+   * every pool in the game and buries everyone else's rounds. But throttling
+   * the whole event also throttles the mark, and the mark is the one part that
+   * should be continuous: a beam CUTS, and what a cut looks like is an
+   * unbroken trail of char rather than a dotted line of craters.
+   *
+   * So the event runs on its throttle and the mark runs every tick.
+   */
+  mark(burn: boolean, material: number, decal: DecalPlacement): void {
+    const i = this.take(this.impacts);
+    i.active = true;
+    // The event fields still have to be filled: this record shares a pool with
+    // full impacts, and a half-initialised one is a burst at the last impact's
+    // position waiting for someone to read it.
+    i.x = 0;
+    i.y = 0;
+    i.z = 0;
+    i.nx = decal.nx;
+    i.ny = decal.ny;
+    i.nz = decal.nz;
+    i.material = material;
+    i.burn = burn;
+    i.life = 1;
+    i.decayPerSec = 1 / Math.max(0.001, feel.view.impactSeconds);
+    i.hasDecal = true;
+    i.owner = decal.owner;
+    i.dx = decal.x;
+    i.dy = decal.y;
+    i.dz = decal.z;
+    i.dnx = decal.nx;
+    i.dny = decal.ny;
+    i.dnz = decal.nz;
+    i.dtx = decal.tx;
+    i.dty = decal.ty;
+    i.dtz = decal.tz;
+    i.halfU = decal.halfU;
+    i.halfV = decal.halfV;
+  }
+
+  /**
    * A handful of arcs snapping out of a point, into the hemisphere around `n`.
    *
    * Shares `debrisSeed` with the impact debris rather than keeping its own, for
@@ -748,6 +804,16 @@ export class Effects {
     nz: number,
     count: number,
     local: boolean,
+    /**
+     * Run the filament INWARD — it starts out at arm's length and points back
+     * at the origin.
+     *
+     * The whole of what makes a wind-up read as a wind-up. A discharge throws
+     * current away from itself; an amp filling pulls it in, and the direction
+     * is the only thing that says which of the two is happening. Same pool,
+     * same particle, one flag.
+     */
+    inward = false,
   ): void {
     const v = feel.view;
     for (let k = 0; k < count; k++) {
@@ -777,17 +843,24 @@ export class Effects {
       const bz = nx * ty - ny * tx;
       const ct = Math.cos(theta) * sinPhi;
       const st = Math.sin(theta) * sinPhi;
+      const dx = nx * cosPhi + tx * ct + bx * st;
+      const dy = ny * cosPhi + ty * ct + by * st;
+      const dz = nz * cosPhi + tz * ct + bz * st;
+      const length = v.beamArcMetres * (0.5 + u3);
       a.active = true;
       a.x = x;
       a.y = y;
       a.z = z;
-      a.ox = 0;
-      a.oy = 0;
-      a.oz = 0;
-      a.dirX = nx * cosPhi + tx * ct + bx * st;
-      a.dirY = ny * cosPhi + ty * ct + by * st;
-      a.dirZ = nz * cosPhi + tz * ct + bz * st;
-      a.length = v.beamArcMetres * (0.5 + u3);
+      // Inward: start a filament's length out and point back. The far end is
+      // where it appears and the origin is where it lands, which is the shape
+      // of something being drawn in rather than thrown off.
+      a.ox = inward ? dx * length : 0;
+      a.oy = inward ? dy * length : 0;
+      a.oz = inward ? dz * length : 0;
+      a.dirX = inward ? -dx : dx;
+      a.dirY = inward ? -dy : dy;
+      a.dirZ = inward ? -dz : dz;
+      a.length = length;
       a.width = v.beamArcWidthMetres;
       a.life = 1;
       a.decayPerSec = 1 / Math.max(0.001, v.beamArcSeconds * (0.6 + u1 * 0.8));
@@ -907,11 +980,28 @@ export class Effects {
           false,
         );
       }
-      // The wind-up. Sparser and shorter than the discharge, and it stops the
-      // instant the beam catches — by then the beam's own arcs have taken over.
+      // The wind-up, and it runs INWARD — see `arcBurst`. It stops the instant
+      // the beam catches, by which point the beam's own arcs have taken over.
+      //
+      // The rate rises with the charge rather than being flat: a wind-up that
+      // looks the same at 10% as at 90% has thrown away the only three quarters
+      // of a second the weapon has to build anything. Rounded through a carried
+      // remainder like everything else here, so it does not quantise to
+      // "one arc or none" at low charge.
       if (charging && !any) {
         const c = this.charge;
-        this.arcBurst(c.x, c.y, c.z, -c.dirX, -c.dirY, -c.dirZ, 1, true);
+        // Times the PERIOD. This loop body is one arc-clock tick, not one
+        // second, so a bare `peak` here is `peak × beamArcHz` arcs a second —
+        // 1020 of them at the shipped numbers, which is a firework rather than
+        // an amp filling. A rate multiplied by the wrong time base is the
+        // oldest bug in this file and it has now appeared three times.
+        this.chargeArcCredit += c.amount * c.amount * feel.view.chargeArcPeak * period;
+        while (this.chargeArcCredit >= 1) {
+          this.chargeArcCredit -= 1;
+          // The hemisphere faces FORWARD, so the intake sweeps the space in
+          // front of the barrel rather than the shooter's own chest.
+          this.arcBurst(c.x, c.y, c.z, c.dirX, c.dirY, c.dirZ, 1, true, true);
+        }
       }
     }
   }
@@ -1007,6 +1097,10 @@ export class Effects {
       b.age += dt;
       if (b.life <= 0) b.active = false;
     }
+    // The wind-up's own clock. Advanced here rather than by the loop so it is
+    // stepped by whatever steps the effects — a test, or the feel lab.
+    if (this.charge.amount > 0.001) this.charge.age += dt;
+    else this.charge.age = 0;
     this.emitBeamArcs(dt);
     for (let i = 0; i < this.damageMarks.length; i++) {
       const m = this.damageMarks[i]!;
@@ -1030,7 +1124,9 @@ export class Effects {
     for (const a of this.arcs) a.active = false;
     for (const m of this.damageMarks) m.active = false;
     this.arcClock = 0;
+    this.chargeArcCredit = 0;
     this.charge.amount = 0;
+    this.charge.age = 0;
     this.hitmarker = 0;
     this.killmarker = 0;
     this.hurtFlash = 0;

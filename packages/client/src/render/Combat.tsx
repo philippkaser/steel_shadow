@@ -57,6 +57,7 @@ import {
   makeArcTexture,
   makeChipTexture,
   makePuffTexture,
+  makeRingTexture,
   makeScorchTexture,
   makeSparkTexture,
   makeDischargeTexture,
@@ -91,6 +92,7 @@ export function Combat() {
   const beamMuzzles = useRef<InstancedMesh>(null);
   const arcs = useRef<InstancedMesh>(null);
   const charge = useRef<InstancedMesh>(null);
+  const chargeRings = useRef<InstancedMesh>(null);
   useCombatFrame({
     flashes,
     tracers,
@@ -106,6 +108,7 @@ export function Combat() {
     beamMuzzles,
     arcs,
     charge,
+    chargeRings,
   });
 
   // One upload each, disposed with the component. Not module constants: a
@@ -121,6 +124,7 @@ export function Combat() {
       discharge: makeDischargeTexture(),
       spark: makeSparkTexture(),
       arc: makeArcTexture(),
+      ring: makeRingTexture(),
     }),
     [],
   );
@@ -168,6 +172,7 @@ export function Combat() {
     // which is what makes it affordable to throw 52 of them a second.
     arcs.current?.layers.set(ACCENT_LAYER);
     charge.current?.layers.set(ACCENT_LAYER);
+    chargeRings.current?.layers.set(ACCENT_LAYER);
 
     // Per-instance opacity, so `life` can drive the fade directly. Without it
     // the only per-instance channel is the matrix, and "fading" has to be
@@ -187,6 +192,7 @@ export function Combat() {
       beamMuzzles,
       arcs,
       charge,
+      chargeRings,
     ]) {
       if (ref.current !== null) enableInstanceAlpha(ref.current);
     }
@@ -414,6 +420,23 @@ export function Combat() {
         <planeGeometry args={[1, 1]} />
         <meshBasicMaterial
           map={textures.arc}
+          transparent
+          blending={AdditiveBlending}
+          depthWrite={false}
+          toneMapped={false}
+        />
+      </instancedMesh>
+
+      {/* The intake ring: the wind-up's other half. It CLOSES IN rather than
+          growing, so the last frame before the discharge is the ring arriving
+          at the core, and it spins while it does — a ring that only shrinks
+          reads as a decal being scaled rather than as a mechanism. The same
+          texture draws an explosion's shockwave, which is the same shape run
+          the other way. */}
+      <instancedMesh ref={chargeRings} args={[undefined, undefined, 1]} frustumCulled={false}>
+        <planeGeometry args={[1, 1]} />
+        <meshBasicMaterial
+          map={textures.ring}
           transparent
           blending={AdditiveBlending}
           depthWrite={false}

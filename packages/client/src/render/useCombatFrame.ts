@@ -40,6 +40,9 @@ const decalN = new Vector3();
 const decalU = new Vector3();
 const decalV = new Vector3();
 const ownerQuat = new Quaternion();
+/** Rolls a billboarded quad about its own facing — the charge ring spinning. */
+const spinRoll = new Quaternion();
+const unitZ = new Vector3(0, 0, 1);
 
 /** Distance the flash sits in front of the muzzle so it does not z-fight it. */
 const FLASH_OFFSET = 0.12;
@@ -68,6 +71,7 @@ export interface CombatMeshes {
   beamMuzzles: RefObject<InstancedMesh | null>;
   arcs: RefObject<InstancedMesh | null>;
   charge: RefObject<InstancedMesh | null>;
+  chargeRings: RefObject<InstancedMesh | null>;
 }
 
 export function useCombatFrame(meshes: CombatMeshes): void {
@@ -86,11 +90,12 @@ export function useCombatFrame(meshes: CombatMeshes): void {
     const beamMuzzleMesh = meshes.beamMuzzles.current;
     const arcMesh = meshes.arcs.current;
     const chargeMesh = meshes.charge.current;
+    const chargeRingMesh = meshes.chargeRings.current;
     if (flashMesh === null || tracerMesh === null || impactMesh === null) return;
     if (burstMesh === null || debrisMesh === null || bloodMesh === null || dustMesh === null) return;
     if (beamCoreMesh === null || beamGlowMesh === null || chargeMesh === null) return;
     if (beamHitMesh === null || beamMuzzleMesh === null) return;
-    if (scorchMesh === null || arcMesh === null) return;
+    if (scorchMesh === null || arcMesh === null || chargeRingMesh === null) return;
 
     camera.getWorldPosition(cameraPos);
     const local = gameState.local;
@@ -380,7 +385,15 @@ export function useCombatFrame(meshes: CombatMeshes): void {
       }
       if (length <= 0.01) continue;
 
-      const mid = length * 0.5;
+      // `origin` is the EMITTER — the viewmodel muzzle for your own beam. The
+      // column starts clear of it: a quad that begins inside the gun shows its
+      // own rectangular end welded to the barrel, and the emitter flare is what
+      // covers the gap. Proportional on a short shot for the same reason
+      // `tracerStartMetres` is — against a wall one metre away a fixed standoff
+      // would be most of the beam.
+      const start = Math.min(feel.view.beamStartMetres, length * 0.35);
+      const drawn = length - start;
+      const mid = start + drawn * 0.5;
       position.copy(origin).addScaledVector(forward, mid);
       toCamera.subVectors(cameraPos, position);
       cylindricalBillboard(forward, toCamera, quaternion);
@@ -416,11 +429,11 @@ export function useCombatFrame(meshes: CombatMeshes): void {
       // handles. Recorded because it is the obvious fix and it is the wrong one.
       const glow = feel.view.beamGlowMetres * flareWidth * narrow;
       const core = feel.view.beamCoreMetres * flareWidth * narrow;
-      matrix.compose(position, quaternion, scale.set(length, glow, 1));
+      matrix.compose(position, quaternion, scale.set(drawn, glow, 1));
       beamGlowMesh.setMatrixAt(bm, matrix);
       writeAlpha(beamGlowMesh, bm, 0.55);
 
-      matrix.compose(position, quaternion, scale.set(length, core, 1));
+      matrix.compose(position, quaternion, scale.set(drawn, core, 1));
       beamCoreMesh.setMatrixAt(bm, matrix);
       writeAlpha(beamCoreMesh, bm, 1);
 
@@ -514,13 +527,46 @@ export function useCombatFrame(meshes: CombatMeshes): void {
       // half a metre BEHIND its own barrel.
       position.copy(muzzle);
       quaternion.setFromRotationMatrix(matrix.lookAt(position, cameraPos, up));
-      const s = feel.view.chargeMetres * ch.amount * ch.amount;
+      // Small and very bright, flickering harder as it fills. A big soft blob
+      // scaled by `amount²` was what this used to be, and a big soft blob
+      // getting bigger reads as a lamp being turned up — which is the opposite
+      // of the claim. The intake is what carries the wind-up: the ring below
+      // and the inward filaments in `emitBeamArcs`.
+      const flicker =
+        1 +
+        feel.view.chargeFlicker *
+          ch.amount *
+          Math.sin(ch.age * feel.view.chargeFlickerHz * Math.PI * 2);
+      const s = feel.view.chargeMetres * ch.amount * ch.amount * flicker;
       matrix.compose(position, quaternion, scale.set(s, s, s));
       chargeMesh.setMatrixAt(0, matrix);
       writeAlpha(chargeMesh, 0, Math.min(1, ch.amount * 1.4));
       park(chargeMesh, 1);
+
+      // The ring CLOSES IN. Its radius runs from `chargeRingMetres` at zero to
+      // nothing at full, so the last frame before the discharge is the ring
+      // arriving at the core — which is the beat the shot lands on. It spins
+      // too, because a ring that only shrinks reads as a decal being scaled.
+      const t = 1 - ch.amount;
+      const ringSize = feel.view.chargeRingMetres * t * t + s;
+      quaternion.setFromRotationMatrix(matrix.lookAt(position, cameraPos, up));
+      spinRoll.setFromAxisAngle(
+        unitZ,
+        ch.age * feel.view.chargeSpinHz * Math.PI * 2,
+      );
+      quaternion.multiply(spinRoll);
+      matrix.compose(
+        position,
+        quaternion,
+        scale.set(ringSize, ringSize, ringSize),
+      );
+      chargeRingMesh.setMatrixAt(0, matrix);
+      // Brightest as it arrives, so the wind-up ACCELERATES visually.
+      writeAlpha(chargeRingMesh, 0, feel.view.chargeRingWidth * ch.amount);
+      park(chargeRingMesh, 1);
     } else {
       park(chargeMesh, 0);
+      park(chargeRingMesh, 0);
     }
 
     void local;
