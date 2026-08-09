@@ -495,13 +495,24 @@ const VIEWMODEL_POSE_DEFAULTS = {
   // the pistol overrides this.
   restZ: -0.32,
   lengthMetres: 0.22,
-  // +90, and this was WRONG at -90 from M1 until the models were first looked
-  // at on screen. Every supplied glb runs its long axis along +X with the
-  // muzzle at +X, so facing it down the camera's −Z takes a +90° turn about Y;
-  // −90 pointed every weapon in the game back at its owner. Nothing caught it
-  // because a viewmodel is a picture, and the only test for a picture is
-  // looking at one.
-  yawDeg: 90,
+  /**
+   * How the model is turned to face down the camera's forward axis.
+   *
+   * All five supplied models share one authoring convention — muzzle at −X,
+   * grip and stock at +X — which was established by rasterising each glb to a
+   * side view and looking at it, not inferred. A yaw of −90° about Y maps −X
+   * onto −Z, and −Z is where the camera is looking. So this is the convention
+   * and none of the five overrides it; an override in a weapon's config means
+   * "this model was authored differently", which is the only thing it should
+   * ever mean.
+   *
+   * It was briefly +90, changed on the strength of a 640×360 screenshot, and
+   * the guns pointed back at their owner until a person looked at one and said
+   * so. Recorded because the lesson generalises: a viewmodel is a picture, the
+   * only test for a picture is looking at one, and a thumbnail is not looking
+   * at one.
+   */
+  yawDeg: -90,
   pitchDeg: 0,
   rollDeg: 0,
   swayPerRadPerSec: 0.018,
