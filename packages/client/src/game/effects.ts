@@ -34,6 +34,8 @@ export const MAX_DAMAGE_MARKS = 8;
 export const MAX_BURSTS = 24;
 export const MAX_DEBRIS = 192;
 export const MAX_DUST = 48;
+/** One live beam per player in a raid, and no more — see `Beam`. */
+export const MAX_BEAMS = 8;
 
 export interface MuzzleFlash {
   active: boolean;
@@ -148,6 +150,64 @@ export interface Dust {
   size: number;
 }
 
+/**
+ * A live discharge beam, one per shooter.
+ *
+ * ── Why this is a LEVEL and not a stream of events ───────────────────────────
+ *
+ * Every other thing in this file is an event with a decay: it is spawned, it
+ * fades, it dies. A beam is not — it is a continuous thing that exists for two
+ * and a half seconds, and modelling it as 75 overlapping tracers would be 75
+ * accent-coloured quads in flight at once (the colour budget says no, loudly)
+ * and would flicker wherever a tick was dropped.
+ *
+ * So a beam is keyed on the SHOOTER and refreshed rather than spawned: each
+ * arriving sample updates the endpoint and pushes the expiry out by a few
+ * ticks. A missing snapshot shortens it by nothing visible; the trigger being
+ * released ends it after the grace, which is the same instant the last sample
+ * would have arrived anyway.
+ *
+ * `life` here is a REFRESH countdown in seconds, not a fade. The beam is at
+ * full brightness for the whole of its existence — an energy weapon that dims
+ * between ticks is an energy weapon with a frame-rate problem.
+ */
+export interface Beam {
+  active: boolean;
+  /** Entity id of the shooter. 0 is the local player's own beam. */
+  shooter: number;
+  x: number;
+  y: number;
+  z: number;
+  dirX: number;
+  dirY: number;
+  dirZ: number;
+  /** Metres from muzzle to whatever stopped it. */
+  distance: number;
+  /** Seconds until this beam is considered over. Refreshed by every sample. */
+  life: number;
+  /** Seconds since it caught, for the flare-on at the start. */
+  age: number;
+}
+
+/**
+ * The amp winding up: a point of light at the muzzle that grows with charge.
+ *
+ * Local only. A remote player's charge is not replicated — it is 22 ticks of a
+ * state nobody else can act on, and the thing that DOES need to be legible to
+ * an enemy is the discharge itself, which is unmissable.
+ */
+export interface Charge {
+  /** 0..1. Zero means nothing is charging. */
+  amount: number;
+  /** World-space muzzle position and direction, refreshed each frame. */
+  x: number;
+  y: number;
+  z: number;
+  dirX: number;
+  dirY: number;
+  dirZ: number;
+}
+
 /** A directional damage mark on the HUD. */
 export interface DamageMark {
   active: boolean;
@@ -201,6 +261,22 @@ function makeDust(): Dust {
   return { active: false, x: 0, y: 0, z: 0, nx: 0, ny: 1, nz: 0, life: 0, decayPerSec: 1, size: 1 };
 }
 
+function makeBeam(): Beam {
+  return {
+    active: false,
+    shooter: -1,
+    x: 0,
+    y: 0,
+    z: 0,
+    dirX: 0,
+    dirY: 0,
+    dirZ: -1,
+    distance: 0,
+    life: 0,
+    age: 0,
+  };
+}
+
 function makeImpact(): Impact {
   return {
     active: false,
@@ -223,6 +299,17 @@ export class Effects {
   readonly bursts: Burst[] = Array.from({ length: MAX_BURSTS }, makeBurst);
   readonly debris: Debris[] = Array.from({ length: MAX_DEBRIS }, makeDebris);
   readonly dust: Dust[] = Array.from({ length: MAX_DUST }, makeDust);
+  readonly beams: Beam[] = Array.from({ length: MAX_BEAMS }, makeBeam);
+  /** The local player's amp, winding up. See `Charge`. */
+  readonly charge: Charge = {
+    amount: 0,
+    x: 0,
+    y: 0,
+    z: 0,
+    dirX: 0,
+    dirY: 0,
+    dirZ: -1,
+  };
   readonly damageMarks: DamageMark[] = Array.from({ length: MAX_DAMAGE_MARKS }, () => ({
     active: false,
     dirYaw: 0,
@@ -463,6 +550,58 @@ export class Effects {
     }
   }
 
+  /**
+   * One sample of a discharge beam has arrived. Refresh, don't spawn.
+   *
+   * Keyed on the shooter, so a beam is a single object for its whole life
+   * however many ticks feed it — see `Beam` for why that is not the same shape
+   * as everything else in this file.
+   */
+  beam(
+    shooter: number,
+    x: number,
+    y: number,
+    z: number,
+    dirX: number,
+    dirY: number,
+    dirZ: number,
+    distance: number,
+  ): void {
+    let b: Beam | null = null;
+    for (let i = 0; i < this.beams.length; i++) {
+      const candidate = this.beams[i]!;
+      if (candidate.active && candidate.shooter === shooter) {
+        b = candidate;
+        break;
+      }
+    }
+    if (b === null) {
+      b = this.take(this.beams);
+      b.shooter = shooter;
+      b.age = 0;
+    }
+    b.active = true;
+    b.x = x;
+    b.y = y;
+    b.z = z;
+    b.dirX = dirX;
+    b.dirY = dirY;
+    b.dirZ = dirZ;
+    b.distance = distance;
+    // The grace is what makes a dropped snapshot invisible. Three ticks: long
+    // enough to ride out ordinary loss, short enough that the beam ends when
+    // the amp does rather than trailing after it.
+    b.life = feel.view.beamHoldSeconds;
+  }
+
+  /** Kill a beam outright, on the tick its amp runs dry. */
+  endBeam(shooter: number): void {
+    for (let i = 0; i < this.beams.length; i++) {
+      const b = this.beams[i]!;
+      if (b.active && b.shooter === shooter) b.active = false;
+    }
+  }
+
   confirmHit(headshot: boolean, killed: boolean): void {
     this.hitsConfirmed++;
     this.hitmarker = feel.view.hitmarkerSeconds;
@@ -537,6 +676,17 @@ export class Effects {
       p.life -= p.decayPerSec * dt;
       if (p.life <= 0) p.active = false;
     }
+    // Beams count DOWN a refresh window rather than fading: `life` is "seconds
+    // until we conclude this beam is over", pushed back by every arriving
+    // sample. `age` only ever rises, and drives the flare at the moment it
+    // catches.
+    for (let i = 0; i < this.beams.length; i++) {
+      const b = this.beams[i]!;
+      if (!b.active) continue;
+      b.life -= dt;
+      b.age += dt;
+      if (b.life <= 0) b.active = false;
+    }
     for (let i = 0; i < this.damageMarks.length; i++) {
       const m = this.damageMarks[i]!;
       if (!m.active) continue;
@@ -555,7 +705,9 @@ export class Effects {
     for (const b of this.bursts) b.active = false;
     for (const d of this.debris) d.active = false;
     for (const p of this.dust) p.active = false;
+    for (const b of this.beams) b.active = false;
     for (const m of this.damageMarks) m.active = false;
+    this.charge.amount = 0;
     this.hitmarker = 0;
     this.killmarker = 0;
     this.hurtFlash = 0;

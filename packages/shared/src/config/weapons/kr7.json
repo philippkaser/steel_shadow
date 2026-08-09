@@ -1,0 +1,116 @@
+{
+  "name": "KR-7 WARDEN",
+  "role": "ASSAULT · the answer to most questions",
+  "slot": "primary",
+  "fireMode": "auto",
+  "rpm": 620,
+  "magazine": 30,
+  "reserve": 180,
+  "rangeM": 120,
+  "damage": {
+    "base": 27,
+    "falloff": [
+      [0, 1],
+      [40, 1],
+      [85, 0.7]
+    ]
+  },
+  "impulseNs": 34,
+  "reloadTicks": {
+    "tactical": 52,
+    "empty": 70
+  },
+  "adsTicks": 6,
+  "raiseTicks": 10,
+  "hitbox": "humanoid_std",
+  "spray": [
+    [0.0, 0.0],
+    [0.02, 0.42],
+    [-0.04, 0.82],
+    [0.05, 1.18],
+    [-0.02, 1.5],
+    [0.08, 1.78],
+    [-0.11, 2.0],
+    [-0.3, 2.18],
+    [-0.55, 2.32],
+    [-0.82, 2.42],
+    [-1.05, 2.5],
+    [-1.2, 2.56],
+    [-1.24, 2.6],
+    [-1.15, 2.64],
+    [-0.94, 2.68],
+    [-0.62, 2.72],
+    [-0.22, 2.76],
+    [0.22, 2.8],
+    [0.63, 2.84],
+    [0.96, 2.88],
+    [1.18, 2.9],
+    [1.26, 2.92],
+    [1.2, 2.94],
+    [1.0, 2.96],
+    [0.7, 2.98],
+    [0.34, 3.0],
+    [-0.05, 3.02],
+    [-0.42, 3.04],
+    [-0.72, 3.06],
+    [-0.92, 3.08]
+  ],
+  "sprayResetTicks": 11,
+  "cone": {
+    "hipBase": 1.5,
+    "adsBase": 0.22,
+    "bloomPerShot": 0.09,
+    "bloomMax": 1.1,
+    "decayPerSec": 4.0,
+    "movePerMetrePerSec": 0.14,
+    "airborneAdd": 2.2,
+    "crouchMult": 0.7
+  },
+  "recoil": {
+    "camera": {
+      "kick": 1.6,
+      "kickYaw": 0.32,
+      "returnFrac": 0.72,
+      "risePerSec": 88,
+      "returnPerSec": 6.0,
+      "recentrePerSec": 150
+    },
+    "viewmodel": {
+      "kickBack": 0.085,
+      "kickUp": 0.035,
+      "kickRotDeg": 7.5,
+      "risePerSec": 130,
+      "returnPerSec": 11
+    },
+    "traumaPerShot": 0.3
+  },
+  "viewmodel": {
+    "restX": 0.155,
+    "restY": -0.155,
+    "restZ": -0.34,
+    "lengthMetres": 0.86,
+    "yawDeg": -90,
+    "pitchDeg": 0,
+    "rollDeg": 0,
+    "swayPerRadPerSec": 0.022,
+    "swayMax": 0.06,
+    "swayReturnPerSec": 8,
+    "swayYawDeg": 5.4,
+    "swayRollDeg": 3.4,
+    "reloadDipMetres": 0.2,
+    "reloadPullMetres": 0.07,
+    "reloadRollDeg": 30,
+    "reloadPitchDeg": 24,
+    "reloadDownFrac": 0.26,
+    "reloadHoldFrac": 0.36
+  },
+  "audio": {
+    "fire": "kr7_fire",
+    "tail": "kr7_tail",
+    "reload": "kr7_reload"
+  },
+  "assets": {
+    "viewmodel": "kr7.glb",
+    "world": "kr7.glb"
+  }
+}

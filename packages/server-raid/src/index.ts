@@ -16,6 +16,7 @@ import {
   TICK_HZ,
   readHello,
   mapByName,
+  DEFAULT_LOADOUT,
   overrideWeapon,
   readDev,
   readInput,
@@ -133,10 +134,20 @@ const server = Bun.serve<SocketData>({
       if (req.method !== "POST") return new Response("POST only", { status: 405, headers: CORS });
       return req
         .json()
-        .then((patch) => {
-          const cfg = overrideWeapon("vk9", patch as WeaponOverrides);
-          console.log(`[raid] feel lab: vk9 now ${cfg.rpm} RPM, ${cfg.damage} dmg`);
-          return Response.json({ ok: true, rpm: cfg.rpm, damage: cfg.damage }, { headers: CORS });
+        .then((body) => {
+          // The client names the weapon. It has to: the lab's numbers describe
+          // whatever is in the player's hands, and a server that assumed one
+          // weapon would apply a rate-of-fire change to a different gun than
+          // the one the client just changed — which is precisely the "the lab
+          // measures its own desync" failure the endpoint exists to avoid.
+          const { weapon, ...patch } = (body ?? {}) as { weapon?: string };
+          const key = typeof weapon === "string" && weapon.length > 0 ? weapon : DEFAULT_LOADOUT[0];
+          const cfg = overrideWeapon(key, patch as WeaponOverrides);
+          console.log(`[raid] feel lab: ${key} now ${cfg.rpm} RPM, ${cfg.damage} dmg`);
+          return Response.json(
+            { ok: true, weapon: key, rpm: cfg.rpm, damage: cfg.damage },
+            { headers: CORS },
+          );
         })
         .catch((e: unknown) =>
           Response.json({ ok: false, error: String(e) }, { status: 400, headers: CORS }),

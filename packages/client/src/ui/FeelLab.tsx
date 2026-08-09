@@ -30,7 +30,7 @@
 import { button, folder, Leva, useControls } from "leva";
 import type { Schema } from "leva/dist/declarations/src/types";
 import { useEffect, useRef, useState } from "react";
-import { exportFeelJson, feel, resetFeel } from "../feel/config.ts";
+import { exportFeelJson, feel, feelWeapon, resetFeel } from "../feel/config.ts";
 
 export interface FeelLabProps {
   /** Base HTTP URL of the raid server, derived from the websocket URL. */
@@ -77,12 +77,24 @@ export function FeelLab({ raidHttpUrl }: FeelLabProps) {
     };
   }, [raidHttpUrl]);
 
+  /**
+   * Push a sim change to the server, NAMING the weapon it belongs to.
+   *
+   * The key used to be hardcoded on the server ("vk9"), which was correct while
+   * there was one weapon and is a silent desync generator now that the store
+   * follows whatever is in the player's hands: dragging the SMG's rate of fire
+   * would have changed the SMG on the client and the sidearm on the server, and
+   * the lab would have measured the difference and called it recoil.
+   *
+   * `feelWeapon()` is the store's own answer to "which gun are these numbers",
+   * so there is exactly one place that decides it.
+   */
   const pushSim = (patch: Record<string, number>): void => {
     if (modeRef.current !== "sim-live") return;
     void fetch(`${raidHttpUrl}/dev/feel`, {
       method: "POST",
       headers: { "content-type": "application/json" },
-      body: JSON.stringify(patch),
+      body: JSON.stringify({ ...patch, weapon: feelWeapon().key }),
     });
   };
 

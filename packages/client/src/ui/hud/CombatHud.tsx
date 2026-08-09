@@ -44,6 +44,10 @@ export function CombatHud() {
   const healBar = useRef<HTMLDivElement>(null);
   const marks = useRef<(HTMLDivElement | null)[]>([]);
   const state = useRef<HTMLSpanElement>(null);
+  const weaponName = useRef<HTMLSpanElement>(null);
+  const slotEls = useRef<(HTMLDivElement | null)[]>([]);
+  const chargeWrap = useRef<HTMLDivElement>(null);
+  const chargeBar = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     let raf = 0;
@@ -83,6 +87,62 @@ export function CombatHud() {
       // --- numbers --------------------------------------------------------
       setText(ammo.current, String(local.ammoMag));
       setText(reserve.current, `/ ${local.ammoReserve}`);
+
+      // --- the loadout ----------------------------------------------------
+      //
+      // Two rows above the ammo count: which weapon is up, and what the other
+      // one has left. Legible by SHAPE and POSITION rather than by hue — the
+      // active row is brighter and carries a bar, the stowed row is dim.
+      // art-direction §4 spends colour in five places and "which gun am I
+      // holding" is not one of them, and it does not need to be: the model in
+      // the player's hands already answers it, and this is the confirmation.
+      const loadout = gameState.loadout;
+      setText(weaponName.current, loadout.slots[loadout.activeSlot]?.name ?? "");
+      for (let i = 0; i < slotEls.current.length; i++) {
+        const el = slotEls.current[i];
+        if (el === null || el === undefined) continue;
+        const slot = loadout.slots[i];
+        if (slot === undefined || slot.key === "") {
+          setText(el, "");
+          continue;
+        }
+        const activeSlot = i === loadout.activeSlot;
+        setText(el, `${i + 1} ${slot.name}  ${slot.ammoMag}/${slot.ammoReserve}`);
+        const ink = activeSlot ? RAMP.bone : RAMP.gunmetal;
+        if (el.style.color !== ink) el.style.color = ink;
+      }
+
+      // --- the amp --------------------------------------------------------
+      //
+      // Charge and discharge on ONE bar, running in opposite directions:
+      // filling as the amp winds up, draining as the beam eats it. That is not
+      // a saving of pixels, it is the actual shape of the mechanic — one
+      // resource, spent in one commitment — and two separate meters would
+      // suggest they could happen independently, which is the one thing the
+      // weapon does not let you do.
+      const cw = chargeWrap.current;
+      const cb = chargeBar.current;
+      if (cw !== null && cb !== null) {
+        const beamSlot = loadout.slots[loadout.activeSlot];
+        const isBeam = beamSlot !== undefined && beamSlot.beamWeapon;
+        const charging = local.chargeProgress > 0 || local.beaming;
+        const shown = isBeam && (charging || local.venting) ? "1" : "0";
+        if (cw.style.opacity !== shown) cw.style.opacity = shown;
+        if (shown === "1") {
+          const magFrac =
+            beamSlot !== undefined && beamSlot.magazine > 0
+              ? beamSlot.ammoMag / beamSlot.magazine
+              : 0;
+          const frac = local.beaming ? magFrac : local.chargeProgress;
+          const width = `${Math.round(frac * 100)}%`;
+          if (cb.style.width !== width) cb.style.width = width;
+          // Discharging is the bright state; winding up is not. The bar is one
+          // of the few places the HUD is allowed to say "now" rather than
+          // "soon", so it should only say it when it means it.
+          const ink = local.beaming ? RAMP.flare : RAMP.ash;
+          if (cb.style.background !== ink) cb.style.background = ink;
+        }
+      }
       setText(health.current, String(local.health));
       const bar = healthBar.current;
       if (bar !== null) {
@@ -171,7 +231,18 @@ export function CombatHud() {
           ? "USING PACK"
           : local.health === 0
           ? "DOWN"
-          : local.reloading
+          : // The amp's two states get their own words. They are both
+            // "the weapon cannot be used", which is what `STATE.Reloading`
+            // carries on the wire — but a player who has just committed to a
+            // discharge and a player who is out of ammunition are in very
+            // different situations and the HUD is the one place that can say so.
+            local.beaming
+            ? "DISCHARGE"
+            : local.venting
+              ? "VENTING"
+              : local.raiseProgress < 1
+                ? "SWAPPING"
+                : local.reloading
             ? "RELOADING"
             : critical
               ? "CRITICAL"
@@ -256,10 +327,27 @@ export function CombatHud() {
         ))}
       </div>
 
-      {/* Ammo and health. Bottom corners, deliberately quiet. */}
+      {/* Ammo, the loadout and the amp. Bottom right, deliberately quiet. */}
       <div className="ss-ammo">
-        <span ref={ammo} className="big" />
-        <span ref={reserve} className="small" />
+        <div className="ss-slots">
+          {Array.from({ length: 2 }, (_, i) => (
+            <div
+              key={i}
+              className="slot"
+              ref={(el) => {
+                slotEls.current[i] = el;
+              }}
+            />
+          ))}
+        </div>
+        <div ref={chargeWrap} className="ss-amp" style={{ opacity: 0 }}>
+          <div ref={chargeBar} className="fill" />
+        </div>
+        <div className="row">
+          <span ref={weaponName} className="wname" />
+          <span ref={ammo} className="big" />
+          <span ref={reserve} className="small" />
+        </div>
       </div>
       <div className="ss-health">
         <div className="bar">
@@ -350,8 +438,22 @@ const CSS = `
 
 .ss-ammo {
   position: absolute; right: 22px; bottom: 18px; display: flex;
-  align-items: baseline; gap: 8px; letter-spacing: 0.06em;
+  flex-direction: column; align-items: flex-end; gap: 4px;
+  letter-spacing: 0.06em;
 }
+.ss-ammo .row { display: flex; align-items: baseline; gap: 8px; }
+.ss-ammo .wname { font-size: 11px; color: ${RAMP.ash}; margin-right: 4px; }
+/* The two carried weapons. Monospaced so the numbers do not shuffle sideways
+   every time a magazine crosses a digit boundary — a HUD element that moves is
+   a HUD element the eye has to re-find. */
+.ss-slots {
+  display: flex; flex-direction: column; align-items: flex-end; gap: 2px;
+  font-size: 10px; font-variant-numeric: tabular-nums; letter-spacing: 0.1em;
+}
+.ss-slots .slot { color: ${RAMP.gunmetal}; white-space: pre; }
+/* The amp: charge filling it, discharge draining it. One bar, one resource. */
+.ss-amp { width: 128px; height: 3px; background: ${RAMP.slate}; }
+.ss-amp .fill { height: 100%; width: 0%; background: ${RAMP.ash}; }
 .ss-health {
   position: absolute; left: 22px; bottom: 18px; display: flex;
   align-items: baseline; gap: 10px; letter-spacing: 0.06em;

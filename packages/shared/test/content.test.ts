@@ -92,6 +92,8 @@ describe("a weapon JSON the code has never seen still works end to end", () => {
    */
   const raw = {
     name: "Test Carbine",
+    role: "TEST · a carbine the code has never seen",
+    slot: "primary",
     fireMode: "semi",
     rpm: 420,
     magazine: 12,
@@ -230,6 +232,8 @@ describe("the shipped M1 content", () => {
 function rawMinimal(): Record<string, unknown> {
   return {
     name: "M",
+    role: "TEST · a weapon the code has never seen",
+    slot: "primary",
     fireMode: "auto",
     rpm: 600,
     magazine: 30,

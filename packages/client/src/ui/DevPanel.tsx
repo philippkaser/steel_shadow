@@ -11,13 +11,38 @@
  * It says so, rather than leaving you to wonder why the buttons do nothing.
  *
  * Keys are bound as well as buttons because the useful ones are used while
- * holding the mouse: `1–6` teleport, `N` noclip, `G` god, `P` pause, `.` step,
- * `M` swap map, `R`… is reload, so reset is `0`.
+ * holding the mouse: `Alt+1–6` teleport, `N` noclip, `G` god, `P` pause,
+ * `.` step, `M` swap map, `R`… is reload, so reset is `0`.
+ *
+ * The teleports moved behind Alt when weapons gained slots: bare `1` and `2`
+ * are weapon selection, the game's binding wins, and a dev key that silently
+ * also swapped your gun is a dev key that makes whatever you were about to
+ * look at untrue.
  */
 
-import { ALL_MAPS, DEV_STATE, DevCmd, mapById } from "@steel/shared";
+import {
+  ALL_MAPS,
+  DEV_STATE,
+  DevCmd,
+  WeaponSlotKind,
+  mapById,
+  weaponByKey,
+  weaponsForSlot,
+  DEFAULT_LOADOUT,
+} from "@steel/shared";
 import { useEffect, useRef, useState } from "react";
 import type { GameClient } from "../game/loop.ts";
+
+/**
+ * Everything that can go in each hand, straight from the config registry.
+ *
+ * Derived rather than listed, so dropping a fifth primary into
+ * `config/weapons/` puts a button here without anyone editing this file — which
+ * is the same promise architecture §8 makes about the sim, applied to the tool
+ * that exercises it.
+ */
+const PRIMARIES = weaponsForSlot(WeaponSlotKind.Primary);
+const SECONDARY = weaponByKey(DEFAULT_LOADOUT[1]);
 
 export interface DevPanelProps {
   client: GameClient | null;
@@ -88,9 +113,13 @@ export function DevPanel({ client, mapId, honoured, hidden = false }: DevPanelPr
         c.sendDev(DevCmd.SetMap, next.id);
         return;
       }
-      // 1–9 teleport to a station, in the order the map lists them.
+      // Alt+1–9 teleport to a station, in the order the map lists them.
+      //
+      // ALT, because the bare digits are weapon slots now and the game's own
+      // bindings win over the dev panel's — a dev key that also swaps your gun
+      // is a dev key that makes the thing you were about to measure untrue.
       const digit = /^Digit([1-9])$/.exec(e.code);
-      if (digit !== null) c.sendDev(DevCmd.Teleport, Number(digit[1]) - 1);
+      if (digit !== null && e.altKey) c.sendDev(DevCmd.Teleport, Number(digit[1]) - 1);
     };
     window.addEventListener("keydown", onKey);
     return () => window.removeEventListener("keydown", onKey);
@@ -126,7 +155,7 @@ export function DevPanel({ client, mapId, honoured, hidden = false }: DevPanelPr
           {map.stations.map((st, i) => (
             <div key={st.name} style={stationRow}>
               <button style={button} onClick={send(DevCmd.Teleport, i)}>
-                {i + 1}. {st.name}
+                alt+{i + 1}. {st.name}
               </button>
               <div style={note}>{st.note}</div>
             </div>
@@ -166,6 +195,26 @@ export function DevPanel({ client, mapId, honoured, hidden = false }: DevPanelPr
         <button style={button} onClick={send(DevCmd.Step, 30)}>
           +1s
         </button>
+      </div>
+
+      {/* The armoury.
+          Weapon ids rather than indices, because `ids.lock.json` is the only
+          stable name a weapon has and an index would repoint itself the next
+          time somebody dropped a JSON file into the config directory. The
+          secondary is left alone: every one of these is a primary, and the
+          server refuses a weapon put in the wrong hand anyway. */}
+      <div style={heading}>PRIMARY</div>
+      <div style={row}>
+        {PRIMARIES.map((w) => (
+          <button
+            key={w.id}
+            style={button}
+            title={w.role}
+            onClick={send(DevCmd.SetLoadout, w.id | (SECONDARY.id << 8))}
+          >
+            {w.name}
+          </button>
+        ))}
       </div>
 
       <div style={heading}>WORLD</div>

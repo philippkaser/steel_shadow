@@ -24,6 +24,7 @@
 import { describe, expect, test } from "bun:test";
 import {
   BUTTON,
+  DEFAULT_LOADOUT,
   DEV_ROOM,
   DEV_STATE,
   DevCmd,
@@ -40,6 +41,7 @@ import {
   quantizePitch,
   quantizeYaw,
   readWelcome,
+  weaponByKey,
   WELCOME_FLAG,
   type Aabb,
   type Welcome,
@@ -49,6 +51,14 @@ import { ClientConn } from "../src/net/client.ts";
 import { PhysicsWorld } from "../src/physics.ts";
 import { Room } from "../src/room.ts";
 import { TARGET_RESPAWN_TICKS } from "../src/dev/targets.ts";
+
+/**
+ * The weapon a player actually spawns holding.
+ *
+ * Read from `DEFAULT_LOADOUT` rather than named, so these tests follow the
+ * game's own default rather than asserting against a gun nobody is issued.
+ */
+const EQUIPPED = weaponByKey(DEFAULT_LOADOUT[0]);
 
 /** Records every welcome this client has been sent, in order. */
 class Joiner {
@@ -456,7 +466,17 @@ describe("targets are entities, not decals", () => {
         z: Position.z[target.eid]!,
       };
       const { yaw, pitch } = look(eye, at);
-      const firing = tick % 15 === 1;
+      // Hold for exactly as long as it takes to kill, DERIVED from the weapon
+      // rather than typed in.
+      //
+      // This was `tick % 15 === 1` — one tap every half second — which was
+      // tuned when the equipped weapon killed in two rounds. It now takes four,
+      // so four taps needed 46 ticks and the target respawned (45) before the
+      // assertion looked at it. Deriving the burst from the weapon's own damage
+      // and rate means the next weapon change does not silently re-break this.
+      const roundsToKill = Math.ceil(PLAYER_HEALTH / EQUIPPED.damage);
+      const ticksPerRound = EQUIPPED.fireIntervalQ8 / 256;
+      const firing = tick <= Math.ceil(roundsToKill * ticksPerRound) + 2;
       const buttons = (1 << BUTTON.Ads) | (firing ? 1 << BUTTON.Fire : 0);
       j.conn.enqueueInput([cmd(buttons, 0, yaw, pitch)], tick);
       room.tick();

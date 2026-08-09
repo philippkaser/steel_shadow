@@ -37,6 +37,18 @@ const FLASH_OFFSET = 0.12;
 /** Impacts are lifted off the surface by this, or they z-fight the wall. */
 const IMPACT_OFFSET = 0.006;
 
+/**
+ * How far in front of the eye the local player's own beam and charge begin.
+ *
+ * The same problem the tracer's `tracerStartMetres` solves, and worse: a tracer
+ * is a 9 m streak that clears the near plane in two frames, and a beam is a
+ * 200 m column that would sit across the middle of the screen for two and a
+ * half seconds. `BEAM_LOCAL_DROP` puts it at the muzzle rather than at eye
+ * level, matching what the muzzle flash already does.
+ */
+const BEAM_LOCAL_START = 0.9;
+const BEAM_LOCAL_DROP = 0.12;
+
 export function useCombatFrame(
   flashes: RefObject<InstancedMesh | null>,
   tracers: RefObject<InstancedMesh | null>,
@@ -45,6 +57,9 @@ export function useCombatFrame(
   debris: RefObject<InstancedMesh | null>,
   blood: RefObject<InstancedMesh | null>,
   dust: RefObject<InstancedMesh | null>,
+  beamCores: RefObject<InstancedMesh | null>,
+  beamGlows: RefObject<InstancedMesh | null>,
+  charge: RefObject<InstancedMesh | null>,
 ): void {
   useFrame(({ camera }) => {
     const flashMesh = flashes.current;
@@ -54,8 +69,12 @@ export function useCombatFrame(
     const debrisMesh = debris.current;
     const bloodMesh = blood.current;
     const dustMesh = dust.current;
+    const beamCoreMesh = beamCores.current;
+    const beamGlowMesh = beamGlows.current;
+    const chargeMesh = charge.current;
     if (flashMesh === null || tracerMesh === null || impactMesh === null) return;
     if (burstMesh === null || debrisMesh === null || bloodMesh === null || dustMesh === null) return;
+    if (beamCoreMesh === null || beamGlowMesh === null || chargeMesh === null) return;
 
     camera.getWorldPosition(cameraPos);
     const local = gameState.local;
@@ -269,6 +288,91 @@ export function useCombatFrame(
       if (du >= dustMesh.count) break;
     }
     park(dustMesh, du);
+
+    // --- discharge beams ---------------------------------------------------
+    //
+    // A beam is a tracer that does not move: the same cylindrical billboard,
+    // spanning the whole distance rather than a sliding streak. Two quads per
+    // beam — a hot core inside a dim sheath — because one reads as a strip of
+    // tape and two read as plasma. See `Combat.tsx`.
+    //
+    // The local player's own beam starts at the VIEWMODEL muzzle rather than
+    // at the eye, exactly as its muzzle flash does: the eye is inside the near
+    // plane, so a column anchored there fills the screen with its own first
+    // half-metre and hides everything it is doing at the far end.
+    let bm = 0;
+    for (let i = 0; i < effects.beams.length; i++) {
+      const be = effects.beams[i]!;
+      if (!be.active) continue;
+      if (bm >= beamCoreMesh.count) break;
+
+      const localBeam = be.shooter === 0;
+      let ox = be.x;
+      let oy = be.y;
+      let oz = be.z;
+      let length = be.distance;
+      if (localBeam) {
+        ox = cameraPos.x + be.dirX * BEAM_LOCAL_START;
+        oy = cameraPos.y + be.dirY * BEAM_LOCAL_START - BEAM_LOCAL_DROP;
+        oz = cameraPos.z + be.dirZ * BEAM_LOCAL_START;
+        length = Math.max(0.01, be.distance - BEAM_LOCAL_START);
+      }
+      const mid = length * 0.5;
+      position.set(ox + be.dirX * mid, oy + be.dirY * mid, oz + be.dirZ * mid);
+      forward.set(be.dirX, be.dirY, be.dirZ);
+      toCamera.subVectors(cameraPos, position);
+      cylindricalBillboard(forward, toCamera, quaternion);
+
+      // The flare at the moment it catches: the payoff for three quarters of a
+      // second of wind-up, and the one frame of this weapon that has to land.
+      // `(1 - age/flare)²` so it collapses rather than fading evenly, the same
+      // curve the muzzle flash and the impact burst use.
+      const flareT = Math.max(0, 1 - be.age / Math.max(0.001, feel.view.beamFlareSeconds));
+      const flare = 1 + (feel.view.beamFlareMult - 1) * flareT * flareT;
+
+      matrix.compose(
+        position,
+        quaternion,
+        scale.set(length, feel.view.beamGlowMetres * flare, 1),
+      );
+      beamGlowMesh.setMatrixAt(bm, matrix);
+      writeAlpha(beamGlowMesh, bm, 0.55);
+
+      matrix.compose(
+        position,
+        quaternion,
+        scale.set(length, feel.view.beamCoreMetres * flare, 1),
+      );
+      beamCoreMesh.setMatrixAt(bm, matrix);
+      writeAlpha(beamCoreMesh, bm, 1);
+      bm++;
+    }
+    park(beamCoreMesh, bm);
+    park(beamGlowMesh, bm);
+
+    // --- the amp winding up ------------------------------------------------
+    //
+    // One orb, local only. It GROWS on a curve rather than linearly: a charge
+    // that widens evenly reads as a bar filling up, and a charge that
+    // accelerates reads as something about to go off, which is the whole point
+    // of putting three quarters of a second in front of the shot.
+    const ch = effects.charge;
+    if (ch.amount > 0.001) {
+      const push = feel.view.chargeOffsetMetres;
+      position.set(
+        cameraPos.x + ch.dirX * push,
+        cameraPos.y + ch.dirY * push - BEAM_LOCAL_DROP,
+        cameraPos.z + ch.dirZ * push,
+      );
+      quaternion.setFromRotationMatrix(matrix.lookAt(position, cameraPos, up));
+      const s = feel.view.chargeMetres * ch.amount * ch.amount;
+      matrix.compose(position, quaternion, scale.set(s, s, s));
+      chargeMesh.setMatrixAt(0, matrix);
+      writeAlpha(chargeMesh, 0, Math.min(1, ch.amount * 1.4));
+      park(chargeMesh, 1);
+    } else {
+      park(chargeMesh, 0);
+    }
 
     void local;
   }, 0);

@@ -63,7 +63,7 @@ export const MoveState = defineComponent({
  * counter quantises fire rate to 1800/n RPM and 680 is not on that list, so
  * timing accrues in 1/256ths of a tick instead. See sim/weapons.ts.
  */
-export const WeaponSlot = defineComponent({
+const weaponSchema = {
   configId: Types.ui16,
   ammoMag: Types.ui16,
   ammoReserve: Types.ui16,
@@ -75,12 +75,46 @@ export const WeaponSlot = defineComponent({
   shotSeq: Types.ui16,
   lastFireTick: Types.i32,
   reloadEndTick: Types.ui32,
+  /** The beam's post-burnout cooldown. 0 when idle. See sim/weapons.ts. */
+  ventEndTick: Types.ui32,
   /** Accumulated random-cone bloom, radians. */
   bloom: Types.f32,
   /** Previous tick's buttons, for edge-triggered fire and reload. */
   lastButtons: Types.ui16,
+  /** Rounds still owed by a committed burst. */
+  burstRemaining: Types.ui8,
+  /** Beam charge, in ticks. */
+  charge: Types.ui8,
+  /** The beam is live and committed. */
+  beamActive: Types.ui8,
   /** Per-player, per-raid cone seed. Issued in S_WELCOME. */
   seed: Types.ui32,
+} as const;
+
+/**
+ * The two carried weapons, primary first.
+ *
+ * TWO COMPONENTS rather than one component with array fields, because bitECS
+ * array properties are a different access pattern (`Comp.field[eid][i]`) and
+ * mixing the two in one bridge is how a slot index ends up being read as an
+ * entity id. Indexed through `WEAPON_SLOT_STORES` so nothing outside
+ * `ecs/weapon.ts` has to know there are two of them.
+ */
+export const WeaponSlot = defineComponent(weaponSchema);
+export const WeaponSlotB = defineComponent(weaponSchema);
+
+/**
+ * Which weapon is up, and how long until it can be used.
+ *
+ * Separate from the two weapon components because it belongs to neither: it is
+ * a property of the PLAYER, and putting it on the active one would mean it
+ * moved every time they swapped.
+ */
+export const Loadout = defineComponent({
+  activeSlot: Types.ui8,
+  raiseTicks: Types.ui8,
+  /** Previous tick's buttons, for the swap edge. See sim/loadout.ts. */
+  lastButtons: Types.ui16,
 });
 
 /** Dimensions live in config, keyed by configId — not per entity. */

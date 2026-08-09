@@ -45,7 +45,17 @@ import {
   type WireCommand,
 } from "@steel/shared";
 import type { PhysicsWorld } from "../../packages/server-raid/src/physics.ts";
-import { Health, M1_WEAPON, MoveState, Position, Rotation, WeaponSlot, hullFor } from "@steel/shared";
+import {
+  Health,
+  Loadout,
+  MoveState,
+  Position,
+  Rotation,
+  WeaponSlot,
+  WeaponSlotB,
+  activeWeapon,
+  hullFor,
+} from "@steel/shared";
 import { ClientConn } from "../../packages/server-raid/src/net/client.ts";
 import { Room } from "../../packages/server-raid/src/room.ts";
 import { Prediction } from "../../packages/client/src/net/prediction.ts";
@@ -215,7 +225,12 @@ export function runLoop(opts: LoopOptions): LoopResult {
   // in the same place on both sides, or prediction corrects every tick.
   const propBounds = new DynamicBoxWorld();
   const prediction = new Prediction(new CompositeWorld(GREYBOX_M0_WORLD, propBounds));
-  if (opts.weapon === true) prediction.equip(M1_WEAPON, conn.weaponSeed);
+  // The loadout is NOT equipped here, deliberately. `Prediction` learns what it
+  // is holding from the first local block, exactly as `GameClient` does — so
+  // this harness exercises the real path rather than a shortcut, and a bug in
+  // that path (a client that never equips, or equips the wrong gun) shows up
+  // here rather than only in a browser.
+  prediction.weaponSeed = conn.weaponSeed;
   const clientHistory = new Map<number, Map<number, EntitySnapshot>>();
   const emptyBaseline = new Map<number, EntitySnapshot>();
   const quat = { x: 0, y: 0, z: 0, w: 1 };
@@ -414,8 +429,9 @@ export function runLoop(opts: LoopOptions): LoopResult {
     ammoCorrections: prediction.stats.ammoCorrections,
     clientDowned,
     clientDevFlags: prediction.state.devFlags,
-    clientAmmo: prediction.weapon.ammoMag,
-    serverAmmo: WeaponSlot.ammoMag[conn.eid]!,
+    clientAmmo: activeWeapon(prediction.loadout).ammoMag,
+    serverAmmo:
+      (Loadout.activeSlot[conn.eid] === 0 ? WeaponSlot : WeaponSlotB).ammoMag[conn.eid]!,
     corrections: prediction.stats.corrections,
     worstErrorM: prediction.stats.worstErrorM,
     worstSnapBackM: worstSnapBack,

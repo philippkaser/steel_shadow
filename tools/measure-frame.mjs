@@ -99,7 +99,12 @@ mkdirSync(OUT, { recursive: true });
 
 const rows = [];
 for (const station of STATIONS) {
+  // Alt, because bare digits are weapon selection — see `DevPanel`. Pressing
+  // `1` alone would teleport AND swap the weapon, and the frame this tool is
+  // about to measure would be of a different gun than the one it reports.
+  await page.keyboard.down("Alt");
   await page.keyboard.press(station.key);
+  await page.keyboard.up("Alt");
   await page.waitForTimeout(1200);
 
   const canvas = await page.$("canvas");
@@ -125,7 +130,9 @@ await page.mouse.click(640, 360); // pointer lock — firing needs it
 await page.waitForTimeout(400);
 await page.keyboard.press("KeyG"); // god, or the drones win before a shot lands
 await page.waitForTimeout(300);
+await page.keyboard.down("Alt");
 await page.keyboard.press("Digit2");
+await page.keyboard.up("Alt");
 await page.waitForTimeout(1200);
 
 const ammoBefore = await page.evaluate(() => window.__steel.local.ammoMag);

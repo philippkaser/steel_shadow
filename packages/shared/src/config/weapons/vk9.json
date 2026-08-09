@@ -1,5 +1,7 @@
 {
   "name": "VK-9",
+  "role": "SIDEARM · a tank shell in a pistol frame",
+  "slot": "secondary",
   "fireMode": "auto",
   "rpm": 220,
   "magazine": 30,
@@ -19,6 +21,7 @@
     "empty": 72
   },
   "adsTicks": 5,
+  "raiseTicks": 6,
   "hitbox": "humanoid_std",
   "spray": [
       [0.0, 0.0],
@@ -87,7 +90,7 @@
     "reload": "vk9_reload"
   },
   "assets": {
-    "viewmodel": "weapons/vk9/vm.glb",
-    "world": "weapons/vk9/world.glb"
+    "viewmodel": "pistol.glb",
+    "world": "pistol.glb"
   }
 }

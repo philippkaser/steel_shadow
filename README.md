@@ -11,8 +11,9 @@ See `instructions.md` for the brief, `CLAUDE.md` for the working rules,
 an integer divisor of the output and comes back through spatial GTAO, the
 measured split-tone grade, depth haze, an accent composite, bloom, ordered
 dither and grain, then a NEAREST upscale. No TAA. M1's vertical slice is
-underneath it: one weapon fully felt, lag-compensated hitscan, the complete
-muzzle event, hit feedback, death, a sentry drone, and the `leva` labs.
+underneath it: lag-compensated hitscan, the complete muzzle event, hit feedback,
+death, a sentry drone, and the `leva` labs. What was one weapon is now **five,
+carried two at a time** — see "The guns" below.
 
 **The colour budget is counted, not asserted.** art-direction §5 caps accent
 pixels at 3% of the frame and fails a frame above 5%, and notes that "a sixth
@@ -24,9 +25,10 @@ bun run check:palette   # re-derive §5's table from reference/  (needs Pillow)
 bun run check:frame     # drive a browser, measure real frames  (needs a dev server)
 ```
 
-**Four things are blocked and none can be produced here:** M1's audio (layered
-transient/body/tail with round-robins, plus 3–4 impulse responses) and weapon
-viewmodel, and M2's font licence and a reference for the data cores. The fifth
+**Three things are blocked and none can be produced here:** audio (layered
+transient/body/tail with round-robins, plus 3–4 impulse responses — and the
+ARC-90 wants a shape nothing else does: a wind-up, a catch, a long loop and a
+vent), M2's font licence, and a reference for the data cores. The fourth
 is the one that decides M2: **one image that would be accepted as the target
 frame.** Measurement can say where a frame sits relative to the references; it
 cannot say which of two defensible grades is wanted. Every look constant is a
@@ -185,18 +187,40 @@ if it had just joined — including resetting its input state, because a client
 restarts its tick counter at 0 on `S_WELCOME` and a server still holding
 `highestSeenTick` from the old map would reject every command as a duplicate.
 
-## The gun
+## The guns
 
-One weapon, the VK-9, defined entirely in
-`packages/shared/src/config/weapons/vk9.json`. Adding a second one is that file
-plus `bun run ids:sync`, which assigns its wire id and regenerates the content
-index — no TypeScript to edit. `content.test.ts` enforces that by parsing a
-weapon object the code has never seen and firing it.
+Five, each defined entirely by its own JSON in
+`packages/shared/src/config/weapons/`. Adding one is that file plus
+`bun run ids:sync`, which assigns its wire id and regenerates the content index
+— no TypeScript to edit. `content.test.ts` enforces that by parsing a weapon
+object the code has never seen and firing it.
 
-Three things about it are worth knowing before reading the code:
+| | slot | the fantasy |
+|---|---|---|
+| **KR-7 WARDEN** | primary | The workhorse. 620 RPM, four body shots, a spray you can learn. Always a defensible answer. |
+| **WSP-4 STILETTO** | primary | 1020 RPM and a magazine gone in 2.4 seconds. Owns any room you are already in and nothing beyond 30 m. |
+| **PLR-3 TRIDENT** | primary | Three rounds in 80 ms, then a beat. One burst kills inside 26 m. Committed the instant you press. |
+| **ARC-90 CINDER** | primary | 0.73 s of wind-up, then two and a half seconds of continuous beam through up to six bodies, then 0.8 s of venting. You cannot stop it once it catches. |
+| **VK-9** | secondary | A tank shell in a pistol frame. 220 RPM, 50 damage, the gun everything else was tuned against. |
+
+`1`/`2` pick a slot; `X` and the wheel swap. The swap is predicted, and each
+weapon's raise time — 0.2 s for the sidearm, 0.6 s for the railgun — is what
+makes "switch to the sidearm" a real answer to a dry magazine rather than a free
+one. In dev, the panel's PRIMARY row re-issues the loadout on the server.
+
+The design, including the two fire modes that needed code and the four places
+that had quietly assumed there was one weapon, is `docs/architecture.md` §24.
+
+Four things about the shared machinery are worth knowing before reading it:
+
+**A fire mode that carries state across ticks pays for it on the wire.** The
+burst's unspent rounds and the beam's charge survive between ticks, so they
+survive reconciliation, so they are in the local block. That is the real cost of
+a new firing behaviour — not the enum value.
 
 **Fire timing accrues in 1/256ths of a tick, not in ticks.** A 30 Hz tick can
-only express 1800/n RPM — 600, 900, 450 — and the VK-9 is 680. Credit accrues
+only express 1800/n RPM — 600, 900, 450 — and none of these five is on that
+list. Credit accrues
 at 256 per tick and a shot costs `fireIntervalQ8`, so the rate is exact in the
 long run and the arithmetic stays integer, which is what keeps client and
 server bit-equal.
@@ -345,7 +369,8 @@ A crate at rest is also free on the wire: its transform stops changing, the delt
 mask comes out empty, and it costs **zero bytes**. Only crates in motion are paid
 for.
 
-**Rounds move crates.** A shot carries `impulseNs` — 12 N·s for the VK-9 — landed
+**Rounds move crates.** A shot carries `impulseNs` — 62 N·s for the VK-9, 40 per
+sample for the ARC-90's beam, which is 1200 N·s a second — landed
 at the impact point rather than the centre of mass, so a corner hit spins a crate
 and a face hit slides it. A crate is 6.1 kg, so one round is a 2 m/s nudge and a
 burst sends it across the bay. The number is in honest units but it is
@@ -387,11 +412,15 @@ bun run check         # types, module boundaries, config ids, bandwidth budget
 | `check:ids` | a wire-visible config id being changed, removed, or reused |
 | `check:protocol` | a field added to replication that blows the 30 KB/s snapshot budget |
 
-`check:protocol` now measures event traffic as well as snapshots. Gunfire is not
+`check:protocol` measures event traffic as well as snapshots. Gunfire is not
 state, it is an event, and it is broadcast: every round anyone fires costs every
-other client a `SHOT_FIRED` and an `IMPACT`. With all eight players holding the
-trigger that is **17.6 KB/s against the 30 KB/s budget — 1.71× headroom, down
-from 2.23×**. Worth knowing before anyone proposes a faster weapon.
+other client a `SHOT_FIRED` and an `IMPACT`. It derives the worst case from the
+LOUDEST weapon in the config rather than the default one — which is not
+`rpm / 60` for a burst weapon and is not `rpm` at all for a beam, hence
+`sustainedRoundsPerSec`. Eight players all running the ARC-90's beam is
+**22.4 KB/s against the 30 KB/s budget — 1.34× headroom**. That is the number
+to look at before anyone proposes a faster weapon, and it is why the projection
+used to say 1.71×: it was modelling the 220 RPM sidearm.
 
 ## Deliberate friction
 

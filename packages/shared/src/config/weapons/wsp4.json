@@ -1,0 +1,116 @@
+{
+  "name": "WSP-4 STILETTO",
+  "role": "SMG · own the room you are already in",
+  "slot": "primary",
+  "fireMode": "auto",
+  "rpm": 1020,
+  "magazine": 40,
+  "reserve": 240,
+  "rangeM": 60,
+  "damage": {
+    "base": 17,
+    "falloff": [
+      [0, 1],
+      [14, 1],
+      [34, 0.55]
+    ]
+  },
+  "impulseNs": 20,
+  "reloadTicks": {
+    "tactical": 42,
+    "empty": 56
+  },
+  "adsTicks": 4,
+  "raiseTicks": 6,
+  "hitbox": "humanoid_std",
+  "spray": [
+    [0.0, 0.0],
+    [0.06, 0.3],
+    [-0.1, 0.58],
+    [0.14, 0.84],
+    [-0.16, 1.08],
+    [0.2, 1.3],
+    [-0.26, 1.5],
+    [0.3, 1.68],
+    [-0.36, 1.84],
+    [0.42, 1.98],
+    [-0.5, 2.1],
+    [0.6, 2.2],
+    [-0.7, 2.28],
+    [0.82, 2.34],
+    [-0.94, 2.4],
+    [1.06, 2.44],
+    [-1.18, 2.48],
+    [1.28, 2.52],
+    [-1.36, 2.56],
+    [1.42, 2.6],
+    [-1.46, 2.64],
+    [1.48, 2.68],
+    [-1.48, 2.72],
+    [1.46, 2.76],
+    [-1.42, 2.8],
+    [1.36, 2.84],
+    [-1.28, 2.88],
+    [1.18, 2.92],
+    [-1.06, 2.96],
+    [0.94, 3.0]
+  ],
+  "sprayResetTicks": 9,
+  "cone": {
+    "hipBase": 1.15,
+    "adsBase": 0.6,
+    "bloomPerShot": 0.075,
+    "bloomMax": 2.6,
+    "decayPerSec": 7.0,
+    "movePerMetrePerSec": 0.06,
+    "airborneAdd": 1.4,
+    "crouchMult": 0.82
+  },
+  "recoil": {
+    "camera": {
+      "kick": 0.95,
+      "kickYaw": 0.42,
+      "returnFrac": 0.74,
+      "risePerSec": 110,
+      "returnPerSec": 7.5,
+      "recentrePerSec": 190
+    },
+    "viewmodel": {
+      "kickBack": 0.05,
+      "kickUp": 0.024,
+      "kickRotDeg": 5.5,
+      "risePerSec": 165,
+      "returnPerSec": 15
+    },
+    "traumaPerShot": 0.2
+  },
+  "viewmodel": {
+    "restX": 0.145,
+    "restY": -0.145,
+    "restZ": -0.3,
+    "lengthMetres": 0.58,
+    "yawDeg": -90,
+    "pitchDeg": 0,
+    "rollDeg": 0,
+    "swayPerRadPerSec": 0.026,
+    "swayMax": 0.07,
+    "swayReturnPerSec": 11,
+    "swayYawDeg": 7.2,
+    "swayRollDeg": 4.6,
+    "reloadDipMetres": 0.17,
+    "reloadPullMetres": 0.055,
+    "reloadRollDeg": 38,
+    "reloadPitchDeg": 28,
+    "reloadDownFrac": 0.3,
+    "reloadHoldFrac": 0.3
+  },
+  "audio": {
+    "fire": "wsp4_fire",
+    "tail": "wsp4_tail",
+    "reload": "wsp4_reload"
+  },
+  "assets": {
+    "viewmodel": "wsp4.glb",
+    "world": "wsp4.glb"
+  }
+}

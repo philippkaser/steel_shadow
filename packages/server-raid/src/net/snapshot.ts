@@ -15,7 +15,10 @@ import {
   Rng,
   SNAP_FLAG,
   Velocity,
+  WEAPON_PHASE,
   WeaponSlot,
+  WeaponSlotB,
+  Loadout,
   computeChangeMask,
   copyEntitySnapshot,
   createEntitySnapshot,
@@ -256,12 +259,26 @@ export function buildAndSendSnapshots(room: Room): void {
     localBlock.qPitch = quantizePitch(Rotation.pitch[eid]!);
     localBlock.health = Math.min(255, Health.current[eid]!);
     localBlock.stateFlags = MoveState.flags[eid]!;
-    localBlock.weaponSlot = WeaponSlot.configId[eid]!;
-    localBlock.ammoMag = WeaponSlot.ammoMag[eid]!;
-    localBlock.ammoReserve = WeaponSlot.ammoReserve[eid]!;
-    localBlock.fireCreditQ8 = WeaponSlot.fireCreditQ8[eid]!;
-    localBlock.shotIndex = WeaponSlot.shotIndex[eid]!;
-    localBlock.shotSeq = WeaponSlot.shotSeq[eid]!;
+    // The whole loadout, every tick. Both magazines, because a swap must not be
+    // the thing that discovers they disagree; only the ACTIVE weapon's fire
+    // credit and spray index, because nothing about a stowed one can advance.
+    const active = Loadout.activeSlot[eid]!;
+    const store = active === 0 ? WeaponSlot : WeaponSlotB;
+    localBlock.activeSlot = active;
+    localBlock.slotConfigIds[0] = WeaponSlot.configId[eid]!;
+    localBlock.slotConfigIds[1] = WeaponSlotB.configId[eid]!;
+    localBlock.slotAmmoMag[0] = WeaponSlot.ammoMag[eid]!;
+    localBlock.slotAmmoMag[1] = WeaponSlotB.ammoMag[eid]!;
+    localBlock.slotAmmoReserve[0] = WeaponSlot.ammoReserve[eid]!;
+    localBlock.slotAmmoReserve[1] = WeaponSlotB.ammoReserve[eid]!;
+    localBlock.raiseTicks = Loadout.raiseTicks[eid]!;
+    localBlock.fireCreditQ8 = store.fireCreditQ8[eid]!;
+    localBlock.shotIndex = store.shotIndex[eid]!;
+    localBlock.shotSeq = store.shotSeq[eid]!;
+    localBlock.weaponPhase =
+      (store.burstRemaining[eid]! & WEAPON_PHASE.BurstMask) |
+      (store.beamActive[eid]! !== 0 ? WEAPON_PHASE.BeamActive : 0);
+    localBlock.charge = store.charge[eid]!;
     localBlock.devFlags = client.devFlags;
     localBlock.healthPacks = client.healthPacks;
     localBlock.healTicks = client.healTicks;

@@ -2068,3 +2068,258 @@ honest units instead." Two turned up here.
   controls that. At the old value the flash covered roughly 60° of the screen:
   every shot whited out the impact it had just caused, so all the work at the
   far end of the round was invisible for its first 75 ms.
+
+---
+
+## 24. Five weapons, two hands: the loadout, and the two new fire modes
+
+§8 promised that adding a weapon touches its own config file and nothing else,
+and named the one exception in advance: *"a genuinely new behaviour — a
+charge-up weapon, say. That adds one `fireMode` enum value and one entry in the
+strategy table."* This is that promise being cashed, four times, and it is worth
+recording which parts of it held and which needed structure that did not exist.
+
+**Three of the four weapons were pure data.** The KR-7 (assault), the WSP-4
+(SMG) and the pistol's demotion to secondary are JSON and nothing else — no sim
+change, no protocol change, no render change. §8 was right about them.
+
+**Two things needed code, and both were foreseen.** The PLR-3's burst and the
+ARC-90's beam are `FireMode.Burst` and `FireMode.Beam`: two enum values and two
+branches in `stepWeapon`, exactly as predicted. What §8 did *not* anticipate is
+that both branches carry STATE across ticks — a burst's unspent rounds, a beam's
+charge and its commitment — and state that crosses a tick has to survive
+reconciliation, which means it goes on the wire. That is the real cost of a new
+fire mode and it is not one enum value: it is three fields on `WeaponState`,
+two bytes in the local block, and a protocol bump.
+
+**One thing needed structure §8 never mentioned at all: carrying two.**
+
+---
+
+### 24.1 The loadout is one integer plus two weapons
+
+`shared/sim/loadout.ts`. A player has `slots[2]`, an `activeSlot`, and a
+`raiseTicks` countdown. `stepLoadout` resolves the slot request, then calls
+`stepWeapon` on whichever weapon is up — so there is still exactly one weapon
+implementation and it does not know that a second weapon exists.
+
+The swap is **predicted**, for the same reason movement is. A weapon change that
+waited for an ack would put a full round trip between the key and the gun
+moving, and that is the most visible latency a shooter can have.
+
+Three decisions inside it are worth the words:
+
+**The swap is a RAISE, not a holster-then-draw.** The obvious model is two
+timers with the switch at the boundary. It is also two integers on the wire, two
+things to rewind, and a third state ("neither weapon is up") that every consumer
+has to learn about. What it buys is a beat where a gun goes down. That beat is
+worth having, so it is kept — as part of the raise: the active slot flips on the
+tick of the input, and the new weapon is unusable for its own `raiseTicks` while
+the viewmodel lifts it from below frame. One integer, one state, and the player
+cannot tell the difference. What they *can* tell is that the railgun takes 0.6 s
+to come up and the sidearm takes 0.2 s, which is the thing the mechanic is for.
+
+**Stowing abandons everything in flight.** A half-finished reload, an unspent
+burst, a part-charged amp. A reload that survived a swap would make the swap a
+free cancel — start one, switch away, switch back with it still running — and
+every one of those is a rule a player has to be *told* rather than one they can
+feel.
+
+**A live beam cannot be stowed at all** (`canStow`). Committing to the ARC-90's
+discharge means committing to it; being able to duck out by tapping `2` would
+delete the only cost the weapon has.
+
+**The swap edge lives on the LOADOUT, not on the weapon.** `stowWeapon` clears
+the weapon's `lastButtons` deliberately — so that coming back to a weapon with
+the trigger already held reads as a fresh press rather than firing a burst
+nobody asked for. If the swap edge read that same field it would see a held key
+as a fresh press and the player would ping-pong between slots for as long as
+they held it. Two edges, two histories.
+
+---
+
+### 24.2 The two new fire modes, and what each one commits to
+
+Both are **commitments**, and that is the design rather than an implementation
+detail. A burst you can cancel is a semi-auto with a worse trigger; a beam you
+can feather is a machine gun with extra steps.
+
+**Burst** (`PLR-3 TRIDENT`). One press buys `burst.count` rounds and the trigger
+has no further say. `cooldownTicks` is measured from the LAST round out, not
+from the press, so the cadence is the same whether the burst was clean or ran
+the magazine dry mid-way — a rhythm the player can learn rather than a number
+that changes with circumstance. Three rounds inside 80 ms read as one thump, and
+inside 26 m three of them kill: the whole weapon is "land the burst, they drop".
+
+**Beam** (`ARC-90 CINDER`). Four beats, four config numbers, because the player
+experiences them separately:
+
+| beat | number | what it is |
+|---|---|---|
+| wind-up | `chargeTicks` 22 | 0.73 s of telegraph, for you and for whoever is looking at you |
+| bleed | `dischargePerTick` 3 | released charge drains 3× faster than it built, so feathering buys nothing |
+| the beam | `drainPerTick` 1 | magazine ÷ drain ÷ tick rate = 2.5 seconds of owning the room |
+| the bill | `ventTicks` 24 | 0.8 s of nothing at all, afterwards |
+
+It fires one sample per tick — "rate of fire" is not a property a beam has, so
+`drainPerTick` is the honest knob — with **no cone and no spray at all**. That
+is what the wind-up buys, and it is the cleanest statement of the weapon: the
+ARC-90 is not inaccurate, it is *slow to start and impossible to stop*.
+
+`ventEndTick` is a separate field from `reloadEndTick` and not merged into it,
+because the two do different things when they expire: a reload moves
+ammunition, a vent moves nothing. Sharing the field would have the amp refill
+itself for free every time it burned out, which is the opposite of a cost.
+
+---
+
+### 24.3 Penetration is a re-cast, not a second traversal
+
+A death ray that stops at the first shoulder is a rifle. So a beam sample passes
+through up to `beam.pierce` bodies, and only the wall ends it.
+
+The obvious implementation — collect every intersection along the ray and sort
+them — would be a second definition of what a hit is, sitting next to
+`resolveShot`, which already knows about the rewind, the cover bound, the zone
+multiplier and the falloff. So penetration is instead the SAME function called
+again with an `ignore` set of everything the sample has already gone through.
+`pierce` is capped at 16, so the repeated casts are bounded and tiny next to one
+tick of movement.
+
+The cost of getting this wrong would not have been a crash. It would have been a
+weapon that quietly did single-target damage while its documentation said
+otherwise.
+
+---
+
+### 24.4 What the local block had to grow, and what it deliberately did not
+
+32 bytes → 43. Both slots' config id and ammunition, the active slot, the raise
+countdown, the burst's unspent rounds and the beam's charge. 330 B/s per client
+against a 30 KB/s budget, and `bun run check:protocol` reports it.
+
+The argument for each is the same one v4 made about the magazine: these are pure
+functions of the command stream right up until the server runs a step the client
+did not, and after that *nothing else in the protocol can resolve them*.
+
+Three things were deliberately left off:
+
+- **The stowed weapon's fire credit, spray index and bloom.** Nothing about a
+  weapon can advance while it is put away, and `stowWeapon` zeroes what would
+  have been stale anyway.
+- **A remote player's charge.** 22 ticks of a state nobody else can act on. The
+  thing an enemy needs to see is the discharge, and that is unmissable.
+- **A "beaming" state flag.** The replicated `stateFlags` byte has no bits left
+  (see `SERVER_OWNED_STATE`), and it does not need one: a beam broadcasts a
+  `SHOT_FIRED` per tick like anything else, and the client treats consecutive
+  samples from one shooter as one live beam.
+
+That last decision has a bandwidth consequence, and it is why
+`tools/protocol-size.ts` stopped modelling the pistol. It was projecting the
+event budget off `M1_WEAPON` — the 220 RPM sidearm, the *quietest* thing anyone
+can carry — which understated it by a factor of four. It now derives the loudest
+weapon from `sustainedRoundsPerSec`, which is `rpm / 60` for an automatic, the
+burst's true cadence for a burst, and the tick rate for a beam. Seven players
+all beaming is 22.4 KB/s: under budget, with 1.34× rather than 2× of headroom.
+
+---
+
+### 24.5 The consequences that reached other systems
+
+Adding four weapons did not touch the renderer's shot path, the movement
+solver, the lag-comp history or the AI. It did surface five places that had
+quietly assumed there was one weapon:
+
+1. **The player's hitbox came from the weapon.** `recordHistory` recorded every
+   player using `M1_WEAPON.hitbox`. That was the same object as `HUMANOID_STD`
+   by coincidence, and the day someone authored a weapon with a different
+   `hitbox` field, every player in the room would have changed SHAPE with their
+   loadout. It reads `HUMANOID_STD` now — the player's hitbox belongs to the
+   player.
+
+2. **The feel store was one weapon's numbers.** It now follows what is in the
+   player's hands, which means the split between "the gun's numbers" and "the
+   body's numbers" (§22) stopped being documentation and became code that runs:
+   `weaponView(cfg)` is the set `applyWeaponFeel` assigns on every swap, and
+   everything outside it survives untouched. A number in the wrong half is now a
+   *visible* bug — a player's gait changing when they swap — rather than a
+   comment nobody checks.
+
+3. **The feel lab hardcoded `"vk9"` server-side.** Correct with one weapon; a
+   silent desync generator with five. Dragging the SMG's rate of fire would have
+   changed the SMG on the client and the sidearm on the server, and the lab
+   would have measured the difference and called it recoil. The client names the
+   weapon in the request now.
+
+4. **The dev panel's teleports were bound to bare digits**, which are weapon
+   slots. They moved behind Alt, and `tools/measure-frame.mjs` moved with them —
+   a dev key that also swapped the gun would make whatever frame it was about to
+   measure untrue.
+
+5. **Weapon selection could be tapped faster than a tick.** `down` is a level
+   sampled once per 33 ms, which is fine for movement and fatal here: tapping
+   `2` for your sidearm is a reflex, and a swap that silently does not happen
+   leaves the player shooting the gun they thought they had put away. Slot
+   presses are latched on keydown and consumed by the command that carries them,
+   like the trigger's sub-tick stamp and the mouse wheel.
+
+---
+
+### 24.6 What the tests learned
+
+`weapon-prediction.test.ts` used to assert one property against one weapon. It
+now runs the agreement tests **against every weapon in `ALL_WEAPONS`** and reads
+every expectation off the config — because with five weapons "the client and the
+server agree" is five properties, and the four new ones are exactly where the
+risk moved. A suite that only exercised the automatic weapon would be green
+while the pulse rifle fired four rounds on the client and three on the server.
+
+Two existing tests turned out to have been measuring a weapon rather than a
+mechanism, and both were strengthened rather than relaxed:
+
+- **"recovery outruns the climb"** compared `M1_WEAPON.rpm` against the *live
+  feel store*, which silently became a comparison between two different guns the
+  moment the store started following the equipped weapon. It is now asserted for
+  every weapon, against `sustainedRoundsPerSec` so a burst weapon's cooldown and
+  a beam's tick rate are accounted for rather than its nominal rpm.
+
+- **"the peak of the viewmodel kick does not depend on framerate"** was one
+  assertion doing two jobs. The SMG's rise rate is 165/s — a 6 ms time constant,
+  and one 30 fps frame is five of those. No integrator can report the peak of a
+  curve it samples once, long after the peak has passed, and demanding that it
+  does is demanding the spring be slower rather than correct. So the claim is
+  split: a 10% spread across framerates that can resolve the rise, and
+  **monotonicity in the timestep** across all of them. The second is a *better*
+  test of the original bug than the spread was — `min(1, rate*dt)` made the kick
+  an assignment at low framerates and a spring at high ones, so the measured
+  peak went 0.180 → 0.210 → 0.206 → 0.201: not monotonic, and hardest at 60. A
+  spread test tolerates that if the numbers happen to land close together.
+  Monotonicity does not.
+
+The tail test's tolerance is now derived from the weapon's own return rate
+rather than being a flat 20% — because what is left after the exponential form
+is right is pure sampling error, and its size is `rate × dt`. The flat number
+was really the VK-9's rate in disguise, and it failed the moment a weapon
+returned faster.
+
+---
+
+### 24.7 Still open
+
+- **No audio.** Every weapon names its samples in `audio` and none of them
+  exist, which is the same blocker M1 sign-off already carries. The ARC-90 needs
+  the most: a wind-up, a catch, a two-and-a-half-second loop, and a vent. Its
+  whole legibility to an *enemy* is currently visual only.
+- **The viewmodel poses are unmeasured.** Each weapon carries a `viewmodel`
+  block — rest offset, length, orientation — and the orientation in particular
+  is a guess that the supplied models share the pistol's authoring convention.
+  Every one of them is a live slider in the feel lab; none has been sat with.
+- **The beam's colour budget is unmeasured against a real frame.** A 200 m
+  accent column is the largest accent area the game can produce and exactly the
+  case art-direction's 3% was written about. `beamCoreMetres` and
+  `beamGlowMetres` are sliders and the look HUD's meter is the thing that
+  decides them — that measurement has not been made.
+- **Drones still borrow `M1_WEAPON`'s ballistics** for range and falloff shape
+  while doing their own flat damage. Giving AI its own weapon config was M5's
+  job and remains undone; it is now the last place a weapon config is used for
+  something that is not a player's weapon.

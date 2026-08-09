@@ -9,29 +9,34 @@
  */
 
 import {
-  applyWeaponFlags,
+  activeConfig,
+  activeWeapon,
+  applyLoadoutFlags,
   copyCharacterState,
-  copyWeaponState,
+  copyLoadoutState,
   createCharacterState,
   createFiredShot,
-  createWeaponState,
-  createWeaponStepResult,
+  createLoadoutState,
+  createLoadoutStepResult,
   dequantizeMoveAxis,
   dequantizePitch,
+  equipLoadout,
   SERVER_OWNED_STATE,
+  SLOT_COUNT,
+  WEAPON_PHASE,
   dequantizeYaw,
-  equipWeapon,
   eyeHeight,
   stepCharacter,
-  stepWeapon,
+  stepLoadout,
+  weaponById,
   type CharacterState,
   type CollisionWorld,
   type Command,
   type FiredShot,
+  type LoadoutState,
+  type LoadoutStepResult,
   type LocalBlock,
   type WeaponConfig,
-  type WeaponState,
-  type WeaponStepResult,
   type WireCommand,
 } from "@steel/shared";
 import {
@@ -57,8 +62,8 @@ interface HistoryEntry {
   cmd: WireCommand;
   /** Predicted state AFTER this command was applied. */
   state: CharacterState;
-  /** Weapon state after the same command, so a replay reproduces the burst. */
-  weapon: WeaponState;
+  /** Loadout after the same command, so a replay reproduces the burst. */
+  loadout: LoadoutState;
 }
 
 export interface ReconcileStats {
@@ -94,9 +99,9 @@ const scratchCmd: Command = {
 
 /** Shots one predicted tick may produce. Matches MAX_SHOTS_PER_TICK in the sim. */
 const shotBuffer: FiredShot[] = Array.from({ length: 4 }, createFiredShot);
-const weaponResult: WeaponStepResult = createWeaponStepResult();
-/** Holds the acked tick's weapon state across the history trim. */
-const weaponAtAckScratch: WeaponState = createWeaponState();
+const weaponResult: LoadoutStepResult = createLoadoutStepResult();
+/** Holds the acked tick's loadout across the history trim. */
+const loadoutAtAckScratch: LoadoutState = createLoadoutState();
 
 /**
  * What the client does with a locally-predicted shot.
@@ -106,10 +111,13 @@ const weaponAtAckScratch: WeaponState = createWeaponState();
  * them again because a correction re-ran the tick would double every muzzle
  * event on a lossy connection.
  */
-export type ShotSink = (shot: FiredShot, tick: number) => void;
+export type ShotSink = (shot: FiredShot, tick: number, cfg: WeaponConfig) => void;
 
-/** Reload starts and finishes, so the HUD and audio can react without polling. */
-export type WeaponEventSink = (result: WeaponStepResult, tick: number) => void;
+/**
+ * Reloads, swaps, dry fires and the beam's two edges, so the HUD, the audio and
+ * the viewmodel can react without polling.
+ */
+export type WeaponEventSink = (result: LoadoutStepResult, tick: number) => void;
 
 function wireToCommand(tick: number, c: WireCommand, out: Command): Command {
   out.tick = tick;
@@ -128,18 +136,31 @@ export class Prediction {
   /** State at the previous tick, for render-time interpolation between ticks. */
   readonly prevState = createCharacterState();
   /**
-   * Predicted weapon state.
+   * Predicted loadout: both weapons, which is up, and how far into the raise.
    *
    * Predicted for the same reason movement is: waiting for the server to say
    * "yes, you fired" costs a full round trip, and a gun that responds in 80 ms
-   * is a gun that feels broken. Everything in `WeaponState` is derived from the
-   * command stream, so a replay reproduces it exactly — ammo included, which is
-   * why a correction never invents or loses a round.
+   * is a gun that feels broken. Everything in `LoadoutState` is derived from
+   * the command stream, so a replay reproduces it exactly — ammo included,
+   * which is why a correction never invents or loses a round.
+   *
+   * The SWAP is predicted too, and it has to be for the same reason: a weapon
+   * change that waited for an ack would put a round trip between the key and
+   * the gun moving, which is the single most obvious latency a shooter has.
    */
-  readonly weapon = createWeaponState();
+  readonly loadout = createLoadoutState();
 
-  /** Set once the server has told us what we are holding. */
-  weaponConfig: WeaponConfig | null = null;
+  /**
+   * Called when the equipped loadout changes, so the client can rebind the
+   * weapon-owned feel numbers and swap the viewmodel. Not a per-frame path:
+   * this fires on a join, a respawn and a dev re-issue, and nowhere else.
+   */
+  onLoadoutChanged: (() => void) | null = null;
+
+  /** The config currently up, or null when the hands are empty. */
+  get weaponConfig(): WeaponConfig | null {
+    return activeConfig(this.loadout) ?? null;
+  }
 
   /**
    * Residual visual offset left over from a correction, decayed to zero over a
@@ -174,13 +195,47 @@ export class Prediction {
     private readonly onWeaponEvent: WeaponEventSink | null = null,
   ) {}
 
-  /** Equip, and seed the deterministic cone. Called from S_WELCOME. */
-  equip(cfg: WeaponConfig, seed: number): void {
-    this.weaponConfig = cfg;
-    // Shared with the server's `Room.equipM1Weapon`. It must be: the two sides
-    // once initialised this state separately and disagreed about a single
-    // integer, which was enough to desynchronise every firing player.
-    equipWeapon(this.weapon, cfg, seed);
+  /**
+   * Equip a loadout, and seed the deterministic cone.
+   *
+   * Shared with the server's `Room.equipLoadoutFor`. It must be: the two sides
+   * once initialised weapon state separately and disagreed about a single
+   * integer, which was enough to desynchronise every firing player.
+   *
+   * Driven from the LOCAL BLOCK rather than from `S_WELCOME`, because the
+   * loadout can change mid-raid — a respawn, the dev picker, M4's stash — and
+   * a client told once at the handshake would go on predicting with the wrong
+   * rate of fire for the rest of the match. See `syncLoadout`.
+   */
+  equip(configs: readonly (WeaponConfig | null)[], seed: number, activeSlot = 0): void {
+    equipLoadout(this.loadout, configs, seed, activeSlot);
+    this.onLoadoutChanged?.();
+  }
+
+  /** Per-raid cone seed, from `S_WELCOME`. Kept so a re-equip can reuse it. */
+  weaponSeed = 0;
+
+  /**
+   * Re-equip if the server says we are carrying something different.
+   *
+   * Compares CONFIG IDS, not ammo: ammo diverging is ordinary and is handled by
+   * reconciliation, but a different weapon in a slot is a new gun and every
+   * derived number — magazine size, rate of fire, the whole feel block — has to
+   * be rebuilt from it. Returns true when it re-equipped, so the caller knows
+   * the ammo it is about to adopt belongs to a weapon that was just issued.
+   */
+  private syncLoadout(block: LocalBlock): boolean {
+    let changed = false;
+    for (let i = 0; i < SLOT_COUNT; i++) {
+      if (this.loadout.slots[i]!.configId !== block.slotConfigIds[i]!) changed = true;
+    }
+    if (!changed) return false;
+    const configs: (WeaponConfig | null)[] = [];
+    for (let i = 0; i < SLOT_COUNT; i++) {
+      configs.push(weaponById(block.slotConfigIds[i]!) ?? null);
+    }
+    this.equip(configs, this.weaponSeed, block.activeSlot);
+    return true;
   }
 
   /**
@@ -236,30 +291,39 @@ export class Prediction {
       tick,
       cmd,
       state: copyCharacterState(this.state, createCharacterState()),
-      weapon: copyWeaponState(this.weapon, createWeaponState()),
+      loadout: copyLoadoutState(this.loadout, createLoadoutState()),
     });
     if (this.history.length > MAX_HISTORY) this.history.shift();
   }
 
   private stepWeaponFor(command: Command, tick: number, emit: boolean): void {
-    const cfg = this.weaponConfig;
-    if (cfg === null) return;
-    stepWeapon(
-      this.weapon,
+    stepLoadout(
+      this.loadout,
       command,
-      cfg,
       this.state,
       eyeHeight(this.state.flags),
       tick,
       shotBuffer,
       weaponResult,
     );
-    applyWeaponFlags(this.state, this.weapon, tick);
+    applyLoadoutFlags(this.state, this.loadout, tick);
     if (!emit) return;
-    if (this.onShot !== null) {
-      for (let i = 0; i < weaponResult.shotCount; i++) this.onShot(shotBuffer[i]!, tick);
+    // The config is read AFTER the step, because a command that swaps and fires
+    // resolves the swap first — see `Room.stepClientLoadout`, which has to make
+    // the same call for the same reason.
+    const cfg = activeConfig(this.loadout);
+    if (this.onShot !== null && cfg !== undefined) {
+      for (let i = 0; i < weaponResult.shotCount; i++) this.onShot(shotBuffer[i]!, tick, cfg);
     }
-    if (this.onWeaponEvent !== null && (weaponResult.reloadPhase >= 0 || weaponResult.dryFire)) {
+    if (
+      this.onWeaponEvent !== null &&
+      (weaponResult.reloadPhase >= 0 ||
+        weaponResult.dryFire ||
+        weaponResult.swappedTo >= 0 ||
+        weaponResult.beamStarted ||
+        weaponResult.beamEnded ||
+        weaponResult.burstStarted)
+    ) {
       this.onWeaponEvent(weaponResult, tick);
     }
   }
@@ -281,6 +345,12 @@ export class Prediction {
     // stutter, and `test/netcode-loop.test.ts` exists to keep it fixed.
     if (ackedTick <= this.lastAckedTick) return;
     this.lastAckedTick = ackedTick;
+
+    // Are we even holding what the server thinks we are? This is checked BEFORE
+    // anything compares ammo, because after a re-equip every magazine in the
+    // history belongs to a weapon that is no longer in that slot, and comparing
+    // against it would report a divergence on a tick where nothing was wrong.
+    const reEquipped = this.syncLoadout(block);
 
     // Server-owned state bits come across on every fresh ack, not only when a
     // correction happens to carry them. Death is the case that matters: nothing
@@ -329,14 +399,33 @@ export class Prediction {
       // told what it is holding has no opinion about ammo, and comparing its
       // zeroed magazine against the server's would force a correction — and
       // therefore a position adopt — on every single tick.
-      if (this.weaponConfig !== null) {
-        const predictedWeapon = this.history[idx]!.weapon;
+      //
+      // A re-equip skips the comparison entirely: it has just overwritten the
+      // live loadout with a freshly issued one, so "we disagree" is guaranteed
+      // and meaningless. The adopt below then takes the server's ammo, which is
+      // what a freshly issued loadout should have anyway.
+      if (!reEquipped && this.weaponConfig !== null) {
+        const predicted = this.history[idx]!.loadout;
+        const predictedWeapon = predicted.slots[predicted.activeSlot]!;
         ammoDiverged =
-          predictedWeapon.ammoMag !== block.ammoMag ||
-          predictedWeapon.ammoReserve !== block.ammoReserve ||
+          predicted.activeSlot !== block.activeSlot ||
+          predicted.raiseTicks !== block.raiseTicks ||
           predictedWeapon.fireCreditQ8 !== block.fireCreditQ8 ||
           predictedWeapon.shotIndex !== block.shotIndex ||
-          predictedWeapon.shotSeq !== block.shotSeq;
+          predictedWeapon.shotSeq !== block.shotSeq ||
+          predictedWeapon.burstRemaining !== (block.weaponPhase & WEAPON_PHASE.BurstMask) ||
+          predictedWeapon.beamActive !== ((block.weaponPhase & WEAPON_PHASE.BeamActive) !== 0) ||
+          predictedWeapon.charge !== block.charge;
+        // BOTH magazines. The stowed one cannot change while it is stowed, so
+        // in the healthy case this is free — but a swap is exactly when a
+        // disagreement about it would surface, and surfacing it one swap late
+        // means the player fires a magazine that does not exist.
+        for (let i = 0; i < SLOT_COUNT && !ammoDiverged; i++) {
+          const w = predicted.slots[i]!;
+          if (w.ammoMag !== block.slotAmmoMag[i]! || w.ammoReserve !== block.slotAmmoReserve[i]!) {
+            ammoDiverged = true;
+          }
+        }
         if (ammoDiverged) this.stats.ammoCorrections++;
       }
 
@@ -360,9 +449,12 @@ export class Prediction {
       this.stats.adoptions++;
     }
 
-    // Snapshot the acked tick's weapon before the history is trimmed — the
+    // Snapshot the acked tick's loadout before the history is trimmed — the
     // replay needs somewhere to start from.
-    const weaponAtAck = idx !== -1 ? copyWeaponState(this.history[idx]!.weapon, weaponAtAckScratch) : null;
+    const loadoutAtAck =
+      idx !== -1 && !reEquipped
+        ? copyLoadoutState(this.history[idx]!.loadout, loadoutAtAckScratch)
+        : null;
 
     // Retire only what the server has actually consumed. Commands NEWER than
     // the ack are still in flight and must survive: dropping them means the
@@ -373,7 +465,7 @@ export class Prediction {
     while (retire < this.history.length && this.history[retire]!.tick <= ackedTick) retire++;
     this.history.splice(0, retire);
 
-    if (idx !== -1 && error <= CORRECTION_THRESHOLD_M && !ammoDiverged) return;
+    if (idx !== -1 && error <= CORRECTION_THRESHOLD_M && !ammoDiverged && !reEquipped) return;
     if (idx !== -1 && error > CORRECTION_THRESHOLD_M) this.stats.corrections++;
 
     // Remember where we were rendering, so the correction can be absorbed
@@ -382,10 +474,10 @@ export class Prediction {
     const beforeY = this.state.y;
     const beforeZ = this.state.z;
 
-    // The weapon rewinds with the position. `idx` has already been retired
+    // The loadout rewinds with the position. `idx` has already been retired
     // from the history above, so the snapshot of it is taken before the splice.
     this.adoptServerState(block, sx, sy, sz);
-    this.adoptWeapon(block, weaponAtAck);
+    this.adoptLoadout(block, loadoutAtAck);
 
     // Replay every command the server has not consumed yet. The weapon replays
     // with it: a burst that spanned the correction must come out with the same
@@ -397,7 +489,7 @@ export class Prediction {
       stepCharacter(this.state, command, this.world);
       this.stepWeaponFor(command, h.tick, false);
       copyCharacterState(this.state, h.state);
-      copyWeaponState(this.weapon, h.weapon);
+      copyLoadoutState(this.loadout, h.loadout);
       this.stats.replayedCommands++;
     }
     copyCharacterState(this.state, this.prevState);
@@ -439,7 +531,7 @@ export class Prediction {
   }
 
   /**
-   * Take the server's word on ammo, at the acked tick.
+   * Take the server's word on the loadout, at the acked tick.
    *
    * Ammo is the one part of weapon state that CAN legitimately diverge: the
    * server refuses a shot the client predicted, because a command never
@@ -447,26 +539,42 @@ export class Prediction {
    * credit, spray index, bloom — is a pure function of the command stream and
    * needs no correction.
    *
-   * Crucially this rewinds the whole weapon to the acked tick and lets the
+   * Crucially this rewinds the whole loadout to the acked tick and lets the
    * replay below carry it forward again, exactly as it does for position.
    * Assigning the server's magazine to the CURRENT state instead would credit
    * the player with every round fired in the intervening latency.
+   *
+   * The ACTIVE SLOT is adopted for the same reason death is (`SERVER_OWNED_
+   * STATE`): a swap the server refused — because the command was lost, or
+   * because it had us mid-beam and unable to stow — leaves the two holding
+   * different guns, and nothing in the command stream would ever say so again.
    */
-  private adoptWeapon(block: LocalBlock, atTick: WeaponState | null): void {
-    if (this.weaponConfig === null) return;
-    if (atTick !== null) copyWeaponState(atTick, this.weapon);
-    this.weapon.ammoMag = block.ammoMag;
-    this.weapon.ammoReserve = block.ammoReserve;
+  private adoptLoadout(block: LocalBlock, atTick: LoadoutState | null): void {
+    if (atTick !== null) copyLoadoutState(atTick, this.loadout);
+    this.loadout.activeSlot = block.activeSlot;
+    this.loadout.raiseTicks = block.raiseTicks;
+    for (let i = 0; i < SLOT_COUNT; i++) {
+      const w = this.loadout.slots[i]!;
+      w.ammoMag = block.slotAmmoMag[i]!;
+      w.ammoReserve = block.slotAmmoReserve[i]!;
+    }
+    const active = activeWeapon(this.loadout);
     // The fire-rate accumulator and the spray index come across too. Adopting
     // the magazine without them is what made this oscillate: the client would
     // agree on the round count and then fire the NEXT one on a different tick,
     // diverge again, and correct again, forever.
-    this.weapon.fireCreditQ8 = block.fireCreditQ8;
-    this.weapon.shotIndex = block.shotIndex;
+    active.fireCreditQ8 = block.fireCreditQ8;
+    active.shotIndex = block.shotIndex;
     // And the monotonic counter, which keys the random cone: a client replaying
     // from a different `shotSeq` draws its tracer down a different line from
     // the one the server resolved the hit along.
-    this.weapon.shotSeq = block.shotSeq;
+    active.shotSeq = block.shotSeq;
+    // The burst's unspent rounds and the beam's charge. Same argument as the
+    // fire credit, one level up: agreeing about the magazine and disagreeing
+    // about whether the amp is about to discharge is not agreement.
+    active.burstRemaining = block.weaponPhase & WEAPON_PHASE.BurstMask;
+    active.beamActive = (block.weaponPhase & WEAPON_PHASE.BeamActive) !== 0;
+    active.charge = block.charge;
   }
 
   /** Decay the visual correction offset. Called once per rendered frame. */
