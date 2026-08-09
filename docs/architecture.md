@@ -2615,3 +2615,184 @@ That generalises past this weapon: any accent that has to be legible has to be
 wide enough to survive the downsample, and `tracerWidthMetres` at 13 cm for a
 9 mm round is the same trade already made once and already documented in its own
 comment. It is worth stating as a rule rather than rediscovering it per effect.
+
+---
+
+## 27. Polish pass: the gun's distance, the plate, and where a mark lives
+
+Six complaints from a play session, and they split cleanly into two kinds:
+three that are numbers, and three that are the same structural mistake in three
+places. The numbers are in the weapon JSON and need no explanation here. The
+structure is worth writing down, because the structural fault is one this
+document has already made twice under different names.
+
+### 27.1 The rest pose measured the wrong end of the gun
+
+Every weapon shipped with `restZ = −0.21 − lengthMetres/2`, which is the rule
+"put the model's REAR 21 cm in front of the eye". §22.1 records that rule being
+adopted and CLAUDE.md records it as an open question. It is wrong, and the way
+it is wrong explains why it survived: 21 cm sounds close.
+
+`fitModel` centres a model on its own bounds, so the rule fixes the near end and
+lets the far end fall where the length puts it. On the KR-7 that is a muzzle
+1.07 m from the eye and on the ARC-90 1.34 m. A metre of gun stretching away
+toward the crosshair does not read as a weapon being held; it reads as an object
+in the room, which is exactly the report — "the weapons feel too far away from
+the player".
+
+The rule is now "put the MUZZLE at a fixed distance":
+
+    restZ = −(muzzleMetres − lengthMetres/2)
+
+with `muzzleMetres` from 0.42 on the sidearm to 0.86 on the railgun. The rear
+lands at or behind the eye plane, which is where a shouldered weapon's rear is,
+and the part that crosses the near plane was never visible. `restX` and `restY`
+had to come in with it: screen position is the RATIO `x/|z|`, so halving the
+distance while leaving them alone throws the gun into the corner of the frame.
+
+The distances themselves are still sliders and still want a person to sit with
+them. What has changed is which end of the model the number is about.
+
+### 27.2 A mark on a surface is not a point and a normal
+
+The decal was a fixed-size quad, centred on the impact point, oriented by
+`setFromUnitVectors(unitZ, normal)`, in world space, for six seconds. Three
+distinct bugs, all reported from one session:
+
+- **It hangs in the air.** A round that hits a crate leaves its mark at the
+  world position the crate was at. Shove the crate and the hole stays behind.
+- **It peeks over corners.** 13 cm of decal centred within 6.5 cm of an edge
+  hangs off it. On a 56 cm crate that is a quarter of every face.
+- **It has no U axis.** `setFromUnitVectors` picks an arbitrary roll about the
+  normal, so there is no basis in which to say "clip this to the face" even if
+  you wanted to.
+
+The fix is one idea: **a decal is placed in the space of the thing it landed
+on**, with an explicit tangent basis and half-extents already clipped to that
+surface's face. `client/src/game/decals.ts` does the geometry at spawn and
+`useCombatFrame` transforms it back out every frame. For static geometry the
+owner space IS world space and the transform is free; for a crate it is the
+interpolated orientation the renderer already had, so a mark rides the crate
+through being shoved, tumbling and settling with nothing per-frame to maintain
+and nothing on the wire.
+
+Two details are load-bearing:
+
+- **The owning box is the one whose FACE the normal points off**, not the first
+  box that contains the probe point. A crate resting against a wall is inside
+  both, and `CompositeWorld` queries the static half first — so "first
+  containing box" attributes every mark on that crate to the wall, and the mark
+  then refuses to move when the crate does. The candidate is chosen by distance
+  to the expected face plane.
+- **A prop is refitted against its ORIENTED cube**, not against the
+  `DynamicBoxWorld` bound that found it. The bound is the right shape to find a
+  crate with and the wrong one to clip against: a tilted crate's axis-aligned
+  bound is bigger than the crate and none of its faces are the crate's.
+
+Clipping is a slide, then a shrink, and the order matters. A round landing 2 cm
+from an edge leaves a full-size mark 6.5 cm from it — a real chip does not stop
+at the edge, the material past the edge simply is not there to mark. Only a face
+NARROWER than the decal shrinks it.
+
+Bodies get no mark at all. There is nowhere to put one, and art-direction §4
+already says the spray is what carries a hit on flesh; a chip stuck to a player
+in world space is the hovering bug with a person instead of a crate.
+
+### 27.3 The beam was a plate, and the flare is what made it obvious
+
+"The seam (that it's only a plate) is visible" is a precise report and it had
+three causes, only one of which is the obvious one.
+
+**The flare was applied to the column.** `beamFlareMult` is 3.2 and
+`beamGlowMetres` is 1.35, so for the first 130 ms the beam is a 4.3 m wide quad
+passing 60 cm from the shooter's eye. It intersects the floor, and a quad
+intersecting a plane draws a perfectly straight line along the intersection —
+which is the "seam". The flare belongs on the emitter, which is a billboard and
+therefore cannot intersect anything: `beamFlareWidthMult` is what the column
+gets now, and it is 1.5.
+
+**The column had a hard end at the muzzle.** `makeDischargeTexture` faded the
+far end into the impact and left `u = 0` at full alpha, so the beam began as a
+rectangle. For everyone else that rectangle is edge-on at 20 m and invisible;
+for the shooter it is 60 cm away and it is the thing they are looking at. Both
+ends ramp now, measured from the first texel's CENTRE rather than from `u = 0` —
+the same off-by-half-a-texel that §23.3 records for the spark, and
+`nothing has a hard edge` caught it again.
+
+**A cylindrical billboard has no answer for being viewed along its own axis**,
+and the shooter is permanently in that case: their beam runs from the viewmodel
+muzzle to the crosshair. There is no roll that helps, because the quad's
+cross-section is the same 1.35 m however it is rolled, and at 60 cm that is most
+of the frame. So the column narrows as the view lines up with it
+(`beamAxialNarrow`) and the emitter flare takes over — which is also what the
+effect should look like. A beam pointed at you is a dot, not a curtain.
+
+What makes it read as lethal rather than as a light being switched on is not
+width. It is the white-hot filament inside the amber sheath (the same two
+palette stops the tracer already interpolates between — no sixth colour), the
+flare at the emitter, and the arcs.
+
+### 27.4 Arcs, and why the emitter is a clock
+
+The ARC-90 had no particles at all. It has one class now — an `Arc`, a short
+filament that snaps out of the emitter or off whatever the beam is cutting and
+retracts as it dies. A filament rather than a spark because the two say
+different things: a spark is material coming off and an arc is current finding a
+path, and the weapon that leaves scorch marks wants the second one.
+
+It is emitted from `update` on a fixed interval with the remainder carried, NOT
+from the arrival of a sample and NOT as a per-frame probability:
+
+- Hanging it off samples would make the shower stutter with the network, which
+  is the mistake the beam itself avoids by being a level (§26.3).
+- A per-frame probability throws half as many particles at 30 fps as at 60, so
+  the effect silently becomes a function of the machine — the same class of bug
+  as `x -= x * rate * dt` in §22.4, and it gets the same test.
+  `arcsSpawned` exists so that test can count emissions rather than live
+  particles, which are a rate times a lifetime and would hide a doubling.
+
+### 27.5 A beam scorches; it does not chip
+
+`IMPACT` has carried a flags byte since M1 and it has always been zero. This is
+what it was reserved for: `IMPACT_FLAG.Burn`, set from the firing weapon's fire
+mode, because the receiver genuinely cannot work it out — `SHOT_FIRED` names the
+weapon, an impact is a separate event with no weapon on it, and pairing the two
+would mean matching on position and hoping.
+
+The mark is a second texture and a second mesh rather than a tint, because the
+two are opposite shapes. A chip is a bright fractured rim around a dark hole: a
+bullet REMOVES material and the fresh edge catches light. A burn is a black core
+that eats light with a thin ember ring — which the chip's material could not
+draw at all, since it is multiplied by `IMPACT_LUMINANCE`.
+
+Everything else about a burn is a multiplier on a number the bullet impact
+already has, per CLAUDE.md's rule that material changes an impact's proportions
+and never its palette: a smaller arrival flash (a beam arrives continuously, it
+does not crack), more embers thrown slower, smoke instead of dust, a bigger
+mark, and two arcs.
+
+### 27.6 `?hud=0` took the console away, again
+
+§25.3 records the dev panel being deleted for two sins, one of which was that
+`?hud=0` removed its controls, so "the tool and the subject could never be on
+screen together". The console that replaced it was mounted behind the same
+`SHOW_HUD` flag and inherited the bug exactly.
+
+It is worse in the console's case, because `?hud=0` is the mode a frame is
+MEASURED in. `tools/measure-frame.mjs` drives the console to teleport between
+six stations; with no console on the page, six `tp` commands went to the
+document and were discarded. The tool captured six copies of the spawn view and
+reported six numbers, and none of the six was of the station it was labelled
+with. Nothing errored, because a keystroke that lands nowhere raises nothing.
+
+Two fixes, and both were needed:
+
+- The console is mounted whenever dev is on. What `?hud=0` takes away is the
+  one-line HINT, which is the only thing it draws while closed.
+- The driver waits for the input to exist rather than sleeping at it. The
+  console focuses its field in a `requestAnimationFrame`, and the measurement
+  browser runs on SwiftShader at single-digit frame rates, so one frame is over
+  100 ms and the tool's fixed 120 ms wait was a coin toss.
+
+The lesson is the one §25.3 already drew and did not generalise far enough: **a
+dev tool must not be gated on the flag that turns off the thing it measures.**

@@ -24,6 +24,8 @@ import {
   FireMode,
   GREYBOX_M0_WORLD,
   HIT_FLAG,
+  IMPACT_FLAG,
+  IMPACT_MATERIAL,
   PICKUP,
   PROP,
   PROP_STATE,
@@ -74,6 +76,11 @@ import { Interpolator } from "../net/interpolation.ts";
 import { Prediction } from "../net/prediction.ts";
 import { TickSteering } from "../net/tickSteering.ts";
 import { TransportState } from "../net/transport.ts";
+import {
+  createDecalPlacement,
+  fitDecalToCube,
+  fitDecalToWorld,
+} from "./decals.ts";
 import { LOCAL_BEAM_SHOOTER, effects } from "./effects.ts";
 import { InputSampler } from "./input.ts";
 import { gameState } from "./state.ts";
@@ -107,6 +114,8 @@ const shotFiredEvent = {
   subtick: 0,
 };
 const impactEvent = { x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, material: 0, flags: 0 };
+/** Reused by `spawnImpact`; `Effects.impact` copies out of it immediately. */
+const decalPlacement = createDecalPlacement();
 const hitConfirmEvent = { victim: 0, damage: 0, zone: 0, flags: 0 };
 const damageTakenEvent = { attacker: 0, damage: 0, dirYaw: 0 };
 
@@ -469,17 +478,76 @@ export class GameClient {
       // reads as a continuous shower at the point of contact.
       const beaming = cfg.fireMode === FireMode.Beam;
       if (!beaming || shot.shotIndex % BEAM_IMPACT_EVERY === 0) {
-        effects.impact(
-          shot.originX + shot.dirX * t,
-          shot.originY + shot.dirY * t,
-          shot.originZ + shot.dirZ * t,
+        const ix = shot.originX + shot.dirX * t;
+        const iy = shot.originY + shot.dirY * t;
+        const iz = shot.originZ + shot.dirZ * t;
+        this.spawnImpact(
+          ix,
+          iy,
+          iz,
           worldHit.nx,
           worldHit.ny,
           worldHit.nz,
-          worldHit.id === 0 ? 0 : 1,
+          worldHit.id === 0 ? IMPACT_MATERIAL.Concrete : IMPACT_MATERIAL.Metal,
+          beaming,
         );
       }
     }
+  }
+
+  /**
+   * An impact, with its lasting mark placed on whatever it landed on.
+   *
+   * One implementation for both the round the local player just fired and the
+   * `IMPACT` event describing somebody else's, because "where does the mark go"
+   * is not a question the two should be allowed to answer differently — that is
+   * the same rule the sim follows about movement and damage, applied to the one
+   * part of the effect layer that PERSISTS and can therefore be compared.
+   *
+   * A body gets no mark at all. There is nowhere to put one: a chip stuck to a
+   * player in world space is a chip that hangs in the air the moment they walk
+   * away, which is the headline bug this whole path exists to remove, and
+   * art-direction §4 already says the spray is what carries a hit on flesh.
+   */
+  private spawnImpact(
+    x: number,
+    y: number,
+    z: number,
+    nx: number,
+    ny: number,
+    nz: number,
+    material: number,
+    burn: boolean,
+  ): void {
+    let placed = false;
+    if (material !== IMPACT_MATERIAL.Flesh) {
+      const half =
+        feel.view.impactDecalMetres * 0.5 * (burn ? feel.view.burnDecalMult : 1);
+      // Against the SHOT world — every crate, moving or not. The movement world
+      // omits the crates that are in flight, and a crate in flight is the one
+      // you are shooting at.
+      placed = fitDecalToWorld(this.shotCollision, x, y, z, nx, ny, nz, half, decalPlacement);
+      if (placed && decalPlacement.owner !== 0) {
+        // A crate. `DynamicBoxWorld` holds its axis-aligned BOUND, which is the
+        // right shape to find it with and the wrong one to clip against — a
+        // tilted crate's bound is bigger than the crate and none of its faces
+        // are the crate's. Refit against the real oriented cube, which also
+        // puts the mark in the crate's own frame so it rides along.
+        const owner = gameState.remotes.get(decalPlacement.owner);
+        placed =
+          owner !== undefined &&
+          fitDecalToCube(
+            x, y, z, nx, ny, nz,
+            owner.x, owner.y, owner.z,
+            owner.ox, owner.oy, owner.oz, owner.ow,
+            PROP.half,
+            half,
+            decalPlacement.owner,
+            decalPlacement,
+          );
+      }
+    }
+    effects.impact(x, y, z, nx, ny, nz, material, burn, placed ? decalPlacement : null);
   }
 
   /**
@@ -556,7 +624,16 @@ export class GameClient {
       case EventId.IMPACT: {
         readImpact(reader, impactEvent);
         const e = impactEvent;
-        effects.impact(e.x, e.y, e.z, e.nx, e.ny, e.nz, e.material);
+        // The flags byte has been on the wire since M1 and always zero. It says
+        // what KIND of arrival this was, which the receiver cannot work out for
+        // itself: `SHOT_FIRED` names the weapon, but an impact is a separate
+        // event with no weapon on it and there is no reliable way to pair the
+        // two. One bit is cheaper than either alternative.
+        this.spawnImpact(
+          e.x, e.y, e.z, e.nx, e.ny, e.nz,
+          e.material,
+          (e.flags & IMPACT_FLAG.Burn) !== 0,
+        );
         return;
       }
 

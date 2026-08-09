@@ -12,7 +12,7 @@ on its own camera layer, bloom that can only see accents, ordered dither, grain
 and a NEAREST upscale. No TAA. The palette is data with the contrast tables
 asserted, `tools/measure_reference.py` makes art-direction §10's method
 runnable, and the colour budget is **counted** — live in the look HUD and
-offline by driving a real browser through the dev room. 571 tests.
+offline by driving a real browser through the dev room. 610 tests.
 
 **M2 is not finished** for the same shape of reason M1 was not: art-direction
 §11 asks for "one image that would be accepted as the target frame" and there
@@ -40,6 +40,16 @@ could have caught because none of the GLSL had ever been compiled — the frame
 was two stops too dark, the accent buffer was cleared to `void` and added to
 every pixel, the greybox was lit brightly enough that accents clamped to white
 and stopped being colour, and the draw-call readout said 1.
+
+**§27 is a polish pass on the weapons, and it is the fourth.** Six complaints
+from a play session; three were numbers and three were the same structural
+mistake in three places. The rest pose fixed the wrong END of the gun (stock at
+21 cm, muzzle wherever the length landed it). A decal was a world-space quad, so
+it hung in the air when the crate moved and hung over every corner it landed
+near. And the discharge beam applied its catch flare to the COLUMN, which put a
+4.3 m quad 60 cm from the shooter's eye — the "seam" was that quad intersecting
+the floor. `?hud=0` also turned out to be hiding the console from the frame
+check, which had therefore been measuring six copies of the spawn view.
 
 Read `README.md` for how to run it.
 
@@ -148,6 +158,13 @@ These are the ones that get violated by accident. Several should be CI checks
   frame, and `?hud=0` took its controls away with it, so the tool and the
   subject could never be on screen together. It is a console now
   (`client/src/ui/Console.tsx`), one key, and **no dev key bindings at all**.
+- **And a dev tool must not be gated on the flag that turns off the thing it
+  measures.** The console inherited the panel's exact sin: it was mounted behind
+  `SHOW_HUD`, and `?hud=0` is the mode `tools/measure-frame.mjs` runs in — so
+  six `tp` commands went to a page with no console on it and the tool captured
+  six copies of the spawn view under six station names. Nothing errored, because
+  a keystroke that lands nowhere raises nothing. `?hud=0` takes away the HINT.
+  §27.6.
 - **Every look constant is a `leva` value in the look lab**, on the same terms as
   gun feel, with honest units — AO radius in metres, dither in output
   quantisation steps. `client/src/feel/look.ts`.
@@ -296,6 +313,45 @@ These are the ones that get violated by accident. Several should be CI checks
   concrete. Burst, debris, dust, then the mark. A single quad on a wall is a
   placeholder, and it survived two milestones because no test asserted that a
   round arriving produced anything in particular. §23.
+- **A decal lives in the space of the thing it landed ON, never in the world.**
+  A mark on a crate expressed in world space is a bullet hole hanging in mid-air
+  the moment anyone shoves the crate. It is a position, a normal and a TANGENT
+  in the owner's frame plus half-extents already clipped to that face, and the
+  render layer transforms it back out — which costs nothing per frame, nothing
+  on the wire, and gets rotation for free. `client/src/game/decals.ts`, §27.2.
+- **Clip a decal to its face by SLIDING it, then shrinking.** A round landing
+  2 cm from an edge leaves a full-size mark 6.5 cm from it: a chip does not stop
+  at the edge, the material past the edge is not there to mark. Only a face
+  narrower than the decal shrinks it. And **a body gets no mark at all** —
+  there is nowhere to put one that will still be there in a second.
+- **The box a mark belongs to is the one whose FACE the normal points off**, not
+  the first box containing the point. A crate against a wall is inside both and
+  the static world is queried first, so "first hit wins" glues every mark on
+  that crate to the wall behind it. And refit a prop against its ORIENTED cube:
+  the `DynamicBoxWorld` bound is the right shape to find it with and the wrong
+  one to clip against.
+- **A quad that spans the world cannot take a flare; a billboard can.** The
+  discharge multiplied its 1.35 m sheath by 3.2 on the tick it caught, which is
+  a 4.3 m quad 60 cm from the shooter's eye — it intersects the floor, and a
+  plane intersection is a dead straight line. That line IS "you can see it is
+  only a plate". Flares belong on the emitter orb, which cannot intersect
+  anything. §27.3.
+- **A cylindrical billboard has no answer for being viewed along its own axis,**
+  and the shooter is permanently in that case — their beam runs from the
+  viewmodel muzzle to the crosshair. No roll helps, because the cross-section is
+  the same however it is rolled. Narrow the column as the view aligns and let
+  the emitter flare take over; a beam pointed at you is a dot, not a curtain.
+- **A particle emitter is a CLOCK with the remainder carried,** never a
+  per-frame probability and never a hook on packet arrival. A probability throws
+  half as many particles at 30 fps as at 60 — the same bug as `x -= x*rate*dt`,
+  in a costume. Count emissions, not live particles, or the test is measuring a
+  rate times a lifetime and a doubling hides inside it.
+- **The viewmodel's rest pose measures the MUZZLE, not the stock.** `fitModel`
+  centres a model on its own bounds, so fixing the near end lets the far end
+  land wherever the length puts it: "rear 21 cm from the eye" is a 1.07 m muzzle
+  on the KR-7 and reads as an object out in the room rather than a gun being
+  held. `restZ = −(muzzleMetres − lengthMetres/2)`, and `restX`/`restY` scale
+  with the distance because screen position is the ratio `x/|z|`.
 - **Material changes an impact's PROPORTIONS, never its colour.** There is no
   impact palette because impacts are luminance; concrete dusts and barely
   sparks, metal sparks and barely dusts, flesh sprays the one hue on the list.
@@ -461,7 +517,7 @@ are in `shared/src/config/weapons/`; what they are FOR is here.
 |---|---|---|
 | **KR-7 WARDEN** | primary | 620 RPM, 27 dmg. The workhorse — four body shots, a learnable spray, always a defensible answer. The gun everything else is measured against. |
 | **WSP-4 STILETTO** | primary | 1020 RPM, 17 dmg, brutal falloff past 14 m. Overwhelming volume inside a room and nearly useless outside one. Six hits to kill in the time the KR-7 lands four. |
-| **PLR-3 TRIDENT** | primary | 3-round burst at 1500 RPM with a 0.23 s cooldown, 34 dmg. One burst inside 26 m kills; two outside it. The whole weapon is "land the burst, they drop", and the burst is committed the instant you press. |
+| **PLR-3 TRIDENT** | primary | 3-round burst at 1080 RPM with a 0.23 s cooldown, 34 dmg. One burst inside 26 m kills; two outside it. The whole weapon is "land the burst, they drop", and the burst is committed the instant you press. The burst spans 0.11 s — it was 0.08 s, which was fast enough that the three rounds read as one. |
 | **ARC-90 CINDER** | primary | 0.73 s wind-up, then 2.5 seconds of continuous piercing beam at 330 dps through up to six bodies, then 0.8 s of venting. No cone, no falloff, no way to stop it once it catches. A siege weapon you point at a corridor. |
 | **VK-9** | secondary | 220 RPM, 50 dmg. A tank shell in a pistol frame. The M1 reference gun, now in the hand it always belonged in. |
 
@@ -605,22 +661,32 @@ five models are wired in, each named by its own weapon's config. Audio has got
 ARC-90 needs a shape nothing else does — a wind-up, a catch, a two-and-a-half
 second loop and a vent. Its whole legibility to an enemy is currently visual.
 
-Blocking **weapon sign-off** specifically, on top of that: nobody has sat with
+Blocking **weapon sign-off** specifically, on top of that: nobody has signed off
 the viewmodel poses. The ORIENTATION is settled — all five models are authored
 muzzle-at-−X, established by rasterising each glb and looking at it, so `yawDeg`
-is −90 and none of them overrides it (`docs/architecture.md` §26.1). What is
-still open is the REST POSE, and it has one specific problem: `restZ` is
-`−0.21 − lengthMetres/2` for every weapon, so all five sit with their stock
-21 cm from the eye and swallow the lower-right quadrant of the frame. Pushing
-them back needs `restX`/`restY` to grow with the distance or the gun drifts into
-the middle of the screen, which is worse. That coupling is the argument for a
-narrower viewmodel FOV, and it is not built. Every value is a live slider.
+is −90 and none of them overrides it (`docs/architecture.md` §26.1). The REST
+POSE has now had one pass against a real frame, and the rule it was built on
+turned out to be measuring the wrong end: `restZ` was `−0.21 − lengthMetres/2`
+for every weapon, which fixes the STOCK 21 cm from the eye and lets the muzzle
+land wherever the length puts it — 1.07 m on the KR-7, 1.34 m on the ARC-90. A
+metre of gun stretching toward the crosshair is what "the weapons feel too far
+away" is describing. It is `restZ = −(muzzleMetres − lengthMetres/2)` now, with
+`restX`/`restY` scaled to match (§27.1). Still every value is a live slider, and
+the distances themselves want a person to sit with them. A narrower viewmodel
+FOV is still not built and is still the right long-term answer.
 
 The beam's size is **no longer unmeasured**: the ARC-90's full 28 m discharge
 peaks at **1.53% accent coverage** at 1280×720 against art-direction's 3% target
 and 5% hard fail. Narrower is not better — at 0.38 m the glow is sub-pixel
 against the 320×180 internal target for most of its length and the weapon
 disappears, which is what settled `beamGlowMetres` at 1.35.
+
+Since the polish pass it peaks at **0.4%**, and that is a saving rather than a
+loss: what went was the catch flare being applied to the COLUMN (a 4.3 m quad
+60 cm from your own eye) and the column staying full width when you are looking
+straight down it, which are the two things that made it read as a plate rather
+than as a beam. §27.3. There is a lot of budget left, and the arcs and the
+emitter flare are where it should go.
 
 Blocking M2 **sign-off**: font licensing (a JP glyph set is a very different cost
 from Latin-only), a reference for the data cores (`core.green` is invented — no

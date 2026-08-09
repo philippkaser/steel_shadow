@@ -70,6 +70,23 @@ export const IMPACT_MATERIAL = {
   Flesh: 2,
 } as const;
 
+/**
+ * `IMPACT` flags. Append-only, same as everything else on the wire.
+ *
+ * The byte has been in the payload since M1 and was always zero, which was a
+ * reservation rather than an oversight — this is what it was reserved for.
+ *
+ * It says what KIND of arrival this was, which the receiver genuinely cannot
+ * derive: `SHOT_FIRED` names the weapon, but an impact is a separate event with
+ * no weapon on it, and pairing the two would mean matching on position and
+ * hoping. `Burn` is the difference between a bullet hole and a scorch mark, and
+ * it is the whole cost of telling them apart.
+ */
+export const IMPACT_FLAG = {
+  /** A beam weapon did this: it chars the surface rather than chipping it. */
+  Burn: 1 << 0,
+} as const;
+
 /** Largest payload any event writes. Checked when queueing. */
 export const MAX_EVENT_PAYLOAD = 32;
 

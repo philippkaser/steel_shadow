@@ -431,6 +431,35 @@ export interface ViewFeel {
    */
   beamFlareSeconds: number;
   beamFlareMult: number;
+  /**
+   * How much of that flare the COLUMN takes, as its own multiplier.
+   *
+   * Separate from `beamFlareMult`, which is now the orbs' alone, because the
+   * two are at wildly different distances from the eye and one number could
+   * not be right for both: ×3.2 on a 1.35 m sheath is a 4.3 m wide quad 60 cm
+   * from the shooter's face, and what that reads as is not a flare, it is the
+   * frame going amber and a hard-edged wedge where the quad crosses the floor.
+   * The flare belongs at the emitter — which is a billboard, and therefore
+   * cannot intersect anything.
+   */
+  beamFlareWidthMult: number;
+  /**
+   * How narrow the column goes when you are looking straight down it, as a
+   * fraction of its width.
+   *
+   * The one case a cylindrical billboard cannot serve, and the shooter is in it
+   * permanently: their own beam runs from the viewmodel muzzle to the
+   * crosshair, so it is always within a few degrees of the view axis. A quad
+   * seen end-on has no length to spend its gradient over, so its cross-section
+   * falloff compresses into a couple of pixels and the soft column becomes a
+   * hard-edged wedge across the frame — which is exactly what "you can see it
+   * is only a plate" is describing.
+   *
+   * So the width collapses as the view aligns with the axis, and the emitter
+   * flare takes over. That is also what the effect should look like: a beam
+   * pointed at you is a dot, not a curtain.
+   */
+  beamAxialNarrow: number;
   /** How hard the beam's own light drives the muzzle light, 0..1 of a shot. */
   beamLightMult: number;
   /**
@@ -450,6 +479,46 @@ export interface ViewFeel {
   /** How much the contact glow breathes, 0..1, and how fast in Hz. */
   beamContactPulse: number;
   beamContactHz: number;
+  /**
+   * How wide the flare AT THE EMITTER is, metres, and how hard it breathes.
+   *
+   * The beam had a glow where it landed and nothing at all where it came from,
+   * which is backwards for the local player: the far end of your own beam is a
+   * point on the crosshair and the near end is the half metre of it you are
+   * actually looking at. It is also what covers the seam — a column drawn as a
+   * quad has a hard rectangular end at the muzzle, and it is unmissable when
+   * you are sighting nearly along it (`render/localMuzzle.ts` makes the same
+   * argument about tracers).
+   */
+  beamMuzzleMetres: number;
+  beamMuzzlePulse: number;
+  /**
+   * The arcs — the discharge's particles. `docs/architecture.md` §23.
+   *
+   * Rate, life, length and width in honest units: arcs per second from each
+   * end of the beam, seconds each one lives, and metres. The rate is per END,
+   * so a live beam throws twice this many.
+   */
+  beamArcHz: number;
+  beamArcSeconds: number;
+  beamArcMetres: number;
+  beamArcWidthMetres: number;
+
+  // --- what a BURN does differently ------------------------------------------
+  //
+  // A beam does not chip a surface, it cooks it. Material changes an impact's
+  // PROPORTIONS, never its palette (CLAUDE.md), so every one of these is a
+  // multiplier on a number the bullet impact already has.
+  /** The arrival flash is smaller: a beam arrives continuously, it does not crack. */
+  burnBurstMult: number;
+  /** More embers, thrown slower — material boiling off rather than shattering. */
+  burnDebrisMult: number;
+  burnDebrisSpeedMult: number;
+  /** Smoke instead of dust: bigger, and it hangs around. */
+  burnSmokeMult: number;
+  burnSmokeSecondsMult: number;
+  /** How much bigger the scorch mark is than a bullet chip. */
+  burnDecalMult: number;
   /**
    * Metres across the charge orb gets at full charge.
    *
@@ -773,14 +842,28 @@ function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
     // Four times a tracer. A tracer is a round in flight and wants to be
     // legible; this is a column of plasma and wants to be the widest thing in
     // the frame apart from the room.
-    beamCoreMetres: 0.5,
+    beamCoreMetres: 0.62,
     beamGlowMetres: 1.35,
     beamFlareSeconds: 0.13,
     beamFlareMult: 3.2,
+    beamFlareWidthMult: 1.5,
+    beamAxialNarrow: 0.45,
     beamLightMult: 0.55,
-    beamContactMetres: 1.1,
+    beamContactMetres: 1.5,
     beamContactPulse: 0.22,
     beamContactHz: 11,
+    beamMuzzleMetres: 0.62,
+    beamMuzzlePulse: 0.3,
+    beamArcHz: 34,
+    beamArcSeconds: 0.09,
+    beamArcMetres: 0.6,
+    beamArcWidthMetres: 0.075,
+    burnBurstMult: 0.55,
+    burnDebrisMult: 1.6,
+    burnDebrisSpeedMult: 0.5,
+    burnSmokeMult: 1.7,
+    burnSmokeSecondsMult: 1.6,
+    burnDecalMult: 1.9,
     chargeMetres: 0.42,
     chargeFovDeg: 7,
     chargeTrauma: 0.28,

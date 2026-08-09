@@ -486,14 +486,38 @@ function parseBeam(key: string, raw: unknown, mode: FireMode): BeamConfig {
  * adding one after an animation pass.
  */
 const VIEWMODEL_POSE_DEFAULTS = {
-  restX: 0.13,
-  restY: -0.12,
-  // `fitModel` centres a model on its own bounds, so a weapon of length L
-  // straddles this point by L/2 in each direction. restZ therefore has to scale
-  // with the gun: at −0.25 a 1.12 m railgun puts 56 cm of itself behind the
-  // camera and the remainder across the entire frame. Every weapon longer than
-  // the pistol overrides this.
-  restZ: -0.32,
+  restX: 0.145,
+  restY: -0.115,
+  /**
+   * How far in front of the eye the model's CENTRE sits.
+   *
+   * `fitModel` centres a model on its own bounds, so a weapon of length L
+   * straddles this point by L/2 in each direction, and the number that decides
+   * how the gun READS is where each of those two ends lands:
+   *
+   *     muzzle = |restZ| + L/2      rear = |restZ| − L/2   (negative = behind)
+   *
+   * Every weapon was authored to `restZ = −0.21 − L/2`, which is the rule
+   * "put the REAR 21 cm in front of the eye". That is where "the weapons feel
+   * too far away" comes from and it is not a matter of taste: a gun whose rear
+   * is 21 cm clear of your face is a gun being held out at arm's length, and
+   * the 1.07 m muzzle it implies on the KR-7 lands the barrel most of the way
+   * to the crosshair, so the weapon reads as an object out in the room rather
+   * than as one you are holding.
+   *
+   * The rule now is "put the MUZZLE at a fixed distance", which is the end the
+   * eye actually judges:
+   *
+   *     restZ = −(muzzleMetres − L/2)
+   *
+   * with `muzzleMetres` around 0.35 for a sidearm and 0.68–0.80 for something
+   * with a stock. The rear ends up at or behind the eye plane, which is where
+   * a shouldered weapon's rear IS; the part of the model that crosses the near
+   * plane was never visible anyway. `restX`/`restY` shrink with the distance —
+   * screen position is the RATIO x/|z|, so leaving them alone while halving the
+   * distance would throw the gun into the corner of the frame.
+   */
+  restZ: -0.24,
   lengthMetres: 0.22,
   /**
    * How the model is turned to face down the camera's forward axis.

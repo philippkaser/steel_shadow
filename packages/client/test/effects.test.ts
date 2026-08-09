@@ -17,11 +17,15 @@ import { IMPACT_MATERIAL } from "@steel/shared";
 import { Effects } from "../src/game/effects.ts";
 import { feel, resetFeel } from "../src/feel/config.ts";
 import {
+  makeArcTexture,
   makeChipTexture,
+  makeDischargeTexture,
   makePuffTexture,
+  makeScorchTexture,
   makeSparkTexture,
   makeTracerTexture,
 } from "../src/render/impactTextures.ts";
+import { createDecalPlacement } from "../src/game/decals.ts";
 
 beforeEach(() => {
   resetFeel();
@@ -75,6 +79,112 @@ describe("an impact is an event, not a decal", () => {
     fx.impact(0, 0, 0, 0, 1, 0, IMPACT_MATERIAL.Concrete);
     fx.impact(0, 0, 0, 0, 1, 0, IMPACT_MATERIAL.Metal);
     expect(live(fx.debris).some((d) => d.blood)).toBe(false);
+  });
+});
+
+describe("the mark an impact leaves", () => {
+  test("carries the placement it was given, in owner space", () => {
+    const fx = new Effects();
+    const decal = createDecalPlacement();
+    decal.owner = 12;
+    decal.x = 0.28;
+    decal.y = -0.1;
+    decal.z = 0.04;
+    decal.nx = 1;
+    decal.ny = 0;
+    decal.nz = 0;
+    decal.tx = 0;
+    decal.tz = 1;
+    decal.halfU = 0.03;
+    decal.halfV = 0.065;
+    fx.impact(9, 9, 9, 1, 0, 0, IMPACT_MATERIAL.Metal, false, decal);
+    const im = live(fx.impacts)[0]!;
+    expect(im.hasDecal).toBe(true);
+    expect(im.owner).toBe(12);
+    // The decal frame is the crate's, and the EVENT position is the world's.
+    // Conflating the two is how a bullet hole ends up in the middle of a room.
+    expect(im.dx).toBeCloseTo(0.28, 9);
+    expect(im.halfU).toBeCloseTo(0.03, 9);
+    expect(im.halfV).toBeCloseTo(0.065, 9);
+    expect(im.x).toBe(9);
+  });
+
+  test("is left off entirely when there is nothing to stick it to", () => {
+    const fx = new Effects();
+    // What a hit on a PLAYER passes. The burst and the spray still fire; there
+    // is simply nowhere to put a lasting mark, because the surface walks away.
+    fx.impact(1, 2, 3, 0, 1, 0, IMPACT_MATERIAL.Flesh);
+    const im = live(fx.impacts)[0]!;
+    expect(im.hasDecal).toBe(false);
+    expect(live(fx.debris).length).toBeGreaterThan(2);
+  });
+});
+
+describe("a burn is not a bullet hole", () => {
+  test("changes the impact's proportions and nothing else", () => {
+    const chip = new Effects();
+    chip.impact(0, 0, 0, 0, 1, 0, IMPACT_MATERIAL.Concrete, false);
+    const burn = new Effects();
+    burn.impact(0, 0, 0, 0, 1, 0, IMPACT_MATERIAL.Concrete, true);
+
+    expect(live(burn.impacts)[0]!.burn).toBe(true);
+    expect(live(chip.impacts)[0]!.burn).toBe(false);
+    // More material coming off, thrown slower — boiling, not shattering.
+    expect(live(burn.debris).length).toBeGreaterThan(live(chip.debris).length);
+    const speed = (fx: Effects): number => {
+      const d = live(fx.debris)[0]!;
+      return Math.hypot(d.vx, d.vy, d.vz);
+    };
+    expect(speed(burn)).toBeLessThan(speed(chip));
+    // Smoke rather than dust: bigger and longer-lived.
+    expect(live(burn.dust)[0]!.size).toBeGreaterThan(live(chip.dust)[0]!.size);
+    expect(live(burn.dust)[0]!.decayPerSec).toBeLessThan(live(chip.dust)[0]!.decayPerSec);
+    // And current finding a way out, which a bullet never produces.
+    expect(live(burn.arcs).length).toBeGreaterThan(0);
+    expect(live(chip.arcs).length).toBe(0);
+  });
+});
+
+describe("the discharge throws arcs at a fixed RATE", () => {
+  /**
+   * The trap this is here for: an emitter driven by a per-frame probability
+   * throws half as many particles at 30 fps as at 60, so the effect quietly
+   * becomes a function of the machine. Same class of bug as `x -= x * rate*dt`,
+   * and the same fix — a clock with the remainder carried.
+   */
+  function arcsOverASecond(step: number): number {
+    const fx = new Effects();
+    // Refreshed every step, exactly as an arriving sample would — a beam is a
+    // level, and one left to expire is not the thing being measured.
+    for (let t = 0; t < 1; t += step) {
+      fx.beam(1, 0, 0, 0, 0, 0, -1, 20);
+      fx.update(step);
+    }
+    return fx.arcsSpawned;
+  }
+
+  test("does not depend on the frame rate", () => {
+    const at30 = arcsOverASecond(1 / 30);
+    const at120 = arcsOverASecond(1 / 120);
+    expect(at30).toBeGreaterThan(20);
+    // Within a tenth of each other. Exact equality would be asserting the
+    // sampling rather than the emission rate.
+    expect(Math.abs(at120 - at30) / at30).toBeLessThan(0.1);
+    // Two ends of the beam, at `beamArcHz` each.
+    expect(at30).toBeCloseTo(feel.view.beamArcHz * 2, -1);
+  });
+
+  test("stops when the beam does", () => {
+    const fx = new Effects();
+    fx.beam(1, 0, 0, 0, 0, 0, -1, 20);
+    for (let i = 0; i < 6; i++) fx.update(1 / 60);
+    expect(live(fx.arcs).length).toBeGreaterThan(0);
+    fx.endBeam(1);
+    const after = fx.arcsSpawned;
+    // Long enough for every live arc to expire, and for a leak to show.
+    for (let i = 0; i < 40; i++) fx.update(0.05);
+    expect(live(fx.arcs).length).toBe(0);
+    expect(fx.arcsSpawned).toBe(after);
   });
 });
 
@@ -223,9 +333,15 @@ describe("the generated textures", () => {
   test("nothing has a hard edge", () => {
     const cases = [
       ["chip", makeChipTexture()],
+      ["scorch", makeScorchTexture()],
       ["puff", makePuffTexture()],
       ["spark", makeSparkTexture()],
       ["beam", makeTracerTexture()],
+      ["arc", makeArcTexture()],
+      // The discharge column reaches zero at BOTH ends now. It did not at the
+      // muzzle, and that hard rectangle 60 cm from the shooter's eye is most of
+      // what "you can see it is only a plate" was describing.
+      ["discharge", makeDischargeTexture()],
     ] as const;
     const hard: string[] = [];
     for (const [name, texture] of cases) {
@@ -269,6 +385,36 @@ describe("the generated textures", () => {
    * up — bright centre, dark edge — it reads as a splodge of paint, which is
    * what the flat quad it replaces was doing by having no structure at all.
    */
+  /**
+   * And the burn is the OPPOSITE shape, which is the whole point of it being a
+   * second texture rather than the same one tinted. A chip is a bright rim
+   * around a dark hole because a bullet removes material and the fresh edge
+   * catches light; a scorch is a black core that eats light with a thin ember
+   * edge. If this ever came out bright in the middle, a beam would be leaving
+   * bullet holes again with extra steps.
+   */
+  test("the scorch is a dark core with a hot rim", () => {
+    const texture = makeScorchTexture();
+    const { width, height } = texture.image as { width: number; height: number };
+    const data = texture.image.data as Uint8Array;
+    const cx = width >> 1;
+    const cy = height >> 1;
+    const centreValue = data[(cy * width + cx) * 4]!;
+    const centreAlpha = alphaAt(data, width, cx, cy);
+    // Opaque and black in the middle: that is char.
+    expect(centreValue).toBeLessThan(20);
+    expect(centreAlpha).toBeGreaterThan(140);
+    // And a hot ring out near the boundary of the burn.
+    let rimValue = 0;
+    for (let a = 0; a < 32; a++) {
+      const t = (a / 32) * Math.PI * 2;
+      const x = Math.round(cx + Math.cos(t) * width * 0.37);
+      const y = Math.round(cy + Math.sin(t) * height * 0.37);
+      rimValue = Math.max(rimValue, data[(y * width + x) * 4]!);
+    }
+    expect(rimValue).toBeGreaterThan(120);
+  });
+
   test("the chip is a bright rim around a dark centre", () => {
     const texture = makeChipTexture();
     const { width, height } = texture.image as { width: number; height: number };

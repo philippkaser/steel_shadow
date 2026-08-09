@@ -43,6 +43,7 @@ import { useLayoutEffect, useMemo, useRef } from "react";
 import type { InstancedMesh } from "three";
 import { AdditiveBlending, Color } from "three";
 import {
+  MAX_ARCS,
   MAX_BEAMS,
   MAX_BURSTS,
   MAX_DEBRIS,
@@ -53,8 +54,10 @@ import {
 } from "../game/effects.ts";
 import { makeMuzzleFlashTexture } from "./accentTextures.ts";
 import {
+  makeArcTexture,
   makeChipTexture,
   makePuffTexture,
+  makeScorchTexture,
   makeSparkTexture,
   makeDischargeTexture,
   makeTracerTexture,
@@ -77,6 +80,7 @@ export function Combat() {
   const flashes = useRef<InstancedMesh>(null);
   const tracers = useRef<InstancedMesh>(null);
   const impacts = useRef<InstancedMesh>(null);
+  const scorches = useRef<InstancedMesh>(null);
   const bursts = useRef<InstancedMesh>(null);
   const debris = useRef<InstancedMesh>(null);
   const blood = useRef<InstancedMesh>(null);
@@ -84,11 +88,14 @@ export function Combat() {
   const beamCores = useRef<InstancedMesh>(null);
   const beamGlows = useRef<InstancedMesh>(null);
   const beamHits = useRef<InstancedMesh>(null);
+  const beamMuzzles = useRef<InstancedMesh>(null);
+  const arcs = useRef<InstancedMesh>(null);
   const charge = useRef<InstancedMesh>(null);
-  useCombatFrame(
+  useCombatFrame({
     flashes,
     tracers,
     impacts,
+    scorches,
     bursts,
     debris,
     blood,
@@ -96,8 +103,10 @@ export function Combat() {
     beamCores,
     beamGlows,
     beamHits,
+    beamMuzzles,
+    arcs,
     charge,
-  );
+  });
 
   // One upload each, disposed with the component. Not module constants: a
   // texture outliving the WebGL context it was uploaded to is how a map change
@@ -106,10 +115,12 @@ export function Combat() {
     () => ({
       flash: makeMuzzleFlashTexture(),
       chip: makeChipTexture(),
+      scorch: makeScorchTexture(),
       puff: makePuffTexture(),
       beam: makeTracerTexture(),
       discharge: makeDischargeTexture(),
       spark: makeSparkTexture(),
+      arc: makeArcTexture(),
     }),
     [],
   );
@@ -150,6 +161,12 @@ export function Combat() {
     beamCores.current?.layers.set(ACCENT_LAYER);
     beamGlows.current?.layers.set(ACCENT_LAYER);
     beamHits.current?.layers.set(ACCENT_LAYER);
+    beamMuzzles.current?.layers.set(ACCENT_LAYER);
+    // The arcs are the discharge in filament form — same two palette stops, so
+    // they are the same accent, not a sixth colour. They are also the cheapest
+    // accent in the frame: a 50 cm filament for 90 ms is a handful of pixels,
+    // which is what makes it affordable to throw 52 of them a second.
+    arcs.current?.layers.set(ACCENT_LAYER);
     charge.current?.layers.set(ACCENT_LAYER);
 
     // Per-instance opacity, so `life` can drive the fade directly. Without it
@@ -159,6 +176,7 @@ export function Combat() {
       flashes,
       tracers,
       impacts,
+      scorches,
       bursts,
       debris,
       blood,
@@ -166,6 +184,8 @@ export function Combat() {
       beamCores,
       beamGlows,
       beamHits,
+      beamMuzzles,
+      arcs,
       charge,
     ]) {
       if (ref.current !== null) enableInstanceAlpha(ref.current);
@@ -224,7 +244,13 @@ export function Combat() {
 
       {/* The decal. Textured now — an irregular bright fractured rim around a
           dark centre, which is what a fresh crater looks like. The flat pale
-          square this replaces read as a sticker because it was one. */}
+          square this replaces read as a sticker because it was one.
+
+          Its matrix is no longer "billboard the normal and scale uniformly":
+          `useCombatFrame` builds it from the tangent basis and the CLIPPED
+          half-extents `game/decals.ts` worked out, in the space of whatever was
+          hit. That is what keeps a mark inside the face it landed on and what
+          makes one on a crate ride the crate. */}
       <instancedMesh
         ref={impacts}
         args={[undefined, undefined, MAX_IMPACTS]}
@@ -234,6 +260,26 @@ export function Combat() {
         <meshBasicMaterial
           map={textures.chip}
           color={new Color(IMPACT_LUMINANCE)}
+          transparent
+          depthWrite={false}
+          toneMapped={false}
+        />
+      </instancedMesh>
+
+      {/* The BURN. Same pool, same placement, a different mark.
+          A second mesh rather than a second texture on the first one because
+          the two are opposite shapes and cannot share a material: a chip is a
+          bright rim multiplied by `IMPACT_LUMINANCE`, and a scorch is mostly
+          opaque black with a hot edge, which that tint would eat. White here,
+          so the texture's own values arrive unmultiplied. */}
+      <instancedMesh
+        ref={scorches}
+        args={[undefined, undefined, MAX_IMPACTS]}
+        frustumCulled={false}
+      >
+        <planeGeometry args={[1, 1]} />
+        <meshBasicMaterial
+          map={textures.scorch}
           transparent
           depthWrite={false}
           toneMapped={false}
@@ -290,7 +336,11 @@ export function Combat() {
           Same cylindrical billboard as the tracer — see `useCombatFrame` — so
           the column keeps its own axis and rolls to face the viewer instead of
           swinging off the line it is actually killing along. */}
-      <instancedMesh ref={beamGlows} args={[undefined, undefined, MAX_BEAMS]} frustumCulled={false}>
+      <instancedMesh
+        ref={beamGlows}
+        args={[undefined, undefined, MAX_BEAMS]}
+        frustumCulled={false}
+      >
         <planeGeometry args={[1, 1]} />
         <meshBasicMaterial
           map={textures.discharge}
@@ -301,7 +351,11 @@ export function Combat() {
           toneMapped={false}
         />
       </instancedMesh>
-      <instancedMesh ref={beamCores} args={[undefined, undefined, MAX_BEAMS]} frustumCulled={false}>
+      <instancedMesh
+        ref={beamCores}
+        args={[undefined, undefined, MAX_BEAMS]}
+        frustumCulled={false}
+      >
         <planeGeometry args={[1, 1]} />
         <meshBasicMaterial
           map={textures.discharge}
@@ -326,6 +380,40 @@ export function Combat() {
         <meshBasicMaterial
           map={textures.flash}
           color={new Color(ACCENT.muzzleMid)}
+          transparent
+          blending={AdditiveBlending}
+          depthWrite={false}
+          toneMapped={false}
+        />
+      </instancedMesh>
+
+      {/* Where the beam LEAVES. The other half of the same argument as the
+          contact glow, and the more important half for the person firing: the
+          far end of your own beam is a point on the crosshair and the near end
+          is the half metre of it you are looking straight down. It is also what
+          hides the seam — a quad has to start somewhere, and a flare over that
+          somewhere is cheaper and better than any amount of texture ramp. */}
+      <instancedMesh
+        ref={beamMuzzles}
+        args={[undefined, undefined, MAX_BEAMS]}
+        frustumCulled={false}
+      >
+        <planeGeometry args={[1, 1]} />
+        <meshBasicMaterial
+          map={textures.flash}
+          transparent
+          blending={AdditiveBlending}
+          depthWrite={false}
+          toneMapped={false}
+        />
+      </instancedMesh>
+
+      {/* The arcs. One instanced draw for every filament in the raid, on the
+          accent layer with the beam they came off. */}
+      <instancedMesh ref={arcs} args={[undefined, undefined, MAX_ARCS]} frustumCulled={false}>
+        <planeGeometry args={[1, 1]} />
+        <meshBasicMaterial
+          map={textures.arc}
           transparent
           blending={AdditiveBlending}
           depthWrite={false}

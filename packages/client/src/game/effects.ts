@@ -13,6 +13,7 @@
 
 import { IMPACT_MATERIAL, hash32 } from "@steel/shared";
 import { feel } from "../feel/config.ts";
+import type { DecalPlacement } from "./decals.ts";
 
 export const MAX_FLASHES = 16;
 export const MAX_TRACERS = 64;
@@ -36,6 +37,15 @@ export const MAX_DEBRIS = 192;
 export const MAX_DUST = 48;
 /** One live beam per player in a raid, and no more — see `Beam`. */
 export const MAX_BEAMS = 8;
+/**
+ * Electrical arcs — the discharge weapon's own particle.
+ *
+ * Sized off what a single ARC-90 can have live at once: it throws them at
+ * `beamArcHz` from both ends of the beam for the whole discharge, and each one
+ * lives `beamArcSeconds`. At 26 Hz × 2 ends × 0.09 s that is under five, so 48
+ * covers two people discharging at each other with the wind-up arcs on top.
+ */
+export const MAX_ARCS = 48;
 /**
  * The shooter id the local player's own beam carries.
  *
@@ -84,8 +94,23 @@ export interface Tracer {
   local: boolean;
 }
 
+/**
+ * The mark a round leaves — the part that PERSISTS.
+ *
+ * Everything here except `material`, `burn` and the timers is a
+ * `DecalPlacement` (see `decals.ts`): a position, a normal and a tangent in the
+ * space of whatever was hit, plus half-extents already clipped to that
+ * surface's face. `owner` is 0 for static geometry and an entity id for a
+ * physics prop, and it is the whole of what stops a bullet hole hanging in the
+ * air after somebody shoves the crate it is on.
+ *
+ * `active` and `hasDecal` are separate flags on purpose. An impact on a PLAYER
+ * still has to fire its burst, its blood and its hitmarker; what it must not do
+ * is leave a chip floating where that player used to be standing.
+ */
 export interface Impact {
   active: boolean;
+  /** World position of the ARRIVAL — what the burst, debris and dust use. */
   x: number;
   y: number;
   z: number;
@@ -93,8 +118,59 @@ export interface Impact {
   ny: number;
   nz: number;
   material: number;
+  /** A beam did this: it scorches rather than chips. See `IMPACT_FLAG.Burn`. */
+  burn: boolean;
   life: number;
   decayPerSec: number;
+  /** False when nothing was found to stick a mark to — a body, or open air. */
+  hasDecal: boolean;
+  /** Decal frame, in owner space. See `decals.ts`. */
+  owner: number;
+  dx: number;
+  dy: number;
+  dz: number;
+  dnx: number;
+  dny: number;
+  dnz: number;
+  dtx: number;
+  dty: number;
+  dtz: number;
+  halfU: number;
+  halfV: number;
+}
+
+/**
+ * One electrical arc — a short filament that snaps out of something and dies.
+ *
+ * The ARC-90's particle, and the reason it reads as a discharge rather than as
+ * a light being switched on. It is a filament rather than a spark because the
+ * two say different things: a spark is material coming off, an arc is current
+ * finding a path, and the weapon that leaves scorch marks wants the second one.
+ *
+ * `local` has the same meaning it has on `MuzzleFlash` and for the same reason:
+ * the local player's beam is reported from the EYE, and an arc drawn at the eye
+ * is inside the near plane. A local arc is drawn from the viewmodel muzzle, and
+ * the offsets below are relative to whichever origin applies.
+ */
+export interface Arc {
+  active: boolean;
+  /** Origin, world space. Ignored when `local` — the muzzle is used instead. */
+  x: number;
+  y: number;
+  z: number;
+  /** Offset from that origin to where the filament starts, metres. */
+  ox: number;
+  oy: number;
+  oz: number;
+  /** The filament's direction and length. */
+  dirX: number;
+  dirY: number;
+  dirZ: number;
+  length: number;
+  width: number;
+  life: number;
+  decayPerSec: number;
+  local: boolean;
 }
 
 /**
@@ -305,8 +381,42 @@ function makeImpact(): Impact {
     ny: 1,
     nz: 0,
     material: IMPACT_MATERIAL.Concrete,
+    burn: false,
     life: 0,
     decayPerSec: 1,
+    hasDecal: false,
+    owner: 0,
+    dx: 0,
+    dy: 0,
+    dz: 0,
+    dnx: 0,
+    dny: 1,
+    dnz: 0,
+    dtx: 1,
+    dty: 0,
+    dtz: 0,
+    halfU: 0,
+    halfV: 0,
+  };
+}
+
+function makeArc(): Arc {
+  return {
+    active: false,
+    x: 0,
+    y: 0,
+    z: 0,
+    ox: 0,
+    oy: 0,
+    oz: 0,
+    dirX: 0,
+    dirY: 1,
+    dirZ: 0,
+    length: 0,
+    width: 0,
+    life: 0,
+    decayPerSec: 1,
+    local: false,
   };
 }
 
@@ -318,6 +428,7 @@ export class Effects {
   readonly debris: Debris[] = Array.from({ length: MAX_DEBRIS }, makeDebris);
   readonly dust: Dust[] = Array.from({ length: MAX_DUST }, makeDust);
   readonly beams: Beam[] = Array.from({ length: MAX_BEAMS }, makeBeam);
+  readonly arcs: Arc[] = Array.from({ length: MAX_ARCS }, makeArc);
   /** The local player's amp, winding up. See `Charge`. */
   readonly charge: Charge = {
     amount: 0,
@@ -344,6 +455,15 @@ export class Effects {
   /** Counts since connect, for the diagnostics HUD. */
   shotsFired = 0;
   hitsConfirmed = 0;
+  /**
+   * Arcs spawned since connect.
+   *
+   * A count rather than a live-pool size, and it is the difference between a
+   * testable emitter and an untestable one: arcs live 90 ms and recycle, so
+   * "how many are alive" is a rate times a lifetime and would hide the emitter
+   * doubling with the frame rate. See `emitBeamArcs`.
+   */
+  arcsSpawned = 0;
 
   /**
    * Shots fired but not yet confirmed hit or miss.
@@ -365,6 +485,9 @@ export class Effects {
    * same twelve directions.
    */
   private debrisSeed = 0;
+
+  /** Carried remainder of the arc emission interval. See `emitBeamArcs`. */
+  private arcClock = 0;
 
   private take<T extends { active: boolean; life: number }>(pool: T[]): T {
     let oldest = pool[0]!;
@@ -464,6 +587,10 @@ export class Effects {
     ny: number,
     nz: number,
     material: number,
+    /** A beam did this. Scorches instead of chipping, and arcs. */
+    burn = false,
+    /** Where the lasting mark goes, or null for "leave none". See `decals.ts`. */
+    decal: DecalPlacement | null = null,
   ): void {
     const v = feel.view;
     const i = this.take(this.impacts);
@@ -475,8 +602,24 @@ export class Effects {
     i.ny = ny;
     i.nz = nz;
     i.material = material;
+    i.burn = burn;
     i.life = 1;
     i.decayPerSec = 1 / Math.max(0.001, feel.view.impactSeconds);
+    i.hasDecal = decal !== null;
+    if (decal !== null) {
+      i.owner = decal.owner;
+      i.dx = decal.x;
+      i.dy = decal.y;
+      i.dz = decal.z;
+      i.dnx = decal.nx;
+      i.dny = decal.ny;
+      i.dnz = decal.nz;
+      i.dtx = decal.tx;
+      i.dty = decal.ty;
+      i.dtz = decal.tz;
+      i.halfU = decal.halfU;
+      i.halfV = decal.halfV;
+    }
 
     const flesh = material === IMPACT_MATERIAL.Flesh;
     const metal = material === IMPACT_MATERIAL.Metal;
@@ -491,16 +634,26 @@ export class Effects {
     b.ny = ny;
     b.nz = nz;
     b.size = flesh ? v.impactBurstFleshMult : metal ? v.impactBurstMetalMult : 1;
+    if (burn) b.size *= v.burnBurstMult;
     b.life = 1;
     b.decayPerSec = 1 / Math.max(0.001, v.impactBurstSeconds);
 
     // Debris. Thrown into the hemisphere around the surface normal, which is
     // where material actually comes off — spraying it along the incoming ray
     // sends half of it into the wall.
-    const count = Math.round(
+    //
+    // A beam throws MORE and SLOWER: it is boring into the surface rather than
+    // punching through it, so what comes off is a continuous shower of embers,
+    // not a single crack of chips. Same pool, same integration — the material
+    // changes an impact's proportions, never its palette.
+    let count = Math.round(
       v.impactDebrisCount * (flesh ? v.bloodSprayCountMult : metal ? v.impactDebrisMetalMult : 1),
     );
-    const speed = flesh ? v.bloodSpraySpeed : v.impactDebrisSpeed * (metal ? 1.35 : 1);
+    let speed = flesh ? v.bloodSpraySpeed : v.impactDebrisSpeed * (metal ? 1.35 : 1);
+    if (burn && !flesh) {
+      count = Math.round(count * v.burnDebrisMult);
+      speed *= v.burnDebrisSpeedMult;
+    }
     for (let k = 0; k < count; k++) {
       const d = this.take(this.debris);
       d.active = true;
@@ -555,6 +708,8 @@ export class Effects {
     this.debrisSeed++;
 
     // Dust. Hard surfaces only — a body does not produce a cloud of concrete.
+    // A beam makes SMOKE rather than dust: bigger, and it lasts, because what
+    // is coming off is the surface burning rather than shattering.
     if (!flesh) {
       const p = this.take(this.dust);
       p.active = true;
@@ -565,9 +720,81 @@ export class Effects {
       p.ny = ny;
       p.nz = nz;
       p.size = metal ? v.impactDustMetalMult : 1;
+      if (burn) p.size *= v.burnSmokeMult;
       p.life = 1;
-      p.decayPerSec = 1 / Math.max(0.001, v.impactDustSeconds);
+      p.decayPerSec =
+        1 / Math.max(0.001, v.impactDustSeconds * (burn ? v.burnSmokeSecondsMult : 1));
     }
+
+    // The current finding a path out of what it is cutting. Two per arrival:
+    // one is a spark with delusions, three is a cartoon.
+    if (burn) this.arcBurst(x, y, z, nx, ny, nz, 2, false);
+  }
+
+  /**
+   * A handful of arcs snapping out of a point, into the hemisphere around `n`.
+   *
+   * Shares `debrisSeed` with the impact debris rather than keeping its own, for
+   * the reason CLAUDE.md gives about monotonic keys: two derived-random systems
+   * on two counters that both reset with a burst is two ways to get the same
+   * sequence twice. One monotonic counter, incremented by whoever draws from it.
+   */
+  arcBurst(
+    x: number,
+    y: number,
+    z: number,
+    nx: number,
+    ny: number,
+    nz: number,
+    count: number,
+    local: boolean,
+  ): void {
+    const v = feel.view;
+    for (let k = 0; k < count; k++) {
+      const a = this.take(this.arcs);
+      const h1 = hash32(this.debrisSeed, k, 0x3b17);
+      const h2 = hash32(this.debrisSeed, k, 0x6d05);
+      const h3 = hash32(this.debrisSeed, k, 0x11c9);
+      const u1 = h1 / 4294967296;
+      const u2 = h2 / 4294967296;
+      const u3 = h3 / 4294967296;
+      // A full hemisphere around the normal — an arc goes where it likes, which
+      // is the difference between it and the debris cone below.
+      const theta = u1 * 6.283185307179586;
+      const sinPhi = Math.sqrt(u2);
+      const cosPhi = Math.sqrt(Math.max(0, 1 - sinPhi * sinPhi));
+      const ax = Math.abs(nx) < 0.9 ? 1 : 0;
+      const ay = Math.abs(nx) < 0.9 ? 0 : 1;
+      let tx = ay * nz;
+      let ty = -ax * nz;
+      let tz = ax * ny - ay * nx;
+      const tl = Math.hypot(tx, ty, tz) || 1;
+      tx /= tl;
+      ty /= tl;
+      tz /= tl;
+      const bx = ny * tz - nz * ty;
+      const by = nz * tx - nx * tz;
+      const bz = nx * ty - ny * tx;
+      const ct = Math.cos(theta) * sinPhi;
+      const st = Math.sin(theta) * sinPhi;
+      a.active = true;
+      a.x = x;
+      a.y = y;
+      a.z = z;
+      a.ox = 0;
+      a.oy = 0;
+      a.oz = 0;
+      a.dirX = nx * cosPhi + tx * ct + bx * st;
+      a.dirY = ny * cosPhi + ty * ct + by * st;
+      a.dirZ = nz * cosPhi + tz * ct + bz * st;
+      a.length = v.beamArcMetres * (0.5 + u3);
+      a.width = v.beamArcWidthMetres;
+      a.life = 1;
+      a.decayPerSec = 1 / Math.max(0.001, v.beamArcSeconds * (0.6 + u1 * 0.8));
+      a.local = local;
+      this.arcsSpawned++;
+    }
+    this.debrisSeed++;
   }
 
   /**
@@ -619,6 +846,73 @@ export class Effects {
     for (let i = 0; i < this.beams.length; i++) {
       const b = this.beams[i]!;
       if (b.active && b.shooter === shooter) b.active = false;
+    }
+  }
+
+  /**
+   * Arcs off every live beam, and off an amp that is winding up.
+   *
+   * Driven from `update` rather than from the arrival of a sample, because a
+   * beam is a LEVEL and its samples arrive at the tick rate: hanging the
+   * particles off the samples would make the shower stutter with the network
+   * instead of running at the frame rate, which is the same mistake the beam
+   * itself avoids by being refreshed rather than spawned.
+   *
+   * The emission clock is a fixed interval with the remainder carried, not a
+   * per-frame probability. A probability would put the whole effect at the
+   * mercy of frame rate — half as many arcs at 30 fps as at 60 — which is the
+   * same class of bug as `x -= x * rate * dt`.
+   */
+  private emitBeamArcs(dt: number): void {
+    const v = feel.view;
+    const period = 1 / Math.max(0.001, v.beamArcHz);
+    this.arcClock += dt;
+    // Bounded, so a tab that was in the background for a minute does not come
+    // back and spend the entire pool catching up on arcs nobody saw.
+    if (this.arcClock > period * 4) this.arcClock = period * 4;
+
+    const charging = this.charge.amount > 0.05;
+    let any = false;
+    for (let i = 0; i < this.beams.length; i++) {
+      if (this.beams[i]!.active) {
+        any = true;
+        break;
+      }
+    }
+    if (!any && !charging) {
+      this.arcClock = 0;
+      return;
+    }
+
+    while (this.arcClock >= period) {
+      this.arcClock -= period;
+      for (let i = 0; i < this.beams.length; i++) {
+        const b = this.beams[i]!;
+        if (!b.active) continue;
+        const local = b.shooter === LOCAL_BEAM_SHOOTER;
+        // At the muzzle, thrown BACKWARD along the beam — the current is
+        // spilling out of the emitter, not travelling with the shot.
+        this.arcBurst(b.x, b.y, b.z, -b.dirX, -b.dirY, -b.dirZ, 1, local);
+        // And where it is boring in, thrown back along the beam at whatever it
+        // is cutting. This one is world space even for the local player: the
+        // far end of the shot line is a real place.
+        this.arcBurst(
+          b.x + b.dirX * b.distance,
+          b.y + b.dirY * b.distance,
+          b.z + b.dirZ * b.distance,
+          -b.dirX,
+          -b.dirY,
+          -b.dirZ,
+          1,
+          false,
+        );
+      }
+      // The wind-up. Sparser and shorter than the discharge, and it stops the
+      // instant the beam catches — by then the beam's own arcs have taken over.
+      if (charging && !any) {
+        const c = this.charge;
+        this.arcBurst(c.x, c.y, c.z, -c.dirX, -c.dirY, -c.dirZ, 1, true);
+      }
     }
   }
 
@@ -696,6 +990,12 @@ export class Effects {
       p.life -= p.decayPerSec * dt;
       if (p.life <= 0) p.active = false;
     }
+    for (let i = 0; i < this.arcs.length; i++) {
+      const a = this.arcs[i]!;
+      if (!a.active) continue;
+      a.life -= a.decayPerSec * dt;
+      if (a.life <= 0) a.active = false;
+    }
     // Beams count DOWN a refresh window rather than fading: `life` is "seconds
     // until we conclude this beam is over", pushed back by every arriving
     // sample. `age` only ever rises, and drives the flare at the moment it
@@ -707,6 +1007,7 @@ export class Effects {
       b.age += dt;
       if (b.life <= 0) b.active = false;
     }
+    this.emitBeamArcs(dt);
     for (let i = 0; i < this.damageMarks.length; i++) {
       const m = this.damageMarks[i]!;
       if (!m.active) continue;
@@ -726,13 +1027,16 @@ export class Effects {
     for (const d of this.debris) d.active = false;
     for (const p of this.dust) p.active = false;
     for (const b of this.beams) b.active = false;
+    for (const a of this.arcs) a.active = false;
     for (const m of this.damageMarks) m.active = false;
+    this.arcClock = 0;
     this.charge.amount = 0;
     this.hitmarker = 0;
     this.killmarker = 0;
     this.hurtFlash = 0;
     this.shotsFired = 0;
     this.hitsConfirmed = 0;
+    this.arcsSpawned = 0;
   }
 }
 

@@ -3,7 +3,7 @@
   "role": "PULSE · one burst, one decision",
   "slot": "primary",
   "fireMode": "burst",
-  "rpm": 1500,
+  "rpm": 1080,
   "burst": {
     "count": 3,
     "cooldownTicks": 7
@@ -83,9 +83,9 @@
     "traumaPerShot": 0.42
   },
   "viewmodel": {
-    "restX": 0.17,
+    "restX": 0.195,
     "restY": -0.16,
-    "restZ": -0.68,
+    "restZ": -0.29,
     "lengthMetres": 0.94,
     "swayPerRadPerSec": 0.02,
     "swayMax": 0.055,

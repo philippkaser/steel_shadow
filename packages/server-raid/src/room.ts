@@ -24,6 +24,7 @@ import {
   HIT_FLAG,
   HITZONE,
   Health,
+  IMPACT_FLAG,
   IMPACT_MATERIAL,
   M1_DRONE,
   M1_WEAPON,
@@ -1362,7 +1363,7 @@ export class Room {
         resolution.iz,
       );
     }
-    if (p.impactsVisible) this.broadcastImpact(resolution, shooter);
+    if (p.impactsVisible) this.broadcastImpact(resolution, shooter, Room.impactFlagsFor(p.cfg));
   }
 
   /** A sample that reached a body. Reads the current `resolution`. */
@@ -1374,7 +1375,7 @@ export class Room {
       // Still report the impact, so the shooter sees the round land — a god
       // player who looks bulletproof AND invisible to hit feedback makes the
       // range useless for checking that hits register at all.
-      if (p.impactsVisible) this.broadcastImpact(resolution, shooter);
+      if (p.impactsVisible) this.broadcastImpact(resolution, shooter, Room.impactFlagsFor(p.cfg));
       return;
     }
     const outcome = applyDamage(victimEid, damage, tick);
@@ -1391,7 +1392,7 @@ export class Room {
     if (shooter !== null) {
       sendHitConfirm(shooter, resolution, outcome, isAi);
     }
-    if (p.impactsVisible) this.broadcastImpact(resolution, shooter);
+    if (p.impactsVisible) this.broadcastImpact(resolution, shooter, Room.impactFlagsFor(p.cfg));
 
     const victimConn = this.connOf(victimEid);
     if (victimConn !== null) {
@@ -1558,7 +1559,11 @@ export class Room {
    * cannot predict is whether it hit a PLAYER — that needs the rewind — and
    * that is exactly what HIT_CONFIRM is for.
    */
-  private broadcastImpact(res: typeof resolution, except: ClientConn | null): void {
+  private broadcastImpact(
+    res: typeof resolution,
+    except: ClientConn | null,
+    flags: number,
+  ): void {
     for (const c of this.clients.values()) {
       if (!c.authed || c === except) continue;
       const w = c.events.begin();
@@ -1570,10 +1575,20 @@ export class Room {
         ny: res.ny,
         nz: res.nz,
         material: res.material === IMPACT_MATERIAL.Flesh ? IMPACT_MATERIAL.Flesh : res.material,
-        flags: 0,
+        flags,
       });
       c.events.commit(EventId.IMPACT);
     }
+  }
+
+  /**
+   * What kind of arrival this weapon makes. See `IMPACT_FLAG`.
+   *
+   * On the weapon rather than on the material, deliberately: concrete does not
+   * decide whether it was chipped or cut, the thing that hit it does.
+   */
+  private static impactFlagsFor(cfg: WeaponConfig): number {
+    return cfg.fireMode === FireMode.Beam ? IMPACT_FLAG.Burn : 0;
   }
 
   private broadcastReload(eid: number, phase: number): void {

@@ -259,14 +259,34 @@ export function makeDischargeTexture(): DataTexture {
       // a definite core inside a falloff rather than being a uniform slab.
       const across = 1 - v * v;
       const width = across * across;
-      // Along: flat, easing out over the last 10% into the impact.
-      const tail = Math.min(1, (1 - u) / 0.1);
-      const alpha = Math.max(0, width * tail);
+      // Along: flat, easing out at BOTH ends.
+      //
+      // The far end has always eased into the impact. The MUZZLE end did not,
+      // and that is where the beam was giving itself away: alpha 1 at u=0 means
+      // the column begins as a hard-edged rectangle, and for the shooter that
+      // rectangle is 60 cm from the eye and nearly edge-on, so what you see is
+      // not a beam starting but a plate starting. `beamMuzzleMetres` covers the
+      // same seam from the other side.
+      const tail = clamp01((1 - u - 0.5 / BEAM_W) / 0.1);
+      // Measured from the first texel's CENTRE, not from u=0, which no texel
+      // ever reaches: `(x+0.5)/W` starts at 0.008, and a ramp anchored at zero
+      // therefore leaves the muzzle column at 11% alpha — an 11% hard-edged
+      // rectangle is still a hard-edged rectangle. Same correction the spark's
+      // tail needs, and `nothing has a hard edge` is what catches it.
+      const head = clamp01((u - 0.5 / BEAM_W) / 0.07);
+      const alpha = Math.max(0, width * tail * head);
 
-      // Hot at the muzzle and cooling over the first third — the visual claim
-      // that this end is the source. Same two palette stops the tracer uses, so
-      // no new colour enters the frame.
-      const hot = Math.max(0, 1 - u / 0.33);
+      // Colour: hot at the muzzle AND hot along the centre line.
+      //
+      // The muzzle ramp alone left the beam a uniform amber wedge past the
+      // first third — legible as light, not legible as something lethal. A
+      // white-hot filament inside an amber sheath is what an arc actually looks
+      // like, and it costs nothing: it is the same two palette stops the tracer
+      // interpolates between, so no new colour enters the frame, and near-white
+      // fails the budget metric's saturation test outright.
+      const atMuzzle = Math.max(0, 1 - u / 0.33);
+      const atCentre = across * across * across;
+      const hot = Math.min(1, atMuzzle + atCentre * 0.85);
       const o = (y * BEAM_W + x) * 4;
       for (let c = 0; c < 3; c++) {
         data[o + c] = Math.round((body[c]! + (core[c]! - body[c]!) * hot) * 255);
@@ -275,6 +295,103 @@ export function makeDischargeTexture(): DataTexture {
     }
   }
   return makeTexture(data, BEAM_W, BEAM_H);
+}
+
+const ARC_W = 48;
+const ARC_H = 12;
+
+/**
+ * One electrical arc: a filament that wanders, thins to nothing at both ends,
+ * and is white-hot in the middle.
+ *
+ * Deliberately NOT a straight streak — that is what `makeSparkTexture` already
+ * is, and a straight arc reads as a spark that has been stretched. The wander
+ * is deterministic noise on the centre line, which is enough at the sizes these
+ * are drawn (a 50 cm filament at 640×360 is a handful of pixels across) and is
+ * the difference between "current" and "debris".
+ */
+export function makeArcTexture(): DataTexture {
+  const data = new Uint8Array(ARC_W * ARC_H * 4);
+  const core = hexToRgb(ACCENT.muzzleCore);
+  const body = hexToRgb(ACCENT.tracer);
+  for (let x = 0; x < ARC_W; x++) {
+    const u = (x + 0.5) / ARC_W;
+    // Where the filament's centre sits on this column, in rows. Two octaves so
+    // it kinks rather than undulating.
+    const wander =
+      (noise(x, 0, 0x2ad1) - 0.5) * 2.4 + (noise(x >> 2, 0, 0x77b3) - 0.5) * 3.4;
+    const centre = (ARC_H - 1) / 2 + wander;
+    // Both ends reach zero. An additive quad that does not is a rectangle.
+    const along = Math.sin(Math.PI * u);
+    for (let y = 0; y < ARC_H; y++) {
+      const d = Math.abs(y - centre) / 1.6;
+      const across = clamp01(1 - d * d);
+      const alpha = clamp01(along * along * across);
+      // The filament's own core is white; its halo takes the tracer stop.
+      const hot = clamp01(across * across);
+      const o = (y * ARC_W + x) * 4;
+      for (let c = 0; c < 3; c++) {
+        data[o + c] = Math.round((body[c]! + (core[c]! - body[c]!) * hot) * 255);
+      }
+      data[o + 3] = Math.round(alpha * 255);
+    }
+  }
+  return makeTexture(data, ARC_W, ARC_H);
+}
+
+const SCORCH_SIZE = 48;
+
+/**
+ * What a beam leaves behind: a burn, not a bullet hole.
+ *
+ * The complaint this answers is exact — "objects it hits get bulletholes
+ * instead of looking like they were charred". A chip is a bright fractured rim
+ * around a dark hole, because a bullet REMOVES material and the fresh edge
+ * catches the light. A burn is the opposite shape: a black core that eats light,
+ * a ring of ash that is darker than the wall, and a thin ember edge where the
+ * heat has not finished. So this texture is mostly opaque BLACK, which is a
+ * thing the impact meshes could not previously draw at all — `makeChipTexture`
+ * has no pixel darker than the surface it lands on.
+ *
+ * It is still luminance. art-direction §4 lists the five places colour is
+ * allowed to be, and "a scorch mark" is not one of them; the ember ring is
+ * near-white, which is bright without being a hue and costs nothing against a
+ * budget metric that tests saturation first.
+ */
+export function makeScorchTexture(): DataTexture {
+  const data = new Uint8Array(SCORCH_SIZE * SCORCH_SIZE * 4);
+  for (let y = 0; y < SCORCH_SIZE; y++) {
+    for (let x = 0; x < SCORCH_SIZE; x++) {
+      const dx = (x + 0.5) / SCORCH_SIZE - 0.5;
+      const dy = (y + 0.5) / SCORCH_SIZE - 0.5;
+      // ×2.2 for the same reason `makeChipTexture` uses it: leave a margin of
+      // empty texels so the shape can actually terminate inside the image.
+      const rBase = Math.sqrt(dx * dx + dy * dy) * 2.2;
+      const r = rBase * (0.78 + noise(x >> 1, y >> 1, 0x40f1) * 0.44);
+
+      let value = 0;
+      let alpha = 0;
+      if (r < 1) {
+        // The char: opaque and black across most of the disc, thinning outward.
+        const char = clamp01(1 - r * r * 0.85);
+        // The ember rim: a narrow hot ring right at the boundary of the burn.
+        const ember = Math.exp(-((r - 0.82) * (r - 0.82)) / 0.006);
+        alpha = clamp01(char * 0.92 + ember);
+        value = clamp01(ember * 1.1);
+        // Grain, so the edge of the burn is ragged rather than a printed circle.
+        alpha *= 0.7 + noise(x, y, 0xc3) * 0.3;
+        alpha *= clamp01((1 - r) * 4) * clamp01((1 - rBase) * 4);
+      }
+
+      const o = (y * SCORCH_SIZE + x) * 4;
+      const val = Math.round(clamp01(value) * 255);
+      data[o] = val;
+      data[o + 1] = val;
+      data[o + 2] = val;
+      data[o + 3] = Math.round(clamp01(alpha) * 255);
+    }
+  }
+  return makeTexture(data, SCORCH_SIZE, SCORCH_SIZE);
 }
 
 const SPARK_W = 16;

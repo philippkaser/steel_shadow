@@ -187,13 +187,22 @@ export function App() {
           over the middle of the view and `?hud=0` took its controls away with
           it. It also takes no key bindings: the panel owned `1`–`9`, `M`, `N`,
           `G`, `P`, `0` and `.`, and the digits stopped being free the moment
-          weapons had slots. */}
-      {SHOW_HUD && showDev && (
+          weapons had slots.
+
+          NOT gated on `SHOW_HUD`, and that is the point. The console inherited
+          the panel's exact bug for two milestones: `?hud=0` is the mode a frame
+          is MEASURED in, so gating the console on it meant
+          `tools/measure-frame.mjs` typed `tp range` into a page with no console
+          on it and captured six copies of the spawn view instead of six
+          stations — silently, because keystrokes that land nowhere raise
+          nothing. What `?hud=0` takes away is the HINT. */}
+      {showDev && (
         <Console
           client={client}
           mapId={mapId}
           honoured={serverHonoursDev}
           onOpenChange={onConsoleOpenChange}
+          showHint={SHOW_HUD}
         />
       )}
 

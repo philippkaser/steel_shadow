@@ -459,6 +459,40 @@ export function FeelLab({ raidHttpUrl }: FeelLabProps) {
         beamFlareMult: slider(feel.view.beamFlareMult, 1, 6, 0.1, (v) => {
           feel.view.beamFlareMult = v;
         }),
+        /* How much of that flare the COLUMN takes. Kept separate and kept low:
+           the orbs are billboards and can be as big as they like, while the
+           column is a quad in the world, and a 4.3 m wide quad 60 cm from the
+           shooter's eye intersects the floor and shows its own silhouette. */
+        beamFlareWidthMult: slider(feel.view.beamFlareWidthMult, 1, 4, 0.05, (v) => {
+          feel.view.beamFlareWidthMult = v;
+        }),
+        /* How narrow the column goes when you look straight down it — which is
+           where the shooter always is. At 1 the beam is a curtain across your
+           own frame; near 0 it collapses into the emitter flare, which is what
+           a beam pointed at you actually looks like. */
+        beamAxialNarrow: slider(feel.view.beamAxialNarrow, 0.05, 1, 0.01, (v) => {
+          feel.view.beamAxialNarrow = v;
+        }),
+        beamMuzzleMetres: slider(feel.view.beamMuzzleMetres, 0, 2.5, 0.02, (v) => {
+          feel.view.beamMuzzleMetres = v;
+        }),
+        beamMuzzlePulse: slider(feel.view.beamMuzzlePulse, 0, 0.8, 0.01, (v) => {
+          feel.view.beamMuzzlePulse = v;
+        }),
+        /* The arcs, per END of the beam per second. A live beam throws twice
+           this many, plus a sparser set off an amp that is winding up. */
+        beamArcHz: slider(feel.view.beamArcHz, 0, 80, 1, (v) => {
+          feel.view.beamArcHz = v;
+        }),
+        beamArcSeconds: slider(feel.view.beamArcSeconds, 0.02, 0.4, 0.005, (v) => {
+          feel.view.beamArcSeconds = v;
+        }),
+        beamArcMetres: slider(feel.view.beamArcMetres, 0.05, 2, 0.05, (v) => {
+          feel.view.beamArcMetres = v;
+        }),
+        beamArcWidthMetres: slider(feel.view.beamArcWidthMetres, 0.01, 0.4, 0.005, (v) => {
+          feel.view.beamArcWidthMetres = v;
+        }),
         beamLightMult: slider(feel.view.beamLightMult, 0, 2, 0.05, (v) => {
           feel.view.beamLightMult = v;
         }),
@@ -579,6 +613,28 @@ export function FeelLab({ raidHttpUrl }: FeelLabProps) {
         }),
         bloodSpraySize: slider(feel.view.bloodSpraySize, 0.005, 0.2, 0.005, (v) => {
           feel.view.bloodSpraySize = v;
+        }),
+        /* What a BURN does differently. Every one is a multiplier on a number
+           the bullet impact already has, because material changes an impact's
+           proportions and never its palette — a beam does not chip a surface,
+           it cooks it, and the whole of that claim is here. */
+        burnDecalMult: slider(feel.view.burnDecalMult, 0.5, 4, 0.05, (v) => {
+          feel.view.burnDecalMult = v;
+        }),
+        burnBurstMult: slider(feel.view.burnBurstMult, 0, 2, 0.05, (v) => {
+          feel.view.burnBurstMult = v;
+        }),
+        burnDebrisMult: slider(feel.view.burnDebrisMult, 0, 3, 0.05, (v) => {
+          feel.view.burnDebrisMult = v;
+        }),
+        burnDebrisSpeedMult: slider(feel.view.burnDebrisSpeedMult, 0.1, 2, 0.05, (v) => {
+          feel.view.burnDebrisSpeedMult = v;
+        }),
+        burnSmokeMult: slider(feel.view.burnSmokeMult, 0.5, 4, 0.05, (v) => {
+          feel.view.burnSmokeMult = v;
+        }),
+        burnSmokeSecondsMult: slider(feel.view.burnSmokeSecondsMult, 0.5, 4, 0.05, (v) => {
+          feel.view.burnSmokeSecondsMult = v;
         }),
       },
       { collapsed: true },
