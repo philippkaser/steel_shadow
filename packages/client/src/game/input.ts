@@ -77,6 +77,21 @@ export class InputSampler {
   private attached = false;
 
   /**
+   * Whether this sampler is listening at all.
+   *
+   * False exactly while the dev console has the keyboard. The alternative —
+   * swallowing keys with `stopPropagation` from a capture-phase listener — does
+   * not work and is worth recording why: stopping propagation during CAPTURE
+   * prevents the event descending to its target, so the console's own text
+   * field never receives a character. The event phases cannot express "this
+   * element yes, that listener no".
+   *
+   * A flag can, and it says the rule plainly: while the console is open the
+   * game receives nothing.
+   */
+  private enabled = true;
+
+  /**
    * `performance.now()` of the most recent trigger PRESS, or -1.
    *
    * The sub-tick byte only means anything for the moment the trigger goes down.
@@ -142,11 +157,34 @@ export class InputSampler {
     this.canvasProvider()?.requestPointerLock();
   }
 
+  /**
+   * Hand the keyboard to something else, or take it back.
+   *
+   * Everything held is released on the way out. Without that, opening the
+   * console mid-sprint leaves `ShiftLeft` and `KeyW` latched, and the player
+   * walks into a wall for as long as they are typing — the same failure
+   * `onBlur` already exists to prevent, arriving through a different door.
+   */
+  setEnabled(on: boolean): void {
+    if (this.enabled === on) return;
+    this.enabled = on;
+    if (!on) {
+      this.down.clear();
+      this.wheelSwap = false;
+      this.tapSlot1 = false;
+      this.tapSlot2 = false;
+      this.firePressedAtMs = -1;
+      this.lookDeltaPitch = 0;
+      this.lookDeltaYaw = 0;
+    }
+  }
+
   get locked(): boolean {
     return this.pointerLocked;
   }
 
   private onKeyDown = (e: KeyboardEvent): void => {
+    if (!this.enabled) return;
     // Auto-repeat must not re-latch: holding `1` is one selection, not thirty.
     if (!e.repeat) {
       if (e.code === "Digit1") this.tapSlot1 = true;
@@ -158,10 +196,13 @@ export class InputSampler {
   };
 
   private onKeyUp = (e: KeyboardEvent): void => {
+    // Not gated: a key released while the console is open must still be
+    // forgotten, or it stays latched when the console closes.
     this.down.delete(e.code);
   };
 
   private onMouseDown = (e: MouseEvent): void => {
+    if (!this.enabled) return;
     if (!this.pointerLocked) {
       this.requestPointerLock();
       return;
@@ -185,7 +226,7 @@ export class InputSampler {
    * direction check would be code that cannot be wrong because it cannot run.
    */
   private onWheel = (e: WheelEvent): void => {
-    if (!this.pointerLocked) return;
+    if (!this.enabled || !this.pointerLocked) return;
     e.preventDefault();
     if (e.deltaY !== 0 || e.deltaX !== 0) this.wheelSwap = true;
   };
@@ -229,7 +270,7 @@ export class InputSampler {
   };
 
   private onMouseMove = (e: MouseEvent): void => {
-    if (!this.pointerLocked) return;
+    if (!this.enabled || !this.pointerLocked) return;
     const k = BASE_SENSITIVITY * this.sensitivity;
     this.lookDeltaYaw -= e.movementX * k;
     this.lookDeltaPitch -= e.movementY * k;

@@ -153,6 +153,14 @@ export interface GameClientOptions {
    * panel whose every button was silently dropped.
    */
   onCapabilities?: (flags: number) => void;
+  /**
+   * What the server did with a `C_DEV`, in words. The console prints it.
+   *
+   * `Room.runDevCommand` has always produced this string and always thrown it
+   * into a server-side log — which is the wrong place for it, because the
+   * person who needs to know a command was refused is the one who typed it.
+   */
+  onDevReply?: (ok: boolean, text: string) => void;
 }
 
 export class GameClient {
@@ -227,6 +235,7 @@ export class GameClient {
         onReject: (reason) => this.opts.onStatus?.(`rejected (${reason})`),
         onStateChange: (s) => this.onTransportState(s),
         onEvent: (e, r) => this.onEvent(e, r),
+        onDevReply: (ok, text) => this.opts.onDevReply?.(ok, text),
       },
       opts.inputLossRate ?? 0,
     );

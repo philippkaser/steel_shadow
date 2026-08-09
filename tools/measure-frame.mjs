@@ -43,15 +43,14 @@ const OUT = process.env.STEEL_SHOT_DIR ?? "/tmp/steel-frames";
  * Fixed camera positions. The dev room's stations are already a fixed set of
  * viewpoints chosen to show different things, and they are reachable by a dev
  * teleport, so the "fixed set of camera positions" §5 asks for is free.
+ *
+ * Driven through the dev CONSOLE by name rather than by a key binding. That is
+ * not incidental: the panel's teleports were bound to bare digits, the digits
+ * became weapon slots, and a dev key that also swaps the gun makes the frame
+ * this tool is about to measure untrue. Names also survive a station being
+ * reordered, which an index does not.
  */
-const STATIONS = [
-  { key: "Digit1", name: "hub" },
-  { key: "Digit2", name: "range" },
-  { key: "Digit3", name: "spray" },
-  { key: "Digit4", name: "movement" },
-  { key: "Digit5", name: "physics" },
-  { key: "Digit6", name: "netcode" },
-];
+const STATIONS = ["hub", "range", "spray", "movement", "physics", "netcode"];
 
 const browser = await chromium.launch({
   executablePath: "/opt/pw-browsers/chromium-1194/chrome-linux/chrome",
@@ -97,18 +96,31 @@ await page.evaluate(() => {
 // not a debugging extra.
 mkdirSync(OUT, { recursive: true });
 
+/**
+ * Run one console command.
+ *
+ * Backquote opens, the line is typed, enter runs it, escape closes. The console
+ * swallows every key while open, so nothing here can reach the game by
+ * accident — which is the property that makes it safe to drive a measurement
+ * with.
+ */
+async function console_(page, line) {
+  await page.keyboard.press("Backquote");
+  await page.waitForTimeout(120);
+  await page.keyboard.type(line);
+  await page.keyboard.press("Enter");
+  await page.waitForTimeout(120);
+  await page.keyboard.press("Escape");
+  await page.waitForTimeout(120);
+}
+
 const rows = [];
 for (const station of STATIONS) {
-  // Alt, because bare digits are weapon selection — see `DevPanel`. Pressing
-  // `1` alone would teleport AND swap the weapon, and the frame this tool is
-  // about to measure would be of a different gun than the one it reports.
-  await page.keyboard.down("Alt");
-  await page.keyboard.press(station.key);
-  await page.keyboard.up("Alt");
+  await console_(page, `tp ${station}`);
   await page.waitForTimeout(1200);
 
   const canvas = await page.$("canvas");
-  writeFileSync(`${OUT}/${station.name}.png`, await canvas.screenshot());
+  writeFileSync(`${OUT}/${station}.png`, await canvas.screenshot());
 
   // The share the PIPELINE measured, from its own readback of the composite.
   const measured = await page.evaluate(() => window.__steelPost.pipeline.lastAccentShare);
@@ -119,20 +131,20 @@ for (const station of STATIONS) {
   // `drawImage` returns a fully black image and every statistic computed from
   // it is a confident zero. Playwright's own capture reads the composited
   // surface and does see the frame.
-  rows.push({ station: station.name, measured, file: `${station.name}.png` });
+  rows.push({ station, measured, file: `${station}.png` });
 }
 
 // One frame WITH the gun firing. Everything above measures a still room, and a
 // still room has no accents in it at all — a colour budget that is only ever
 // checked against frames with no colour in them is not checking anything. This
 // is the frame the 3% is actually about.
+// God and the range station BEFORE pointer lock: the console releases the
+// pointer when it opens, so doing it the other way round would drop the lock
+// the firing frame needs.
+await console_(page, "god"); // or the drones win before a shot lands
+await console_(page, "tp range");
 await page.mouse.click(640, 360); // pointer lock — firing needs it
 await page.waitForTimeout(400);
-await page.keyboard.press("KeyG"); // god, or the drones win before a shot lands
-await page.waitForTimeout(300);
-await page.keyboard.down("Alt");
-await page.keyboard.press("Digit2");
-await page.keyboard.up("Alt");
 await page.waitForTimeout(1200);
 
 const ammoBefore = await page.evaluate(() => window.__steel.local.ammoMag);

@@ -90,6 +90,19 @@ export const MsgId = {
   S_PONG: 0x84,
   S_INVENTORY: 0x85,
   S_RAID_STATE: 0x86,
+  /**
+   * The answer to a `C_DEV`, as a line of text for the console.
+   *
+   * A new server→client id and NOT a `PROTO_VERSION` bump, which is worth
+   * saying out loud because the rule elsewhere is the opposite. The version
+   * gate exists so a stale tab cannot misparse a packet whose LAYOUT moved;
+   * this adds an id rather than moving any byte of any existing message, and
+   * the client's dispatch already ignores ids it does not know (see the
+   * `default` in `net/connection.ts`). An old client talking to a new server
+   * drops these on the floor and is otherwise correct — which is exactly the
+   * behaviour a version bump would be protecting against.
+   */
+  S_DEV_REPLY: 0x87,
 } as const;
 export type MsgId = (typeof MsgId)[keyof typeof MsgId];
 
@@ -777,4 +790,25 @@ export function readDev(r: BinaryReader, out: DevCommand): DevCommand {
   out.cmd = r.u8();
   out.arg = r.i32();
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// S_DEV_REPLY — 0x87  (dev room only)
+// ---------------------------------------------------------------------------
+
+/**
+ * What the server did with a dev command, in words.
+ *
+ * `Room.runDevCommand` has always produced this string and always thrown it
+ * away into a server-side log, which is the wrong place for it: the person who
+ * needs to know that a command was REFUSED is the one who typed it. Without
+ * this the console can only report what it sent, which makes "nothing happened"
+ * and "the server said no" look identical.
+ */
+export function writeDevReply(w: BinaryWriter, ok: boolean, text: string): void {
+  w.u8(MsgId.S_DEV_REPLY).u8(ok ? 1 : 0).str8(text);
+}
+
+export function readDevReply(r: BinaryReader): { ok: boolean; text: string } {
+  return { ok: r.u8() !== 0, text: r.str8() };
 }

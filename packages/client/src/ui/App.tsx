@@ -1,11 +1,11 @@
 import { Canvas } from "@react-three/fiber";
 import { ALL_MAPS, WELCOME_FLAG } from "@steel/shared";
-import { useEffect, useRef, useState } from "react";
+import { useCallback, useEffect, useRef, useState } from "react";
 import { feel } from "../feel/config.ts";
 import { GameClient } from "../game/loop.ts";
 import { gameState } from "../game/state.ts";
 import { Scene } from "../render/Scene.tsx";
-import { DevPanel } from "./DevPanel.tsx";
+import { Console, pushDevReply } from "./Console.tsx";
 import { FeelLab } from "./FeelLab.tsx";
 import { CombatHud } from "./hud/CombatHud.tsx";
 import { DeathScreen } from "./hud/DeathScreen.tsx";
@@ -104,6 +104,16 @@ export function App() {
   const [serverFlags, setServerFlags] = useState(0);
   const clientRef = useRef<GameClient | null>(null);
   const rootRef = useRef<HTMLDivElement>(null);
+  // Whether the console is taking input. Two things follow from it: the game's
+  // input sampler is switched off (so a typed `w` does not also walk), and the
+  // "click to capture" overlay stays away — releasing the pointer is what
+  // OPENING the console does, so without that the two fight and the prompt is
+  // unreachable.
+  const [consoleOpen, setConsoleOpen] = useState(false);
+  const onConsoleOpenChange = useCallback((open: boolean) => {
+    setConsoleOpen(open);
+    clientRef.current?.input.setEnabled(!open);
+  }, []);
 
   const serverHonoursDev = (serverFlags & WELCOME_FLAG.Dev) !== 0;
   const showDev = DEV_OVERRIDE ?? serverHonoursDev;
@@ -117,6 +127,7 @@ export function App() {
         onStatus: setStatus,
         onMapChange: setMapId,
         onCapabilities: setServerFlags,
+        onDevReply: pushDevReply,
       },
       () => rootRef.current?.querySelector("canvas") ?? null,
     );
@@ -170,16 +181,23 @@ export function App() {
           `useControls` across components into one store, and the gun and the
           frame get judged in the same sitting. */}
       {SHOW_HUD && FEEL_LAB && <LookLab />}
-      {showDev && (
-        <DevPanel
+      {/* The console replaces M1's dev panel. It draws a one-line hint when
+          closed and nothing else, so a frame can be judged with it on screen —
+          which the panel could not manage, because it was a column of buttons
+          over the middle of the view and `?hud=0` took its controls away with
+          it. It also takes no key bindings: the panel owned `1`–`9`, `M`, `N`,
+          `G`, `P`, `0` and `.`, and the digits stopped being free the moment
+          weapons had slots. */}
+      {SHOW_HUD && showDev && (
+        <Console
           client={client}
           mapId={mapId}
           honoured={serverHonoursDev}
-          hidden={!SHOW_HUD}
+          onOpenChange={onConsoleOpenChange}
         />
       )}
 
-      {!locked && (
+      {!locked && !consoleOpen && (
         <div
           onClick={() => clientRef.current?.requestPointerLock()}
           style={{
@@ -202,9 +220,11 @@ export function App() {
             <br />
             LMB fire · RMB aim · R reload · ESC release
             <br />
+            1/2 weapon · X or wheel swap · F take · Q health pack
+            <br />
             <span style={{ color: "#8d8d88" }}>{status}</span>
             {FEEL_LAB && <span style={{ color: "#8d8d88" }}> · feel lab</span>}
-            {showDev && <span style={{ color: "#8d8d88" }}> · dev</span>}
+            {showDev && <span style={{ color: "#8d8d88" }}> · dev (` for console)</span>}
           </div>
           </>}
         </div>

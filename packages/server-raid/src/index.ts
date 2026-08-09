@@ -20,6 +20,7 @@ import {
   overrideWeapon,
   readDev,
   readInput,
+  writeDevReply,
   writePong,
   writeReject,
   type DevCommand,
@@ -227,10 +228,23 @@ const server = Bun.serve<SocketData>({
         }
 
         case MsgId.C_DEV: {
-          if (!DEV || !conn.authed) return;
+          if (!conn.authed) return;
           readDev(reader, devScratch);
+          // The refusal is reported rather than silent. A console whose commands
+          // vanish without a word is a console that cannot tell "the server said
+          // no" from "nothing happened", and that ambiguity is most of what made
+          // the old panel confusing against a production server.
+          if (!DEV) {
+            outWriter.reset();
+            writeDevReply(outWriter, false, "server not started with STEEL_DEV=1");
+            ws.sendBinary(outWriter.slice());
+            return;
+          }
           const note = room.runDevCommand(conn, devScratch.cmd, devScratch.arg);
           if (note !== null) console.log(`[dev] ${note}`);
+          outWriter.reset();
+          writeDevReply(outWriter, note !== null, note ?? `unknown command ${devScratch.cmd}`);
+          ws.sendBinary(outWriter.slice());
           return;
         }
 

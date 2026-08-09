@@ -743,26 +743,36 @@ export class Room {
         return `${conn.name} health ${Health.current[conn.eid]}`;
       }
       case DevCmd.SetLoadout: {
-        // `arg` is `primaryId | secondaryId << 8`. An id of 0 empties the slot;
-        // an id that names a weapon for the OTHER hand is refused rather than
-        // quietly accepted, because "two railguns" is a balance question and
-        // not something a dev key should be able to answer by accident.
+        // `arg` is `primaryId | secondaryId << 8`, one byte each, with two
+        // reserved values: 0 empties that hand and 0xFF leaves it alone.
+        //
+        // "Leave it alone" is what makes `give` a single-weapon command. Without
+        // it every `give kr7` would also have to name a sidearm, and forgetting
+        // to would silently disarm the other hand — which is the kind of rule
+        // nobody discovers until they reach for a pistol that is not there.
+        // 0xFF is safe as a sentinel because it is not a legal id: the lock
+        // assigns from 1 upward and this byte would have to be a real weapon.
+        const KEEP = 0xff;
         const wanted = [arg & 0xff, (arg >> 8) & 0xff];
         const keys: [string, string] = [conn.loadoutKeys[0], conn.loadoutKeys[1]];
         for (let slot = 0; slot < SLOT_COUNT; slot++) {
           const id = wanted[slot]!;
+          if (id === KEEP) continue;
           if (id === 0) {
             keys[slot as 0 | 1] = "";
             continue;
           }
           const cfg = weaponById(id);
           if (cfg === undefined) return `no weapon id ${id}`;
+          // An id that names a weapon for the OTHER hand is refused rather than
+          // quietly accepted: "two railguns" is a balance question and not
+          // something a dev command should answer by accident.
           if (cfg.slotKind !== slot) return `${cfg.name} is not a slot-${slot} weapon`;
           keys[slot as 0 | 1] = cfg.key;
         }
         conn.loadoutKeys = keys;
         this.equipLoadoutFor(conn);
-        return `${conn.name} loadout → ${keys.join(" + ") || "(empty)"}`;
+        return `${conn.name} loadout → ${keys.filter((k) => k !== "").join(" + ") || "(empty)"}`;
       }
       default:
         return null;
