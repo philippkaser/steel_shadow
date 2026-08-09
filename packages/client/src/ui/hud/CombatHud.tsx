@@ -48,6 +48,7 @@ export function CombatHud() {
   const slotEls = useRef<(HTMLDivElement | null)[]>([]);
   const chargeWrap = useRef<HTMLDivElement>(null);
   const chargeBar = useRef<HTMLDivElement>(null);
+  const prompt = useRef<HTMLDivElement>(null);
 
   useEffect(() => {
     let raf = 0;
@@ -253,6 +254,20 @@ export function CombatHud() {
                   : "",
       );
 
+      // --- the interact prompt ---------------------------------------------
+      //
+      // Just above centre, where the eye already is. It names the WEAPON rather
+      // than saying "take weapon", because the whole point of walking along a
+      // row of racks is knowing which one you are standing at without reading
+      // the model.
+      const pr = prompt.current;
+      if (pr !== null) {
+        const want = local.interactPrompt;
+        setText(pr, want === "" ? "" : `F  ·  TAKE  ${want}`);
+        const shown = want === "" ? "0" : "1";
+        if (pr.style.opacity !== shown) pr.style.opacity = shown;
+      }
+
       // --- hurt vignette --------------------------------------------------
       const hv = hurt.current;
       if (hv !== null) {
@@ -295,6 +310,9 @@ export function CombatHud() {
           invisible as colour: the PULSE is the signal, the tint only says which
           kind of alarm it is. */}
       <div ref={low} className="ss-low" style={{ opacity: 0 }} />
+
+      {/* What F would take. Named, not generic — see the frame loop. */}
+      <div ref={prompt} className="ss-prompt" style={{ opacity: 0 }} />
 
       {/* Crosshair: four ticks around a centre gap driven by the cone. */}
       <div ref={crosshair} className="ss-cross">
@@ -429,6 +447,10 @@ const CSS = `
 .ss-hit .c { transform: translate(0, var(--spread)) rotate(135deg); }
 .ss-hit .d { transform: translate(0, calc(-1 * var(--spread))) rotate(315deg); }
 
+.ss-prompt {
+  position: absolute; left: 50%; top: 50%; transform: translate(-50%, -76px);
+  white-space: pre; font-size: 12px; letter-spacing: 0.18em; color: ${RAMP.bone};
+}
 .ss-marks { position: absolute; left: 50%; top: 50%; width: 0; height: 0; }
 .ss-mark {
   position: absolute; left: -8px; top: -2px; width: 16px; height: 3px;

@@ -40,8 +40,11 @@ import {
   dequantizePosY,
   dequantizeQuat,
   eyeHeight,
+  mapById,
   mapWorldById,
+  rackAt,
   raycastWorld,
+  weaponByKey,
   weaponById,
   readDamageTaken,
   readHitConfirm,
@@ -52,6 +55,7 @@ import {
   type DecodedSnapshot,
   type EntitySnapshot,
   type FiredShot,
+  type GameMap,
   type LoadoutStepResult,
   type Welcome,
   type WeaponConfig,
@@ -208,6 +212,15 @@ export class GameClient {
   /** Ring of recently sent commands, for C_INPUT redundancy. */
   private readonly recent: WireCommand[] = [];
 
+  /**
+   * The map being simulated, or null before the first welcome.
+   *
+   * Held rather than looked up per frame, because `mapById` throws on an
+   * unknown id — correctly, everywhere except in a frame callback that runs
+   * before the handshake has said which map this is.
+   */
+  private map: GameMap | null = null;
+
   private raf = 0;
   private running = false;
   private lastFrameMs = 0;
@@ -259,6 +272,24 @@ export class GameClient {
     const cfg = this.prediction.weaponConfig;
     if (cfg !== null) applyWeaponFeel(cfg);
     this.publishLoadout();
+  }
+
+  /**
+   * The weapon a rack in reach would give, or null.
+   *
+   * Null when there is no rack, when the map has not arrived, and — the case
+   * worth naming — when the player is ALREADY holding that weapon. A prompt
+   * offering you the gun in your hands is a prompt that makes the key look
+   * broken when it correctly does nothing (`Room.serveWeaponRack` refuses the
+   * same case, so that a rack cannot be leaned on as a free reload).
+   */
+  private rackInReach(x: number, y: number, z: number): WeaponConfig | null {
+    if (this.map === null) return null;
+    const rack = rackAt(this.map, x, y, z);
+    if (rack === null) return null;
+    const cfg = weaponByKey(rack.weapon);
+    if (this.prediction.loadout.slots[cfg.slotKind]!.configId === cfg.id) return null;
+    return cfg;
   }
 
   /** Copy the loadout into the render-facing state the HUD and viewmodel read. */
@@ -342,6 +373,7 @@ export class GameClient {
     // makes the client collide against the room the server is simulating.
     const changed = gameState.mapId !== w.mapId;
     gameState.mapId = w.mapId;
+    this.map = mapById(w.mapId);
     this.collision.setStatic(mapWorldById(w.mapId));
     this.shotCollision.setStatic(mapWorldById(w.mapId));
     this.prediction.reinsert();
@@ -799,6 +831,16 @@ export class GameClient {
         ? Math.max(0, Math.min(1, 1 - this.prediction.loadout.raiseTicks / raiseTotal))
         : 1;
     local.venting = predictedWeapon.ventEndTick > this.clientTick;
+
+    // What F would take. The SAME `rackAt` the server honours the key with, so
+    // the prompt and the key can never disagree.
+    //
+    // `this.map` rather than `mapById(gameState.mapId)`: the id is 0 until the
+    // welcome lands, and `mapById` throws on an id it does not know — an
+    // unknown map is never a soft failure, which is right everywhere except in
+    // a per-frame callback that runs before the handshake.
+    const rackCfg = this.rackInReach(b.x, b.y, b.z);
+    local.interactPrompt = rackCfg?.name ?? "";
 
     // The amp, winding up in front of the muzzle. Placed here rather than in
     // the render layer because the muzzle position is a function of the EYE and

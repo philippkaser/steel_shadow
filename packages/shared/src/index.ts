@@ -7,6 +7,7 @@ export * from "./sim/hitscan.ts";
 export * from "./sim/hitbox.ts";
 export * from "./sim/weapons.ts";
 export * from "./sim/loadout.ts";
+export * from "./sim/racks.ts";
 export * from "./protocol/writer.ts";
 export * from "./protocol/reader.ts";
 export * from "./protocol/quantize.ts";

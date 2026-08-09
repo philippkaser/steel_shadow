@@ -2323,3 +2323,157 @@ returned faster.
   while doing their own flat damage. Giving AI its own weapon config was M5's
   job and remains undone; it is now the last place a weapon config is used for
   something that is not a player's weapon.
+
+---
+
+## 25. The gun nobody could see, and the panel that hid it
+
+Three things came out of the first play session with five weapons. One was a
+bug with no symptom at the origin, one was a picture nobody had looked at, and
+one was a tool that had been in the way for two milestones.
+
+### 25.1 `Box3.setFromObject` returns WORLD bounds
+
+The viewmodel was invisible. Not misplaced by centimetres — gone.
+
+`fitModel` scales a loaded glb so its longest axis is the weapon's own
+`lengthMetres` and then recentres it on its bounds. It measured with
+`Box3.setFromObject`, which returns **world** bounds, and that is fine exactly
+once: while the model is still detached, world and local are the same thing.
+
+Five weapons meant the model had to be refitted when the player swapped, which
+moved the call from a `useMemo` during render — before the object was in the
+scene graph — to an effect that runs after React has parented it to the group
+that TRACKS THE CAMERA. From then on the recentre subtracted the camera's world
+position from the model's local position, and the gun was left tens of metres
+behind the player.
+
+The part worth remembering is that **the bug has no symptom at the origin**. At
+(0, 0, 0) world and local agree and everything looks right. The dev room spawns
+at (−8, 0, 12), which is the only reason it showed at all.
+
+`localBounds` computes each mesh's geometry box through
+`inverse(object.matrixWorld) · child.matrixWorld`, which is independent of the
+parent, of the object's current scale, and of anything the caller did first. It
+is in its own file with a test that parents the model to something translated
+before measuring — every other test in that file passes against the broken
+version.
+
+A second fault sat underneath it and would have survived the first fix: the
+refit was keyed on the POSE NUMBERS alone. Marking the pose dirty when a load
+resolves and then waiting for React to commit the new model leaves a window
+where the old model is still mounted — that frame fits the old model and records
+the new pose as done, so the model that actually arrives is never fitted. It
+stays at scale 1, which for these assets is a gun nine times too big with the
+camera inside it. It is keyed on object identity now, which has no window.
+
+### 25.2 Every weapon pointed backwards, and had since M1
+
+All five supplied glbs run their long axis along +X with the muzzle at +X, so
+facing one down the camera's −Z is a **+90°** turn about Y. `yawDeg` was −90,
+and had been since the pistol arrived in M1.
+
+There is no test that would have caught this and there should not be one. A
+viewmodel is a picture; the only test for a picture is looking at one. What CAN
+be recorded is the measurement — the model's own bounds are 1.9 × 0.844 × 0.208,
+the long axis is X, and +90 is what maps it to −Z — so that the next person
+changes the number for a reason rather than by trying both.
+
+Two things fell out of fixing it:
+
+- **The orientation was a React `rotation` prop**, so the feel lab's three
+  orientation sliders moved numbers that never reached the model. The feel store
+  is a plain mutable object by design and nothing re-renders when it changes —
+  which makes any tuning value read as a prop a control connected to nothing.
+  Pose and fit are applied imperatively in the frame callback now, four float
+  compares a frame.
+- **`restZ` has to scale with the weapon.** The fit centres a model on its own
+  bounds, so a weapon of length L straddles the rest point by L/2 either side.
+  At the pistol's −0.25 the 1.12 m railgun put 56 cm of itself behind the camera
+  and the remainder across the whole frame.
+
+### 25.3 The dev panel was in the way, twice
+
+It **obscured its own subject**: a column of buttons over the middle of every
+capture, and `?hud=0` — the switch that takes the interface away so a frame can
+be judged — took the controls with it. The tool and the subject could not be on
+screen at once.
+
+Its **key bindings owned keys the game wanted**: `1`–`9` teleported, which
+stopped being free the moment weapons had slots, and `M`, `N`, `G`, `P`, `0`
+and `.` were each one collision away from the same problem. Moving the
+teleports behind Alt was a patch on the shape, not a fix — a dev key that also
+does something in the game makes whatever you were about to look at untrue.
+
+A console has neither problem: one key, on screen only while you are typing,
+and **no bindings at all**. The command table is a pure function of a string in
+its own file, so prefix resolution, ambiguity, argument validation and
+context-dependent completion are all tested without a DOM.
+
+Three things it needed underneath, each interesting for its own reason:
+
+**`S_DEV_REPLY`, and why it is not a version bump.** `runDevCommand` has always
+produced a sentence and always thrown it into a server-side log, which is the
+wrong place: the person who needs to know a command was refused is the one who
+typed it. The version gate exists so a stale tab cannot misparse a packet whose
+LAYOUT moved; a new server→client id moves no byte of any existing message and
+the client's dispatch already ignores ids it does not know. An old client drops
+these and is otherwise correct.
+
+**A "keep this hand" sentinel.** `give` names one weapon, so `SetLoadout` needed
+a third meaning beyond "this weapon" and "empty": 0xFF leaves a slot alone.
+Without it every `give kr7` would silently disarm the sidearm — the kind of rule
+nobody discovers until they reach for it.
+
+**A flag on `InputSampler`, not an event trick.** The first version swallowed
+keys from a capture-phase listener, and it could not work: `stopPropagation`
+during CAPTURE prevents the event descending to its target, so the console's own
+text field never received a character. The event phases cannot express "this
+element yes, that listener no". A flag can, and it states the rule plainly —
+while the console is open the game receives nothing. Everything held is released
+on the way out, or opening the console mid-sprint leaves `W` latched, which is
+the failure `onBlur` already exists to prevent arriving through another door.
+
+### 25.4 The armoury: map data, not entities
+
+Weapon racks in the dev room: walk up, press `F`, take that weapon.
+
+The obvious implementation is an archetype, a spawn record and a `configId` on
+the wire. It would work and it would cost bytes per client per tick to replicate
+a fact neither side can disagree about — a rack never moves, never runs out and
+never disappears, so both sides have everything they need the moment
+`S_WELCOME` names the map. Ammunition and health packs ARE replicated, and the
+difference is exactly that they can be taken: `Health` carries whether one is
+still there and two clients must not disagree about it.
+
+So a rack is map data, the client builds its scene graph once from it, and the
+whole feature costs nothing on the wire.
+
+What that buys has to be paid for in one place: **the range check has exactly
+one implementation** (`sim/racks.ts`). The client draws "F · TAKE ARC-90 CINDER"
+from it and the server honours the key from it. A prompt derived from a second
+definition of "close enough" would appear on a tick where the key does nothing,
+which reads as an input bug and is not one.
+
+Three rules the interaction needed:
+
+- **Edge-triggered, not level.** Standing at a rack with `F` held would re-equip
+  thirty times a second and refill the magazine every one of them.
+- **Taking the weapon you already hold does nothing.** Same argument from the
+  other side: otherwise every rack is an ammo crate you can lean on, and the
+  reload becomes optional in the one room where reload timing is measured.
+- **It changes the CHOICE, not the weapon state.** `conn.loadoutKeys` is what a
+  respawn re-issues from, so a weapon taken off a rack is still in your hands
+  after you die — which is what makes the dev room usable for tuning something
+  that kills you.
+
+The row itself is derived from the weapon registry rather than typed out, so a
+sixth weapon dropped into `config/weapons/` grows a sixth rack without anyone
+editing a map. That is the same promise §8 makes about the sim, applied to the
+room the sim is tested in.
+
+The one real cost is bytes: five weapons at 12–15 MB is 65 MB of glb fetched in
+the background when the dev room mounts. It is worth paying there and nowhere
+else — the fetch doubles as a warm cache, so every model the racks pull down is
+one the viewmodel does not stall on later, and a raid map has no racks and pays
+none of it.

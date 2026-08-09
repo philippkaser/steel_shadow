@@ -76,6 +76,7 @@ import {
   hullFor,
   orientedCubeExtents,
   playerHeightScale,
+  rackAt,
   readCharacter,
   readLoadout,
   stepCharacter,
@@ -572,6 +573,52 @@ export class Room {
     }
   }
 
+  /**
+   * Take a weapon off a rack, if the player pressed F at one.
+   *
+   * ── Server-side, unpredicted, and that is deliberate ────────────────────────
+   *
+   * Equipping is not a movement rule, so there is nothing for the client to
+   * predict: the loadout changes, the local block carries it, and
+   * `Prediction.syncLoadout` re-equips on the next ack — the same path a
+   * respawn and the console's `give` already take. Predicting it would mean the
+   * client inventing a magazine the server had not issued, and the correction
+   * would land on the tick the player is looking at the ammo counter.
+   *
+   * The RANGE CHECK is shared (`rackAt`), which is the part that matters: the
+   * client draws its prompt from the same function, so a prompt that appears
+   * and a key that does nothing is not a state this can reach.
+   */
+  private serveWeaponRack(
+    client: ClientConn,
+    char: CharacterState,
+    loadout: LoadoutState,
+    buttons: number,
+  ): void {
+    const pressed = (buttons & (1 << BUTTON.Interact)) !== 0;
+    const edge = pressed && !client.lastInteract;
+    client.lastInteract = pressed;
+    if (!edge) return;
+    if ((char.flags & STATE.Downed) !== 0) return;
+
+    const rack = rackAt(this.map, char.x, char.y, char.z);
+    if (rack === null) return;
+    const cfg = weaponByKey(rack.weapon);
+
+    // Already holding it: do nothing rather than re-issue. Re-equipping would
+    // silently refill the magazine, which turns every rack into an ammo crate
+    // you can lean on — and makes the reload optional in the one room where
+    // reload timing is measured.
+    const slot = cfg.slotKind;
+    if (loadout.slots[slot]!.configId === cfg.id) return;
+
+    client.loadoutKeys[slot as 0 | 1] = cfg.key;
+    this.equipLoadoutFor(client);
+    // Re-read, because `equipLoadoutFor` wrote through the ECS and the caller
+    // is holding a scratch copy it is about to write back over the top.
+    readLoadout(client.eid, loadout);
+  }
+
   private stepTargets(tick: number): void {
     for (let i = 0; i < this.targets_.length; i++) {
       const rt = this.targets_[i]!;
@@ -1035,6 +1082,9 @@ export class Room {
         // Pickups and the completed heal, after the move — you take what you
         // are standing on at the END of the step, not where you started it.
         this.grantPickups(client, scratchChar, scratchLoadout, tick);
+        // And the armoury, for the same reason: walking up to a rack and
+        // pressing F in the same tick should work.
+        this.serveWeaponRack(client, scratchChar, scratchLoadout, scratchCmd.buttons);
       }
 
       applyLoadoutFlags(scratchChar, scratchLoadout, tick);

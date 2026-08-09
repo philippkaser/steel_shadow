@@ -203,7 +203,8 @@ object the code has never seen and firing it.
 | **ARC-90 CINDER** | primary | 0.73 s of wind-up, then two and a half seconds of continuous beam through up to six bodies, then 0.8 s of venting. You cannot stop it once it catches. |
 | **VK-9** | secondary | A tank shell in a pistol frame. 220 RPM, 50 damage, the gun everything else was tuned against. |
 
-`1`/`2` pick a slot; `X` and the wheel swap. The swap is predicted, and each
+`1`/`2` pick a slot; `X` and the wheel swap; `F` takes a weapon off a rack in
+the dev room's armoury. The swap is predicted, and each
 weapon's raise time — 0.2 s for the sidearm, 0.6 s for the railgun — is what
 makes "switch to the sidearm" a real answer to a dry magazine rather than a free
 one. In dev, the panel's PRIMARY row re-issues the loadout on the server.
@@ -421,6 +422,31 @@ LOUDEST weapon in the config rather than the default one — which is not
 **22.4 KB/s against the 30 KB/s budget — 1.34× headroom**. That is the number
 to look at before anyone proposes a faster weapon, and it is why the projection
 used to say 1.71×: it was modelling the 220 RPM sidearm.
+
+## The dev console
+
+Backquote. It replaced the dev panel, which obscured the frame it was meant to
+help you judge and owned keys the game wanted — `1`–`9` teleported, which
+stopped being free the moment weapons had slots. **There are no dev key
+bindings any more.**
+
+```
+give <weapon>      equip a weapon into whichever hand its config names
+map <name>         switch map — everyone is re-inserted
+tp <station>       teleport to one of this map's stations
+noclip god freeze  step [ticks]   drones <n>   hp <n>   reset   help
+```
+
+Prefixes resolve (`give arc`), tab completes, up and down are history, and the
+server's answer is printed — including a refusal, which is most of the point:
+without it a console cannot tell "the server said no" from "nothing happened".
+
+The dev room has an **armoury** too: one rack per weapon, derived from the
+registry rather than typed out, so a sixth weapon grows a sixth rack. Walk up
+and press `F`; `tp armoury` puts you in front of the row. Racks are map data
+rather than replicated entities — a rack never moves and never runs out, so
+both sides already have everything they need — and the range check has one
+implementation, shared, so the prompt and the key can never disagree.
 
 ## Deliberate friction
 

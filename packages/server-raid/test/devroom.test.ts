@@ -26,6 +26,8 @@ import {
   BUTTON,
   DEFAULT_LOADOUT,
   DEV_ROOM,
+  RESPAWN_TICKS,
+  WeaponSlot,
   DEV_STATE,
   DevCmd,
   GREYBOX_M0,
@@ -500,6 +502,110 @@ describe("targets are entities, not decals", () => {
     for (let i = 0; i < TARGET_RESPAWN_TICKS + 5; i++) room.tick();
     expect(Health.current[eid]!).toBe(PLAYER_HEALTH);
   });
+
+describe("the armoury: walk up, press F, take the weapon", () => {
+  /**
+   * Straight through `Room.tick`, because the thing worth asserting is the
+   * INTERACTION and not the range maths — `racks.test.ts` covers the geometry.
+   * What this catches is the edge being level-triggered (which would re-equip
+   * thirty times a second and refill the magazine every one of them), the wrong
+   * slot being replaced, and the other hand being emptied.
+   */
+  function atRack(weapon: string): { room: Room; j: Joiner } {
+    const room = new Room(1234, null, DEV_ROOM.id);
+    const j = new Joiner(1);
+    room.addClient(j.conn, "shopper");
+    const rack = DEV_ROOM.weaponRacks!.find((r) => r.weapon === weapon)!;
+    Position.x[j.conn.eid] = rack.x;
+    Position.y[j.conn.eid] = rack.y + 0.05;
+    Position.z[j.conn.eid] = rack.z;
+    return { room, j };
+  }
+
+  /** Run `ticks`, holding Interact for the ones named by `pressed`. */
+  function press(room: Room, j: Joiner, ticks: number, pressed: (t: number) => boolean): void {
+    for (let t = 1; t <= ticks; t++) {
+      const buttons = pressed(t) ? 1 << BUTTON.Interact : 0;
+      j.conn.enqueueInput([cmd(buttons, 0, 0, 0)], t);
+      room.tick();
+    }
+  }
+
+  test("F at a rack puts that weapon in the matching hand", () => {
+    const { room, j } = atRack("arc90");
+    expect(room.weaponConfigOf(j.conn.eid)?.key).toBe(DEFAULT_LOADOUT[0]);
+    press(room, j, 4, (t) => t >= 2);
+    expect(room.weaponConfigOf(j.conn.eid)?.key).toBe("arc90");
+  });
+
+  test("and leaves the other hand alone", () => {
+    const { room, j } = atRack("arc90");
+    press(room, j, 4, (t) => t >= 2);
+    // The sidearm survives. Taking a rifle off a rack must not disarm you,
+    // which is the kind of rule nobody discovers until they need the pistol.
+    expect(j.conn.loadoutKeys[1]).toBe(DEFAULT_LOADOUT[1]);
+  });
+
+  test("holding F does not re-equip every tick", () => {
+    // Level-triggered, this would refill the magazine thirty times a second and
+    // make every rack an infinite ammo crate you can lean on.
+    const { room, j } = atRack("arc90");
+    press(room, j, 3, () => true);
+    const cfg = room.weaponConfigOf(j.conn.eid)!;
+    // Spend a round, then keep holding: the magazine must not come back.
+    WeaponSlot.ammoMag[j.conn.eid] = cfg.magazine - 5;
+    press(room, j, 20, () => true);
+    expect(WeaponSlot.ammoMag[j.conn.eid]!).toBe(cfg.magazine - 5);
+  });
+
+  test("taking the weapon you already hold does nothing", () => {
+    // Same argument from the other side: standing at the rack for the gun in
+    // your hands and tapping F must not be a free reload.
+    const primary = DEFAULT_LOADOUT[0];
+    const { room, j } = atRack(primary);
+    const cfg = room.weaponConfigOf(j.conn.eid)!;
+    WeaponSlot.ammoMag[j.conn.eid] = 3;
+    press(room, j, 6, (t) => t === 2 || t === 5);
+    expect(WeaponSlot.ammoMag[j.conn.eid]!).toBe(3);
+    expect(room.weaponConfigOf(j.conn.eid)?.key).toBe(cfg.key);
+  });
+
+  test("F away from every rack does nothing", () => {
+    const room = new Room(1234, null, DEV_ROOM.id);
+    const j = new Joiner(1);
+    room.addClient(j.conn, "shopper");
+    Position.x[j.conn.eid] = 0;
+    Position.y[j.conn.eid] = 0.05;
+    Position.z[j.conn.eid] = -40; // down the range lane, nowhere near the row
+    press(room, j, 6, () => true);
+    expect(room.weaponConfigOf(j.conn.eid)?.key).toBe(DEFAULT_LOADOUT[0]);
+  });
+
+  test("a dead player cannot shop", () => {
+    const { room, j } = atRack("arc90");
+    Health.current[j.conn.eid] = 0;
+    press(room, j, 6, (t) => t >= 2);
+    expect(room.weaponConfigOf(j.conn.eid)?.key).toBe(DEFAULT_LOADOUT[0]);
+  });
+
+  test("the loadout survives a respawn, because the rack changed the CHOICE", () => {
+    // `loadoutKeys` is the choice and the ECS is what the guns are doing. A
+    // respawn re-issues from the choice, so a weapon taken off a rack is still
+    // in your hands after you die — which is what makes the dev room usable for
+    // tuning something that kills you.
+    const { room, j } = atRack("plr3");
+    press(room, j, 4, (t) => t >= 2);
+    expect(room.weaponConfigOf(j.conn.eid)?.key).toBe("plr3");
+
+    Health.current[j.conn.eid] = 0;
+    for (let t = 5; t <= RESPAWN_TICKS + 10; t++) {
+      j.conn.enqueueInput([cmd(0, 0, 0, 0)], t);
+      room.tick();
+    }
+    expect(Health.current[j.conn.eid]!).toBe(PLAYER_HEALTH);
+    expect(room.weaponConfigOf(j.conn.eid)?.key).toBe("plr3");
+  });
+});
 
   test("a railed target never leaves its span", () => {
     const room = new Room(1234, null, DEV_ROOM.id);

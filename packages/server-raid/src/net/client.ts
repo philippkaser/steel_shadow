@@ -114,6 +114,16 @@ export class ClientConn {
   healTicks = 0;
   healLastUse = 0;
 
+  /**
+   * Previous tick's `Interact` bit, for the edge that takes a weapon.
+   *
+   * On the connection for the same reason the heal channel is: nothing outside
+   * this player's own step ever asks whether they were holding F last tick.
+   * Edge-triggered rather than level, or standing at a rack would re-equip
+   * thirty times a second and reset the magazine every one of them.
+   */
+  lastInteract = false;
+
   /** Unconsumed commands, ascending by client tick. */
   private readonly queue: QueuedCommand[] = [];
   /** Highest client tick ever enqueued — used to reject duplicates from redundancy. */
@@ -272,6 +282,7 @@ export class ClientConn {
     this.healthPacks = 0;
     this.healTicks = 0;
     this.healLastUse = 0;
+    this.lastInteract = false;
   }
 
   recordSnapshot(tick: number, state: Map<number, EntitySnapshot>): void {

@@ -59,7 +59,16 @@ const ASSET_BASE = "/assets/";
  */
 const modelCache = new Map<string, Promise<Object3D>>();
 
-function loadModel(asset: string): Promise<Object3D> {
+/**
+ * Fetch a weapon model, sharing the download with every other caller.
+ *
+ * Exported because the dev room's weapon racks want the same models the
+ * viewmodel does, and a second loader would mean downloading 13 MB twice and
+ * holding two copies of every texture. It also means walking past the armoury
+ * WARMS the cache: by the time you take a rifle off a rack, its model is
+ * already in memory and the swap costs nothing.
+ */
+export function loadModel(asset: string): Promise<Object3D> {
   let promise = modelCache.get(asset);
   if (promise === undefined) {
     promise = new Promise<Object3D>((resolve, reject) => {

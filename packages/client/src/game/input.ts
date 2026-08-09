@@ -325,6 +325,9 @@ export class InputSampler {
     // `Q` uses a health pack. `BUTTON.Use` was already reserved on the wire;
     // `Interact` stays free for M3's looting and the extraction channel.
     if (this.down.has("KeyQ")) buttons |= 1 << BUTTON.Use;
+    // `F` interacts: take a weapon off a rack today, loot a body in M3.
+    // `BUTTON.Interact` has been reserved on the wire since M0 for exactly this.
+    if (this.down.has("KeyF")) buttons |= 1 << BUTTON.Interact;
     // Weapon selection. `1`/`2` name a slot, `X` and the mouse wheel are "the
     // other one" — the thumb-and-forefinger version, which is what actually
     // gets used under pressure. All three go on the wire as separate bits and

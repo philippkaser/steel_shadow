@@ -95,6 +95,15 @@ export interface LocalRenderState {
    * it. One number, so nothing can disagree about whether a swap is happening.
    */
   raiseProgress: number;
+  /**
+   * What pressing F right now would take, or "" when there is nothing.
+   *
+   * Computed by the loop from the map's racks and the player's own position
+   * through the SAME range check the server uses (`rackAt`). A prompt derived
+   * from a second definition of "close enough" would appear on a tick where the
+   * key does nothing, which reads as an input bug and is not one.
+   */
+  interactPrompt: string;
 }
 
 /** One carried weapon, as the HUD and the viewmodel need it. */
@@ -194,6 +203,7 @@ export const gameState = {
     chargeProgress: 0,
     venting: false,
     raiseProgress: 1,
+    interactPrompt: "",
   } as LocalRenderState,
   /**
    * What the player is carrying. Written by the loop whenever it changes, read

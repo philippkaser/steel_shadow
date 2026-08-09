@@ -71,6 +71,40 @@ export interface MapPickup {
   kind: "ammo" | "health";
 }
 
+/**
+ * A weapon rack: a stand you walk up to and take a weapon off.
+ *
+ * ── Why this is map data and NOT a replicated entity ────────────────────────
+ *
+ * A rack never moves, never runs out and never disappears — taking from one is
+ * a dispense, not a pickup, so there is nothing about it that can change during
+ * a raid. Everything the client needs to draw one and everything the server
+ * needs to answer "are you close enough" is therefore already on both sides the
+ * moment `S_WELCOME` names the map.
+ *
+ * That is worth stating because the obvious implementation is the other one:
+ * an archetype, a spawn record, a `configId` on the wire. It would work and it
+ * would cost bytes per client per tick to replicate a fact neither side can
+ * disagree about. Ammunition and health packs ARE replicated, and the
+ * difference is exactly that they can be taken — `Health` carries whether one
+ * is still there, and two clients must not disagree about it.
+ *
+ * The one rule that follows: the range check has ONE implementation
+ * (`sim/racks.ts`), called by the client to draw the prompt and by the server
+ * to honour the key. A prompt that says you can take a weapon while the server
+ * thinks you are too far away is the same class of bug as a crosshair that
+ * lies about where the bullet goes.
+ */
+export interface MapWeaponRack {
+  x: number;
+  y: number;
+  z: number;
+  /** Which way the rack faces, radians. The weapon is laid out along it. */
+  yaw: number;
+  /** Config key from `config/weapons/`. Validated on load by the map tests. */
+  weapon: string;
+}
+
 export interface GameMap {
   /** From `config/ids.lock.json`. Goes on the wire in S_WELCOME. */
   id: number;
@@ -83,6 +117,8 @@ export interface GameMap {
   targets?: MapTarget[];
   /** Ammo and health pickups. A map with none simply has none. */
   pickups?: MapPickup[];
+  /** Weapon racks. Dev-room furniture; a raid map has none. */
+  weaponRacks?: MapWeaponRack[];
   /**
    * Where physics props spawn, if the map wants them somewhere specific.
    *

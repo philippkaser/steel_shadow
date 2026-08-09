@@ -12,7 +12,7 @@ on its own camera layer, bloom that can only see accents, ordered dither, grain
 and a NEAREST upscale. No TAA. The palette is data with the contrast tables
 asserted, `tools/measure_reference.py` makes art-direction §10's method
 runnable, and the colour budget is **counted** — live in the look HUD and
-offline by driving a real browser through the dev room. 525 tests.
+offline by driving a real browser through the dev room. 571 tests.
 
 **M2 is not finished** for the same shape of reason M1 was not: art-direction
 §11 asks for "one image that would be accepted as the target frame" and there
@@ -143,6 +143,11 @@ These are the ones that get violated by accident. Several should be CI checks
   end is a mechanism, not a preference: a flash added onto a mid-grey floor
   clamps to white and stops being colour. If the colour budget reads 0.00% while
   the gun is firing, the lighting is the bug.
+- **A dev tool must not obscure the thing it is for, or own keys the game
+  wants.** The dev panel did both — a column of buttons over the middle of the
+  frame, and `?hud=0` took its controls away with it, so the tool and the
+  subject could never be on screen together. It is a console now
+  (`client/src/ui/Console.tsx`), one key, and **no dev key bindings at all**.
 - **Every look constant is a `leva` value in the look lab**, on the same terms as
   gun feel, with honest units — AO radius in metres, dither in output
   quantisation steps. `client/src/feel/look.ts`.
@@ -205,6 +210,21 @@ These are the ones that get violated by accident. Several should be CI checks
   the weapon's `lastButtons` on purpose, so returning to a weapon with the
   trigger held reads as a fresh press. An edge sharing that field sees a held
   key as a fresh press and ping-pongs between slots for as long as it is held.
+- **A model is fitted in its OWN space, never in world space.**
+  `Box3.setFromObject` returns WORLD bounds, which is fine exactly once — while
+  the model is detached — and catastrophic afterwards: fitting a viewmodel
+  already parented to the camera-following group subtracts the camera's
+  position from the model's local position and puts the gun in the next room.
+  At the origin the bug has no symptom at all. `render/fitModel.ts`.
+- **A viewmodel is a picture, and the only test for a picture is looking at
+  one.** Every supplied glb runs its long axis along +X with the muzzle at +X,
+  so `yawDeg` is +90; it was −90 from M1 until someone looked, which pointed
+  every weapon in the game back at its owner. Nothing in the suite could catch
+  it and nothing should be expected to.
+- **Anything the feel lab can move must be applied IMPERATIVELY.** The feel
+  store is a plain mutable object and nothing re-renders when it changes, so a
+  value read as a React prop is a slider connected to nothing. The viewmodel's
+  orientation was exactly that.
 - **A weapon-selection key is an EDGE, latched on keydown.** `down` is a level
   sampled once per tick, so a tap shorter than 33 ms is never seen — fine for
   movement, fatal for weapon selection, because a swap that silently does not
@@ -445,10 +465,34 @@ are in `shared/src/config/weapons/`; what they are FOR is here.
 | **ARC-90 CINDER** | primary | 0.73 s wind-up, then 2.5 seconds of continuous piercing beam at 330 dps through up to six bodies, then 0.8 s of venting. No cone, no falloff, no way to stop it once it catches. A siege weapon you point at a corridor. |
 | **VK-9** | secondary | 220 RPM, 50 dmg. A tank shell in a pistol frame. The M1 reference gun, now in the hand it always belonged in. |
 
-Controls: `1`/`2` select a slot, `X` and the mouse wheel swap to the other one.
+Controls: `1`/`2` select a slot, `X` and the mouse wheel swap to the other one,
+`F` takes a weapon off a rack.
 Each weapon's `raiseTicks` is how long it takes to come up — 0.2 s for the
 sidearm, 0.6 s for the railgun — and that cost is the whole of what makes
 "switch to the sidearm" a real answer to a dry magazine.
+
+### The dev console
+
+Backquote opens it. It replaced the dev panel, which obscured the frame it was
+meant to help you judge and owned keys the game wanted — `1`–`9` teleported,
+which stopped being free the moment weapons had slots. **There are no dev key
+bindings any more.**
+
+```
+give <weapon>   equip a weapon into whichever hand its config names
+map <name>      switch map — everyone is re-inserted
+tp <station>    teleport to one of this map's stations
+noclip god freeze  step [ticks]  drones <n>  hp <n>  reset  help
+```
+
+Prefixes resolve (`give arc`), tab completes, up and down are history, and the
+server's answer is printed — including a refusal, which is the whole reason it
+exists. `packages/client/src/ui/console/commands.ts` is the table; it is a pure
+function of a string and is tested without a DOM.
+
+The dev room also has an **armoury**: a rack per weapon, derived from the
+registry rather than typed out, so a sixth weapon grows a sixth rack. Walk up
+and press `F`. `tp armoury` puts you in front of the row.
 
 `bun run dev` sets `STEEL_DEV=1`, which is one switch with three effects: dev
 commands accepted, the dev room as the starting map, the feel lab's write

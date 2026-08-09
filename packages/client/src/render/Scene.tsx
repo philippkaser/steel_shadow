@@ -27,6 +27,7 @@ import { look } from "../feel/look.ts";
 import { Combat } from "./Combat.tsx";
 import { Greybox } from "./Greybox.tsx";
 import { Viewmodel } from "./Viewmodel.tsx";
+import { WeaponRacks } from "./WeaponRacks.tsx";
 import { PostStack } from "./post/PostStack.tsx";
 import { Perf } from "r3f-perf";
 
@@ -297,6 +298,9 @@ export function Scene({ mapId }: { mapId: number }) {
       <Rig />
       <Greybox boxes={map.boxes} />
       <RemotesAndProps />
+      {/* Dev-room armoury. Built from map data, so a map without racks renders
+          nothing and costs nothing. */}
+      <WeaponRacks mapId={mapId} />
       <Combat />
       <PostStack />
       {PERF && <Perf position="bottom-left" />}

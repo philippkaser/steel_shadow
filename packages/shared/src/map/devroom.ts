@@ -33,8 +33,15 @@
 
 import { MOVE } from "../sim/constants.ts";
 import { idOf } from "../config/registry.ts";
+import { ALL_WEAPONS } from "../config/content.ts";
 import { StaticAabbWorld } from "../sim/collision.ts";
-import { box, type GameMap, type MapStation, type MapTarget } from "./types.ts";
+import {
+  box,
+  type GameMap,
+  type MapStation,
+  type MapTarget,
+  type MapWeaponRack,
+} from "./types.ts";
 
 const HALF_PI = 1.5707963267948966;
 const PI = 3.141592653589793;
@@ -149,8 +156,65 @@ const boxes = [
 ];
 
 /** Everything you can teleport to. Dev builds only. */
+/**
+ * The armoury: one rack per weapon, in a row you walk along.
+ *
+ * Placed on the hub's near wall, facing the spawn, in the order a player would
+ * think about them — workhorse, then the two specialists, then the siege
+ * weapon, then the sidearm. Two metres apart, which is comfortably wider than
+ * `RACK.radiusMetres` so that standing at one is never ambiguous.
+ *
+ * DERIVED from the weapon registry rather than typed out, so a sixth weapon
+ * dropped into `config/weapons/` grows a sixth rack without anyone editing a
+ * map. That is the same promise architecture §8 makes about the sim, applied to
+ * the room you test the sim in — and it is the reason the row is centred on the
+ * spawn rather than starting at a fixed x.
+ */
+const RACK_ORDER = ["kr7", "wsp4", "plr3", "arc90", "vk9"];
+const RACK_SPACING_M = 2;
+const RACK_Z = 14.5;
+
+const WEAPON_RACKS: MapWeaponRack[] = rackRow();
+
+function rackRow(): MapWeaponRack[] {
+  // Anything in the registry that the order above does not mention goes on the
+  // end, so a new weapon is never silently missing from the armoury.
+  const keys = [
+    ...RACK_ORDER.filter((k) => ALL_WEAPONS.some((w) => w.key === k)),
+    ...ALL_WEAPONS.map((w) => w.key).filter((k) => !RACK_ORDER.includes(k)),
+  ];
+  const span = (keys.length - 1) * RACK_SPACING_M;
+  return keys.map((weapon, i) => ({
+    x: -span / 2 + i * RACK_SPACING_M,
+    y: 0,
+    z: RACK_Z,
+    // Facing −Z, back down the hall towards the range: you walk up to the row
+    // with your back to where you are about to go and shoot.
+    yaw: 0,
+    weapon,
+  }));
+}
+
 const stations: MapStation[] = [
-  { name: "hub", x: 0, y: 0.05, z: 10, yaw: 0, note: "Spawn. Faces the range lane." },
+  {
+    name: "hub",
+    x: 0,
+    y: 0.05,
+    z: 10,
+    yaw: 0,
+    note: "Spawn. Faces the range lane; the armoury is behind you.",
+  },
+  {
+    name: "armoury",
+    x: 0,
+    y: 0.05,
+    z: RACK_Z - 2.6,
+    // Facing +Z, at the row. Turned to look AT the racks rather than past
+    // them, because the point of the station is to be able to see what you are
+    // choosing between.
+    yaw: Math.PI,
+    note: "The weapon racks. Walk up to one and press F to take it.",
+  },
   {
     name: "range",
     x: 0,
@@ -254,6 +318,7 @@ export const DEV_ROOM: GameMap = {
     { x: -2, y: 0.5, z: 2, kind: "health" },
     { x: 2, y: 0.5, z: 2, kind: "health" },
   ],
+  weaponRacks: WEAPON_RACKS,
 };
 
 export const DEV_ROOM_WORLD = new StaticAabbWorld(DEV_ROOM.boxes);
