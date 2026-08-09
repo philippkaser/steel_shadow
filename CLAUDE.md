@@ -606,13 +606,21 @@ ARC-90 needs a shape nothing else does — a wind-up, a catch, a two-and-a-half
 second loop and a vent. Its whole legibility to an enemy is currently visual.
 
 Blocking **weapon sign-off** specifically, on top of that: nobody has sat with
-the viewmodel poses. Each weapon carries its own rest offset, length and
-orientation, and the orientation in particular assumes the supplied models share
-the pistol's authoring convention. Every one is a live slider in the feel lab
-and none has been looked at against a real frame. Related and unmeasured: the
-ARC-90's beam is the largest accent area the game can produce — a 200 m column —
-and whether `beamCoreMetres` and `beamGlowMetres` fit inside art-direction's 3%
-is a question only the look HUD's meter can answer.
+the viewmodel poses. The ORIENTATION is settled — all five models are authored
+muzzle-at-−X, established by rasterising each glb and looking at it, so `yawDeg`
+is −90 and none of them overrides it (`docs/architecture.md` §26.1). What is
+still open is the REST POSE, and it has one specific problem: `restZ` is
+`−0.21 − lengthMetres/2` for every weapon, so all five sit with their stock
+21 cm from the eye and swallow the lower-right quadrant of the frame. Pushing
+them back needs `restX`/`restY` to grow with the distance or the gun drifts into
+the middle of the screen, which is worse. That coupling is the argument for a
+narrower viewmodel FOV, and it is not built. Every value is a live slider.
+
+The beam's size is **no longer unmeasured**: the ARC-90's full 28 m discharge
+peaks at **1.53% accent coverage** at 1280×720 against art-direction's 3% target
+and 5% hard fail. Narrower is not better — at 0.38 m the glow is sub-pixel
+against the 320×180 internal target for most of its length and the weapon
+disappears, which is what settled `beamGlowMetres` at 1.35.
 
 Blocking M2 **sign-off**: font licensing (a JP glyph set is a very different cost
 from Latin-only), a reference for the data cores (`core.green` is invented — no

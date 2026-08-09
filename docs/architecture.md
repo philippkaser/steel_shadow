@@ -2594,3 +2594,24 @@ and 5% hard fail. The open question in CLAUDE.md — whether `beamCoreMetres` an
 `beamGlowMetres` fit inside the budget — is answered, and it fits with an order
 of magnitude to spare. It is worth saying that this number was previously 0.00%
 for the honest reason that the beam was not being drawn.
+
+### 26.5 What the beam's width is actually constrained by
+
+With the beam visible for the first time, its two width sliders could finally be
+judged against a frame instead of guessed at, and the answer was the opposite of
+what the frame suggested. The shipped `beamGlowMetres` of 1.35 makes a very wide
+column — at a 1.34 m muzzle it fans across most of the lower frame — and the
+obvious reaction is to narrow it.
+
+Narrowing deletes the weapon. The internal target is 320×180 (art-direction §7),
+so a 0.38 m column is under a pixel across for most of its length and the
+discharge reads as a faint smudge; at 640×360 output the measured accent
+coverage falls from 0.84% to 0.13%, which is the meter agreeing that there is
+almost nothing there. **The low internal resolution is the binding constraint on
+every accent effect's width**, not the colour budget — the budget has room
+(1.53% peak against 3%) and the pixel grid does not.
+
+That generalises past this weapon: any accent that has to be legible has to be
+wide enough to survive the downsample, and `tracerWidthMetres` at 13 cm for a
+9 mm round is the same trade already made once and already documented in its own
+comment. It is worth stating as a rule rather than rediscovering it per effect.

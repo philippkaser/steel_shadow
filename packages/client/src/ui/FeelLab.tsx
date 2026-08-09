@@ -394,9 +394,11 @@ export function FeelLab({ raidHttpUrl }: FeelLabProps) {
         flashMetres: slider(feel.view.flashMetres, 0.1, 3, 0.05, (v) => {
           feel.view.flashMetres = v;
         }),
-        /* Your own gun's flash, in metres. It sits 55 cm from the eye, so this
-           is the number that decides how much of the screen a shot whites out —
-           and therefore whether you can see what you just hit. */
+        /* Your own gun's flash, in metres. It sits at the WEAPON'S OWN muzzle
+           now — `restZ − lengthMetres/2`, so 43 cm out on the VK-9 and 1.34 m
+           on the ARC-90 — which means this is the number that decides how much
+           of the screen a shot whites out, and therefore whether you can see
+           what you just hit. See `render/localMuzzle.ts`. */
         flashLocalMetres: slider(feel.view.flashLocalMetres, 0.05, 1.5, 0.01, (v) => {
           feel.view.flashLocalMetres = v;
         }),
@@ -414,6 +416,66 @@ export function FeelLab({ raidHttpUrl }: FeelLabProps) {
         }),
         tracerWidthMetres: slider(feel.view.tracerWidthMetres, 0.005, 0.3, 0.005, (v) => {
           feel.view.tracerWidthMetres = v;
+        }),
+      },
+      { collapsed: true },
+    ),
+
+    /**
+     * The ARC-90's discharge.
+     *
+     * These are the largest accent area the game can produce — a column the
+     * whole depth of the map — so every one of them spends art-direction's 3%
+     * budget directly. Turn the look HUD's meter on while moving them; that
+     * meter is the only thing that can answer whether a value is affordable,
+     * and the answer for the shipped set at 28 m is 0.26%.
+     */
+    "discharge beam": folder(
+      {
+        beamCoreMetres: slider(feel.view.beamCoreMetres, 0.05, 2, 0.05, (v) => {
+          feel.view.beamCoreMetres = v;
+        }),
+        beamGlowMetres: slider(feel.view.beamGlowMetres, 0.1, 4, 0.05, (v) => {
+          feel.view.beamGlowMetres = v;
+        }),
+        /* The width of the glow where the beam meets a surface. Without one the
+           column reads as stopping rather than as arriving, and where it stops
+           is the one place the player is looking. */
+        beamContactMetres: slider(feel.view.beamContactMetres, 0.1, 4, 0.05, (v) => {
+          feel.view.beamContactMetres = v;
+        }),
+        beamContactPulse: slider(feel.view.beamContactPulse, 0, 0.8, 0.01, (v) => {
+          feel.view.beamContactPulse = v;
+        }),
+        beamContactHz: slider(feel.view.beamContactHz, 1, 30, 0.5, (v) => {
+          feel.view.beamContactHz = v;
+        }),
+        /* The flare on the tick it catches. Three quarters of a second of
+           wind-up all pays off in this one frame; a beam that simply appears at
+           its steady width has thrown that away. */
+        beamFlareSeconds: slider(feel.view.beamFlareSeconds, 0.02, 0.6, 0.01, (v) => {
+          feel.view.beamFlareSeconds = v;
+        }),
+        beamFlareMult: slider(feel.view.beamFlareMult, 1, 6, 0.1, (v) => {
+          feel.view.beamFlareMult = v;
+        }),
+        beamLightMult: slider(feel.view.beamLightMult, 0, 2, 0.05, (v) => {
+          feel.view.beamLightMult = v;
+        }),
+        /* How long a beam survives without a fresh sample. Comfortably over one
+           tick or it flickers, comfortably under the point where it visibly
+           trails the amp dying. */
+        beamHoldSeconds: slider(feel.view.beamHoldSeconds, 0.04, 0.5, 0.01, (v) => {
+          feel.view.beamHoldSeconds = v;
+        }),
+        chargeMetres: slider(feel.view.chargeMetres, 0.05, 1.5, 0.01, (v) => {
+          feel.view.chargeMetres = v;
+        }),
+        chargeFovDeg: slider(feel.view.chargeFovDeg, 0, 20, 0.5, (v) => {
+          feel.view.chargeFovDeg = v;
+        }),
+        chargeTrauma: slider(feel.view.chargeTrauma, 0, 1, 0.01, (v) => {
+          feel.view.chargeTrauma = v;
         }),
       },
       { collapsed: true },

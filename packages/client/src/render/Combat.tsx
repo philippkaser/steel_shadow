@@ -83,6 +83,7 @@ export function Combat() {
   const dust = useRef<InstancedMesh>(null);
   const beamCores = useRef<InstancedMesh>(null);
   const beamGlows = useRef<InstancedMesh>(null);
+  const beamHits = useRef<InstancedMesh>(null);
   const charge = useRef<InstancedMesh>(null);
   useCombatFrame(
     flashes,
@@ -94,6 +95,7 @@ export function Combat() {
     dust,
     beamCores,
     beamGlows,
+    beamHits,
     charge,
   );
 
@@ -147,6 +149,7 @@ export function Combat() {
     // art-direction's 3% was written about.
     beamCores.current?.layers.set(ACCENT_LAYER);
     beamGlows.current?.layers.set(ACCENT_LAYER);
+    beamHits.current?.layers.set(ACCENT_LAYER);
     charge.current?.layers.set(ACCENT_LAYER);
 
     // Per-instance opacity, so `life` can drive the fade directly. Without it
@@ -162,6 +165,7 @@ export function Combat() {
       dust,
       beamCores,
       beamGlows,
+      beamHits,
       charge,
     ]) {
       if (ref.current !== null) enableInstanceAlpha(ref.current);
@@ -302,6 +306,26 @@ export function Combat() {
         <meshBasicMaterial
           map={textures.discharge}
           color={new Color(ACCENT.muzzleCore)}
+          transparent
+          blending={AdditiveBlending}
+          depthWrite={false}
+          toneMapped={false}
+        />
+      </instancedMesh>
+
+      {/* Where the beam MEETS something. One billboarded orb per live beam,
+          held at the contact point for as long as the beam is there.
+
+          A level, not an event, exactly like the beam it belongs to: the
+          arrival is continuous, and spawning a flash thirty times a second
+          would flicker and would spend the whole accent budget on one weapon.
+          The impact burst, debris and dust still fire here on their own
+          throttle — those are the event, this is the standing light. */}
+      <instancedMesh ref={beamHits} args={[undefined, undefined, MAX_BEAMS]} frustumCulled={false}>
+        <planeGeometry args={[1, 1]} />
+        <meshBasicMaterial
+          map={textures.flash}
+          color={new Color(ACCENT.muzzleMid)}
           transparent
           blending={AdditiveBlending}
           depthWrite={false}

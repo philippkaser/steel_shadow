@@ -434,6 +434,23 @@ export interface ViewFeel {
   /** How hard the beam's own light drives the muzzle light, 0..1 of a shot. */
   beamLightMult: number;
   /**
+   * How wide the glow where the beam MEETS something is, metres.
+   *
+   * A beam without one does not read as hitting anything — it reads as a
+   * column that happens to stop, and where it stops is the one place the player
+   * is actually looking. It is a level rather than an event for the same reason
+   * the beam itself is (see `Beam` in effects.ts): the arrival is continuous,
+   * and thirty overlapping accent quads a second would be a flicker and a
+   * colour-budget failure at once.
+   *
+   * The impact BURST, debris and dust still fire at the contact point on their
+   * own throttle. Those are the event; this is the standing light.
+   */
+  beamContactMetres: number;
+  /** How much the contact glow breathes, 0..1, and how fast in Hz. */
+  beamContactPulse: number;
+  beamContactHz: number;
+  /**
    * Metres across the charge orb gets at full charge.
    *
    * Where it SITS is not a slider: it is the muzzle, derived from the weapon's
@@ -761,6 +778,9 @@ function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
     beamFlareSeconds: 0.13,
     beamFlareMult: 3.2,
     beamLightMult: 0.55,
+    beamContactMetres: 1.1,
+    beamContactPulse: 0.22,
+    beamContactHz: 11,
     chargeMetres: 0.42,
     chargeFovDeg: 7,
     chargeTrauma: 0.28,

@@ -51,6 +51,7 @@ export function useCombatFrame(
   dust: RefObject<InstancedMesh | null>,
   beamCores: RefObject<InstancedMesh | null>,
   beamGlows: RefObject<InstancedMesh | null>,
+  beamHits: RefObject<InstancedMesh | null>,
   charge: RefObject<InstancedMesh | null>,
 ): void {
   useFrame(({ camera }) => {
@@ -63,10 +64,12 @@ export function useCombatFrame(
     const dustMesh = dust.current;
     const beamCoreMesh = beamCores.current;
     const beamGlowMesh = beamGlows.current;
+    const beamHitMesh = beamHits.current;
     const chargeMesh = charge.current;
     if (flashMesh === null || tracerMesh === null || impactMesh === null) return;
     if (burstMesh === null || debrisMesh === null || bloodMesh === null || dustMesh === null) return;
     if (beamCoreMesh === null || beamGlowMesh === null || chargeMesh === null) return;
+    if (beamHitMesh === null) return;
 
     camera.getWorldPosition(cameraPos);
     const local = gameState.local;
@@ -348,10 +351,33 @@ export function useCombatFrame(
       );
       beamCoreMesh.setMatrixAt(bm, matrix);
       writeAlpha(beamCoreMesh, bm, 1);
+
+      // Where it MEETS something. Without this the column reads as stopping
+      // rather than as arriving, and where it stops is the one place the
+      // player is looking. Billboarded rather than aligned to the surface: a
+      // beam boring into a wall throws light forward, and the surface normal is
+      // not replicated for a remote shooter's beam anyway.
+      //
+      // It breathes rather than sitting still, phased on the BEAM'S OWN age —
+      // which counts from the tick it caught and is therefore the same number
+      // on every client watching it, with no clock to synchronise and no state
+      // to add. A perfectly steady blob at the end of a perfectly steady column
+      // is the one part of this weapon that would look like a decal.
+      position.copy(origin).addScaledVector(forward, length);
+      quaternion.setFromRotationMatrix(matrix.lookAt(position, cameraPos, up));
+      const pulse =
+        1 +
+        feel.view.beamContactPulse *
+          Math.sin(be.age * feel.view.beamContactHz * Math.PI * 2);
+      const hit = feel.view.beamContactMetres * flare * pulse;
+      matrix.compose(position, quaternion, scale.set(hit, hit, hit));
+      beamHitMesh.setMatrixAt(bm, matrix);
+      writeAlpha(beamHitMesh, bm, 1);
       bm++;
     }
     park(beamCoreMesh, bm);
     park(beamGlowMesh, bm);
+    park(beamHitMesh, bm);
 
     // --- the amp winding up ------------------------------------------------
     //
