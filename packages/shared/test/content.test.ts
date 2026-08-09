@@ -301,7 +301,7 @@ describe("the viewmodel pose belongs to the weapon", () => {
         restX: 0.2,
         restZ: -0.45,
         lengthMetres: 0.86,
-        yawDeg: 90,
+        yawDeg: 180,
         swayMax: 0.09,
         reloadDipMetres: 0.3,
         reloadHoldFrac: 0.5,
@@ -310,7 +310,12 @@ describe("the viewmodel pose belongs to the weapon", () => {
     const pistol = parseWeaponConfig("vk9", shippedVk9());
     expect(rifle.viewmodel.lengthMetres).toBeGreaterThan(pistol.viewmodel.lengthMetres * 3);
     expect(rifle.viewmodel.restZ).toBeLessThan(pistol.viewmodel.restZ);
-    expect(rifle.viewmodel.yaw).toBe(-pistol.viewmodel.yaw);
+    // Different, not negated. It used to assert exact negation, which was an
+    // accident of the default being −90 and this weapon saying +90 — and it
+    // broke the moment the default was corrected. The claim is that the
+    // orientation TRAVELS WITH THE WEAPON, so the assertion is that they differ.
+    expect(rifle.viewmodel.yaw).not.toBe(pistol.viewmodel.yaw);
+    expect(rifle.viewmodel.yaw).toBeCloseTo(Math.PI, 9);
     expect(rifle.viewmodel.swayMax).toBeGreaterThan(pistol.viewmodel.swayMax);
     expect(rifle.viewmodel.reloadHoldFrac).toBeGreaterThan(pistol.viewmodel.reloadHoldFrac);
     // ...and anything it did not mention still came from the defaults.

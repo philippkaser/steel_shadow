@@ -488,9 +488,20 @@ function parseBeam(key: string, raw: unknown, mode: FireMode): BeamConfig {
 const VIEWMODEL_POSE_DEFAULTS = {
   restX: 0.13,
   restY: -0.12,
-  restZ: -0.25,
+  // `fitModel` centres a model on its own bounds, so a weapon of length L
+  // straddles this point by L/2 in each direction. restZ therefore has to scale
+  // with the gun: at −0.25 a 1.12 m railgun puts 56 cm of itself behind the
+  // camera and the remainder across the entire frame. Every weapon longer than
+  // the pistol overrides this.
+  restZ: -0.32,
   lengthMetres: 0.22,
-  yawDeg: -90,
+  // +90, and this was WRONG at -90 from M1 until the models were first looked
+  // at on screen. Every supplied glb runs its long axis along +X with the
+  // muzzle at +X, so facing it down the camera's −Z takes a +90° turn about Y;
+  // −90 pointed every weapon in the game back at its owner. Nothing caught it
+  // because a viewmodel is a picture, and the only test for a picture is
+  // looking at one.
+  yawDeg: 90,
   pitchDeg: 0,
   rollDeg: 0,
   swayPerRadPerSec: 0.018,

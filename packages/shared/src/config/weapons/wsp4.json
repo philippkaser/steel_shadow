@@ -85,11 +85,11 @@
     "traumaPerShot": 0.2
   },
   "viewmodel": {
-    "restX": 0.145,
-    "restY": -0.145,
-    "restZ": -0.3,
+    "restX": 0.16,
+    "restY": -0.15,
+    "restZ": -0.5,
     "lengthMetres": 0.58,
-    "yawDeg": -90,
+    "yawDeg": 90,
     "pitchDeg": 0,
     "rollDeg": 0,
     "swayPerRadPerSec": 0.026,

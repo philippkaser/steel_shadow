@@ -40,12 +40,12 @@
  */
 
 import { useFrame } from "@react-three/fiber";
-import { useEffect, useRef, useState } from "react";
+import { useRef, useState } from "react";
 import type { Group, Object3D } from "three";
-import { Box3, Vector3 } from "three";
 import { GLTFLoader } from "three/examples/jsm/loaders/GLTFLoader.js";
 import { feel } from "../feel/config.ts";
 import { gameState } from "../game/state.ts";
+import { fitModel } from "./fitModel.ts";
 
 /** Where the dev server puts binary assets. */
 const ASSET_BASE = "/assets/";
@@ -75,31 +75,6 @@ function loadModel(asset: string): Promise<Object3D> {
   return promise;
 }
 
-/**
- * Normalise the model to a known size and origin.
- *
- * The asset arrives in whatever units and at whatever origin it was authored
- * in, and a viewmodel has to sit a fixed distance from the eye. Rather than
- * asking someone to guess a scale factor, this measures the bounding box and
- * scales the longest axis to the weapon's own `lengthMetres` — a config number
- * with an honest unit, "how long is the gun". The model is then recentred on
- * its own bounds so the rest pose means the same thing whatever gets dropped in
- * next, and so a 1.12 m railgun and a 20 cm pistol both hang off the same
- * offsets.
- */
-function fitModel(object: Object3D, lengthMetres: number): void {
-  object.scale.setScalar(1);
-  object.position.set(0, 0, 0);
-  const box = new Box3().setFromObject(object);
-  const size = box.getSize(new Vector3());
-  const longest = Math.max(size.x, size.y, size.z);
-  if (longest > 0) object.scale.setScalar(lengthMetres / longest);
-  // Recentre AFTER scaling, using the scaled bounds.
-  const scaled = new Box3().setFromObject(object);
-  const centre = scaled.getCenter(new Vector3());
-  object.position.sub(centre);
-}
-
 const DEG = Math.PI / 180;
 
 /**
@@ -121,44 +96,91 @@ export function Viewmodel({ groupRef }: { groupRef: React.RefObject<Group | null
   const inner = useRef<Group>(null);
 
   /**
-   * Watch the loadout for a different weapon, and load its model.
+   * What the fit currently describes: WHICH object, and at what pose.
    *
-   * A `useFrame` at priority 0 rather than a subscription, because the loadout
-   * is a plain object by design (see `game/state.ts`) — and the check is a
-   * string compare, which is not a per-frame cost worth avoiding with
-   * machinery that would put React back in the game loop.
+   * Four numbers rather than a React dependency array, because all four are
+   * `leva` sliders in the feel lab and the feel store is a plain mutable object
+   * by design — nothing re-renders when it changes. Reading them as props meant
+   * the orientation sliders moved a number that never reached the model, which
+   * is the worst kind of tuning control: one that looks like it works.
+   *
+   * `object` is in here for a race that the numbers alone cannot see. Marking
+   * the pose dirty when a load resolves and then waiting for React to commit
+   * the new model leaves a window of one or more frames in which the OLD model
+   * is still mounted — that frame fits the old model and records the new pose
+   * as done, so the model that actually arrives is never fitted at all. It
+   * stays at scale 1, which for these assets is a gun nine times too big with
+   * the camera inside it. Keying on identity makes the question "is THIS object
+   * fitted to THIS pose", which has no such window.
+   */
+  const fitted = useRef<{
+    object: Object3D | null;
+    length: number;
+    yaw: number;
+    pitch: number;
+    roll: number;
+  }>({ object: null, length: -1, yaw: 0, pitch: 0, roll: 0 });
+
+  /**
+   * Watch the loadout for a different weapon, load its model, and keep it
+   * fitted to the current pose.
+   *
+   * A `useFrame` at priority 0 rather than a subscription, because both things
+   * it watches — the loadout and the feel store — are plain mutable objects by
+   * design (see `game/state.ts`), and the checks are a string compare and four
+   * float compares. That is not a cost worth avoiding with machinery that would
+   * put React back in the game loop.
    */
   useFrame(() => {
     const l = gameState.loadout;
     const asset = l.slots[l.activeSlot]?.viewmodelAsset ?? "";
-    if (asset === "" || asset === loadedAsset.current) {
-      applyRaise(inner.current);
-      return;
+    if (asset !== "" && asset !== loadedAsset.current) {
+      loadedAsset.current = asset;
+      loadModel(asset)
+        .then((scene) => {
+          // Guard against a slow load landing after the player has swapped.
+          if (loadedAsset.current !== asset) return;
+          setModel(scene.clone(true));
+        })
+        .catch((err: unknown) => {
+          // A missing model must not take the frame with it. The placeholder is
+          // still here precisely so a failed load degrades to M1's box rather
+          // than to an empty hand and a console error nobody reads.
+          console.warn(`[viewmodel] falling back to the placeholder for ${asset}:`, err);
+          loadedAsset.current = "";
+          setModel(null);
+        });
     }
-    loadedAsset.current = asset;
-    loadModel(asset)
-      .then((scene) => {
-        // Guard against a slow load landing after the player has swapped again.
-        if (loadedAsset.current !== asset) return;
-        setModel(scene.clone(true));
-      })
-      .catch((err: unknown) => {
-        // A missing model must not take the frame with it. The placeholder is
-        // still here precisely so a failed load degrades to M1's box rather
-        // than to an empty hand and a console error nobody reads.
-        console.warn(`[viewmodel] falling back to the placeholder for ${asset}:`, err);
-        loadedAsset.current = "";
-        setModel(null);
-      });
+
+    // Refit when the model, its length or its ORIENTATION changes. All four
+    // move the answer: the recentre happens after rotation, so a yaw change
+    // moves the model's centre as surely as a length change does. Four float
+    // compares a frame, and a fit only when one of them actually moved.
+    const v = feel.view;
+    const f = fitted.current;
+    if (
+      model !== null &&
+      (f.object !== model ||
+        f.length !== v.vmModelLengthMetres ||
+        f.yaw !== v.vmModelYawDeg ||
+        f.pitch !== v.vmModelPitchDeg ||
+        f.roll !== v.vmModelRollDeg)
+    ) {
+      f.object = model;
+      f.length = v.vmModelLengthMetres;
+      f.yaw = v.vmModelYawDeg;
+      f.pitch = v.vmModelPitchDeg;
+      f.roll = v.vmModelRollDeg;
+      // The model's own forward axis is not the camera's, so the orientation is
+      // a config value rather than a guess baked into the file — and it is set
+      // HERE rather than as a `rotation` prop, because `fitModel` reads it and
+      // has to see the pose the model is actually in.
+      model.rotation.set(f.pitch * DEG, f.yaw * DEG, f.roll * DEG);
+      fitModel(model, f.length);
+    }
+
     applyRaise(inner.current);
   }, 0);
-
-  // Refit whenever the model or its weapon's length changes. `lengthMetres` is
-  // a live slider in the feel lab, so this cannot be done once at load.
-  const length = feel.view.vmModelLengthMetres;
-  useEffect(() => {
-    if (model !== null) fitModel(model, length);
-  }, [model, length]);
 
   return (
     <group ref={groupRef}>
@@ -176,16 +198,9 @@ export function Viewmodel({ groupRef }: { groupRef: React.RefObject<Group | null
             </mesh>
           </>
         ) : (
-          /* The model's own forward axis is not the camera's, so the orientation
-             is a config value rather than a guess baked into the file. */
-          <primitive
-            object={model}
-            rotation={[
-              feel.view.vmModelPitchDeg * DEG,
-              feel.view.vmModelYawDeg * DEG,
-              feel.view.vmModelRollDeg * DEG,
-            ]}
-          />
+          /* Orientation and scale are applied imperatively in the frame
+             callback above, not as props — see `fitted`. */
+          <primitive object={model} />
         )}
       </group>
     </group>
