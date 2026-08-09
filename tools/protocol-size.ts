@@ -21,14 +21,31 @@
  */
 
 import {
+  ALL_WEAPONS,
   CHANGE,
   EVENT_BATCH_HEADER_BYTES,
   LOCAL_BLOCK_BYTES,
-  M1_WEAPON,
   SNAPSHOT_HEADER_BYTES,
   TICK_HZ,
   entityRecordBytes,
+  sustainedRoundsPerSec,
 } from "@steel/shared";
+
+/**
+ * The loudest weapon in the game, measured rather than named.
+ *
+ * This was `M1_WEAPON` — the 220 RPM sidearm — which made the event budget a
+ * projection of the QUIETEST thing anyone can carry. The SMG is 1020 RPM and
+ * the beam resolves 30 samples a second, so the figure it was reporting was
+ * low by a factor of four and would have stayed green right up until eight
+ * people in a corridor found out otherwise.
+ *
+ * `sustainedRoundsPerSec` rather than `rpm / 60`, because a burst weapon spends
+ * its cooldown silent and a beam ignores its rpm entirely.
+ */
+const LOUDEST = ALL_WEAPONS.reduce((a, b) =>
+  sustainedRoundsPerSec(b) > sustainedRoundsPerSec(a) ? b : a,
+);
 
 /** Per-client downstream budget from the brief. */
 const BUDGET_KB_PER_SEC = 30;
@@ -62,7 +79,7 @@ const IMPACT_BYTES = 12 + 2;
 /** Bytes per second of event traffic a client receives from `shooters` others. */
 function eventBytesPerSec(shooters: number): number {
   if (shooters <= 0) return 0;
-  const roundsPerSec = M1_WEAPON.rpm / 60;
+  const roundsPerSec = sustainedRoundsPerSec(LOUDEST);
   // One SHOT_FIRED and one IMPACT per round, from every shooter but yourself.
   const perShooter = roundsPerSec * (SHOT_FIRED_BYTES + IMPACT_BYTES);
   // Batches are coalesced: at most one per tick, so the header is paid per tick
@@ -73,7 +90,7 @@ function eventBytesPerSec(shooters: number): number {
 const scenarios: Scenario[] = [
   { name: "brief worst case (8p, 20 drones, all near)", remotePlayers: 7, drones: 20, droneRateHz: 30 },
   {
-    name: "M1: everyone firing (8p, 20 drones, 7 shooters)",
+    name: `everyone firing the ${LOUDEST.name} (8p, 20 drones, 7 shooters)`,
     remotePlayers: 7,
     drones: 20,
     droneRateHz: 30,
@@ -113,7 +130,9 @@ let failed = false;
 
 console.log(
   `\nsnapshot budget — ${TICK_HZ}Hz, moving entity ${MOVING_BYTES}B, awake prop ${PROP_BYTES}B ` +
-    `(header ${SNAPSHOT_HEADER_BYTES}B + local ${LOCAL_BLOCK_BYTES}B)\n`,
+    `(header ${SNAPSHOT_HEADER_BYTES}B + local ${LOCAL_BLOCK_BYTES}B)\n` +
+    `  loudest weapon: ${LOUDEST.name}, ${sustainedRoundsPerSec(LOUDEST).toFixed(1)} rounds/s ` +
+    `sustained\n`,
 );
 
 for (const s of scenarios) {

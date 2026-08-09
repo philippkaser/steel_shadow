@@ -21,14 +21,18 @@ import {
   CompositeWorld,
   DynamicBoxWorld,
   EventId,
+  FireMode,
   GREYBOX_M0_WORLD,
   HIT_FLAG,
-  M1_WEAPON,
   PICKUP,
   PROP,
   PROP_STATE,
   RELOAD_PHASE,
+  SLOT_COUNT,
   STATE,
+  activeConfig,
+  activeWeapon,
+  configForSlot,
   currentCone,
   TICK_DT,
   TICK_MS,
@@ -36,8 +40,12 @@ import {
   dequantizePosY,
   dequantizeQuat,
   eyeHeight,
+  mapById,
   mapWorldById,
+  rackAt,
   raycastWorld,
+  weaponByKey,
+  weaponById,
   readDamageTaken,
   readHitConfirm,
   readImpact,
@@ -47,11 +55,13 @@ import {
   type DecodedSnapshot,
   type EntitySnapshot,
   type FiredShot,
+  type GameMap,
+  type LoadoutStepResult,
   type Welcome,
-  type WeaponStepResult,
+  type WeaponConfig,
   type WireCommand,
 } from "@steel/shared";
-import { feel } from "../feel/config.ts";
+import { applyWeaponFeel, feel } from "../feel/config.ts";
 import { ViewmodelLocomotion, type LocomotionInput } from "../feel/locomotion.ts";
 import { approach } from "../feel/smoothing.ts";
 import { CameraKick, TraumaShake, ViewmodelKick,
@@ -64,7 +74,7 @@ import { Interpolator } from "../net/interpolation.ts";
 import { Prediction } from "../net/prediction.ts";
 import { TickSteering } from "../net/tickSteering.ts";
 import { TransportState } from "../net/transport.ts";
-import { effects } from "./effects.ts";
+import { LOCAL_BEAM_SHOOTER, effects } from "./effects.ts";
 import { InputSampler } from "./input.ts";
 import { gameState } from "./state.ts";
 
@@ -100,6 +110,17 @@ const impactEvent = { x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, material: 0, flags:
 const hitConfirmEvent = { victim: 0, damage: 0, zone: 0, flags: 0 };
 const damageTakenEvent = { attacker: 0, damage: 0, dirYaw: 0 };
 
+
+/**
+ * How often a beam produces a full impact event, in samples.
+ *
+ * The beam resolves 30 times a second and every impact is a burst, twelve
+ * pieces of debris and a dust cloud. At 1:1 that is one player emptying every
+ * particle pool in the game three times a second, so nobody else's rounds
+ * appear to land at all. Every third sample is still a continuous shower.
+ */
+const BEAM_IMPACT_EVERY = 3;
+
 /** Guard against a monster dt after a tab has been backgrounded. */
 const MAX_FRAME_DT = 0.25;
 const STATS_INTERVAL_MS = 250;
@@ -126,6 +147,14 @@ export interface GameClientOptions {
    * panel whose every button was silently dropped.
    */
   onCapabilities?: (flags: number) => void;
+  /**
+   * What the server did with a `C_DEV`, in words. The console prints it.
+   *
+   * `Room.runDevCommand` has always produced this string and always thrown it
+   * into a server-side log — which is the wrong place for it, because the
+   * person who needs to know a command was refused is the one who typed it.
+   */
+  onDevReply?: (ok: boolean, text: string) => void;
 }
 
 export class GameClient {
@@ -163,7 +192,7 @@ export class GameClient {
   private readonly shotCollision = new CompositeWorld(GREYBOX_M0_WORLD, this.propBoundsAll);
   private readonly prediction = new Prediction(
     this.collision,
-    (shot, tick) => this.onLocalShot(shot, tick),
+    (shot, tick, cfg) => this.onLocalShot(shot, tick, cfg),
     (result, tick) => this.onLocalWeaponEvent(result, tick),
   );
   private readonly interpolator = new Interpolator();
@@ -172,6 +201,15 @@ export class GameClient {
 
   /** Ring of recently sent commands, for C_INPUT redundancy. */
   private readonly recent: WireCommand[] = [];
+
+  /**
+   * The map being simulated, or null before the first welcome.
+   *
+   * Held rather than looked up per frame, because `mapById` throws on an
+   * unknown id — correctly, everywhere except in a frame callback that runs
+   * before the handshake has said which map this is.
+   */
+  private map: GameMap | null = null;
 
   private raf = 0;
   private running = false;
@@ -200,11 +238,68 @@ export class GameClient {
         onReject: (reason) => this.opts.onStatus?.(`rejected (${reason})`),
         onStateChange: (s) => this.onTransportState(s),
         onEvent: (e, r) => this.onEvent(e, r),
+        onDevReply: (ok, text) => this.opts.onDevReply?.(ok, text),
       },
       opts.inputLossRate ?? 0,
     );
     gameState.remotes = this.interpolator.remotes;
     gameState.effects = effects;
+    // The one place the loadout reaches the view layer. Fires on a join, a
+    // respawn and a dev re-issue — never per frame — so it is allowed to do the
+    // expensive things: rebind every weapon-owned feel number and tell the
+    // renderer to load a different model.
+    this.prediction.onLoadoutChanged = () => this.onLoadoutChanged();
+  }
+
+  /**
+   * The player is holding something different. Rebind everything derived.
+   *
+   * `applyWeaponFeel` overwrites only the weapon's half of the feel store, so
+   * the body's numbers — bob, lean, jump, breathing — survive the swap and the
+   * player's gait does not change with their gun. See `feel/config.ts`.
+   */
+  private onLoadoutChanged(): void {
+    const cfg = this.prediction.weaponConfig;
+    if (cfg !== null) applyWeaponFeel(cfg);
+    this.publishLoadout();
+  }
+
+  /**
+   * The weapon a rack in reach would give, or null.
+   *
+   * Null when there is no rack, when the map has not arrived, and — the case
+   * worth naming — when the player is ALREADY holding that weapon. A prompt
+   * offering you the gun in your hands is a prompt that makes the key look
+   * broken when it correctly does nothing (`Room.serveWeaponRack` refuses the
+   * same case, so that a rack cannot be leaned on as a free reload).
+   */
+  private rackInReach(x: number, y: number, z: number): WeaponConfig | null {
+    if (this.map === null) return null;
+    const rack = rackAt(this.map, x, y, z);
+    if (rack === null) return null;
+    const cfg = weaponByKey(rack.weapon);
+    if (this.prediction.loadout.slots[cfg.slotKind]!.configId === cfg.id) return null;
+    return cfg;
+  }
+
+  /** Copy the loadout into the render-facing state the HUD and viewmodel read. */
+  private publishLoadout(): void {
+    const l = this.prediction.loadout;
+    const view = gameState.loadout;
+    view.activeSlot = l.activeSlot;
+    for (let i = 0; i < SLOT_COUNT; i++) {
+      const cfg = configForSlot(l, i);
+      const w = l.slots[i]!;
+      const slot = view.slots[i]!;
+      slot.key = cfg?.key ?? "";
+      slot.name = cfg?.name ?? "";
+      slot.role = cfg?.role ?? "";
+      slot.viewmodelAsset = cfg?.assets.viewmodel ?? "";
+      slot.magazine = cfg?.magazine ?? 0;
+      slot.ammoMag = w.ammoMag;
+      slot.ammoReserve = w.ammoReserve;
+      slot.beamWeapon = cfg?.fireMode === FireMode.Beam;
+    }
   }
 
   start(): void {
@@ -268,6 +363,7 @@ export class GameClient {
     // makes the client collide against the room the server is simulating.
     const changed = gameState.mapId !== w.mapId;
     gameState.mapId = w.mapId;
+    this.map = mapById(w.mapId);
     this.collision.setStatic(mapWorldById(w.mapId));
     this.shotCollision.setStatic(mapWorldById(w.mapId));
     this.prediction.reinsert();
@@ -284,7 +380,12 @@ export class GameClient {
     this.spawned = false;
     // The cone seed makes the client's predicted tracer land on the same line
     // the server resolved the hit along. See shared/sim/weapons.ts.
-    this.prediction.equip(M1_WEAPON, w.weaponSeed);
+    //
+    // The LOADOUT is not issued here: the welcome does not carry one, and it
+    // should not — a loadout can change mid-raid and a handshake cannot say so.
+    // The first snapshot's local block names both weapons and `Prediction.
+    // syncLoadout` equips them, which also covers every later change for free.
+    this.prediction.weaponSeed = w.weaponSeed;
     this.opts.onStatus?.("in raid");
   }
 
@@ -302,22 +403,12 @@ export class GameClient {
    * know whether it hit a PLAYER — that needs the server's rewind — and the
    * answer comes back as `HIT_CONFIRM`, which is what the hitmarker waits for.
    */
-  private onLocalShot(shot: FiredShot, _tick: number): void {
+  private onLocalShot(shot: FiredShot, _tick: number, cfg: WeaponConfig): void {
     effects.shotsFired++;
     this.cameraKick.addShot(shot.shotIndex);
     this.viewmodelKick.addShot();
     this.fovPunch += feel.view.fovPunchDeg;
     this.shake.add(feel.view.traumaPerShot);
-
-    effects.muzzleFlash(
-      shot.originX,
-      shot.originY,
-      shot.originZ,
-      shot.dirX,
-      shot.dirY,
-      shot.dirZ,
-      true,
-    );
 
     const t = raycastWorld(
       this.shotCollision,
@@ -327,30 +418,67 @@ export class GameClient {
       shot.dirX,
       shot.dirY,
       shot.dirZ,
-      M1_WEAPON.rangeM,
+      cfg.rangeM,
       worldHit,
     );
-    const distance = t >= 0 ? t : M1_WEAPON.rangeM;
-    effects.tracer(
-      shot.originX,
-      shot.originY,
-      shot.originZ,
-      shot.dirX,
-      shot.dirY,
-      shot.dirZ,
-      distance,
-      shot.shotIndex,
-    );
-    if (t >= 0) {
-      effects.impact(
-        shot.originX + shot.dirX * t,
-        shot.originY + shot.dirY * t,
-        shot.originZ + shot.dirZ * t,
-        worldHit.nx,
-        worldHit.ny,
-        worldHit.nz,
-        worldHit.id === 0 ? 0 : 1,
+    const distance = t >= 0 ? t : cfg.rangeM;
+
+    // A beam is one continuous object, refreshed by every sample, rather than a
+    // muzzle flash and a tracer thirty times a second. See `Beam` in effects.ts
+    // for why — the short version is that 30 overlapping accent quads a second
+    // is a colour-budget failure and a flicker at the same time.
+    if (cfg.fireMode === FireMode.Beam) {
+      effects.beam(
+        LOCAL_BEAM_SHOOTER,
+        shot.originX,
+        shot.originY,
+        shot.originZ,
+        shot.dirX,
+        shot.dirY,
+        shot.dirZ,
+        distance,
       );
+    } else {
+      effects.muzzleFlash(
+        shot.originX,
+        shot.originY,
+        shot.originZ,
+        shot.dirX,
+        shot.dirY,
+        shot.dirZ,
+        true,
+      );
+      effects.tracer(
+        shot.originX,
+        shot.originY,
+        shot.originZ,
+        shot.dirX,
+        shot.dirY,
+        shot.dirZ,
+        distance,
+        shot.shotIndex,
+        true,
+      );
+    }
+
+    if (t >= 0) {
+      // The beam's arrival is throttled: a full impact event every tick is 30
+      // bursts, 360 pieces of debris and 30 dust clouds a second from one
+      // player, which recycles every pool in the game several times over and
+      // buries the impacts everyone ELSE is making. Every third tick still
+      // reads as a continuous shower at the point of contact.
+      const beaming = cfg.fireMode === FireMode.Beam;
+      if (!beaming || shot.shotIndex % BEAM_IMPACT_EVERY === 0) {
+        effects.impact(
+          shot.originX + shot.dirX * t,
+          shot.originY + shot.dirY * t,
+          shot.originZ + shot.dirZ * t,
+          worldHit.nx,
+          worldHit.ny,
+          worldHit.nz,
+          worldHit.id === 0 ? 0 : 1,
+        );
+      }
     }
   }
 
@@ -368,10 +496,34 @@ export class GameClient {
   private baseFov = 90;
   private fovPunch = 0;
 
-  private onLocalWeaponEvent(result: WeaponStepResult, _tick: number): void {
+  private onLocalWeaponEvent(result: LoadoutStepResult, _tick: number): void {
     if (result.reloadPhase === RELOAD_PHASE.Start) gameState.local.reloading = true;
     if (result.reloadPhase === RELOAD_PHASE.Finish) gameState.local.reloading = false;
     if (result.dryFire) gameState.local.dryFireAt = performance.now();
+
+    if (result.swappedTo >= 0) {
+      // The gun in the player's hands has changed, so every weapon-owned feel
+      // number has to change with it — rest pose, length, orientation, recoil.
+      // Cheap and rare: a swap costs one raise, not one frame.
+      const cfg = this.prediction.weaponConfig;
+      if (cfg !== null) applyWeaponFeel(cfg);
+      this.publishLoadout();
+      // Whatever the old weapon left in the springs belongs to the old weapon.
+      this.cameraKick.reset();
+      this.viewmodelKick.reset();
+      effects.charge.amount = 0;
+    }
+
+    if (result.beamStarted) {
+      // The payoff frame. The wind-up has been building trauma and pulling the
+      // field in; this releases both, hard, in the opposite direction.
+      this.shake.add(feel.view.chargeTrauma * 2);
+      this.fovPunch += feel.view.fovPunchDeg * 2;
+    }
+    if (result.beamEnded) {
+      effects.endBeam(LOCAL_BEAM_SHOOTER);
+      effects.charge.amount = 0;
+    }
   }
 
   // --- server events --------------------------------------------------------
@@ -383,27 +535,21 @@ export class GameClient {
         // it already played the muzzle event locally.
         readShotFired(reader, shotFiredEvent);
         const e = shotFiredEvent;
-        effects.muzzleFlash(e.x, e.y, e.z, e.dirX, e.dirY, e.dirZ, false);
-        const t = raycastWorld(
-          this.collision,
-          e.x,
-          e.y,
-          e.z,
-          e.dirX,
-          e.dirY,
-          e.dirZ,
-          M1_WEAPON.rangeM,
-        );
-        effects.tracer(
-          e.x,
-          e.y,
-          e.z,
-          e.dirX,
-          e.dirY,
-          e.dirZ,
-          t >= 0 ? t : M1_WEAPON.rangeM,
-          e.shotIndex,
-        );
+        // The weapon id is on the wire precisely so this does not have to
+        // assume. With one weapon it did not matter; with five, drawing a
+        // 200 m beam as a 90 m tracer is visibly the wrong length, and drawing
+        // an SMG round with the railgun's range costs a raycast through the
+        // whole map on every shot anyone fires.
+        const cfg = weaponById(e.weaponId);
+        const rangeM = cfg?.rangeM ?? 90;
+        const t = raycastWorld(this.collision, e.x, e.y, e.z, e.dirX, e.dirY, e.dirZ, rangeM);
+        const distance = t >= 0 ? t : rangeM;
+        if (cfg?.fireMode === FireMode.Beam) {
+          effects.beam(e.shooter, e.x, e.y, e.z, e.dirX, e.dirY, e.dirZ, distance);
+        } else {
+          effects.muzzleFlash(e.x, e.y, e.z, e.dirX, e.dirY, e.dirZ, false);
+          effects.tracer(e.x, e.y, e.z, e.dirX, e.dirY, e.dirZ, distance, e.shotIndex, false);
+        }
         return;
       }
 
@@ -491,8 +637,15 @@ export class GameClient {
       local.lastAttackerName = "";
     }
     local.health = block.health;
-    local.ammoMag = block.ammoMag;
-    local.ammoReserve = block.ammoReserve;
+    // Ammo comes from the PREDICTED loadout rather than straight off the block,
+    // for the same reason the reload bar does: the block is the state at the
+    // acked tick and the player has fired since. Reading it here would make the
+    // counter tick down a round trip late, which on the SMG is four rounds.
+    // `reconcile` has already folded the server's word in above.
+    this.publishLoadout();
+    const active = activeWeapon(this.prediction.loadout);
+    local.ammoMag = active.ammoMag;
+    local.ammoReserve = active.ammoReserve;
     local.reloading = (block.stateFlags & STATE.Reloading) !== 0;
     gameState.net.serverTick = decoded.header.serverTick;
     gameState.net.ackedClientTick = decoded.header.ackedClientTick;
@@ -540,7 +693,8 @@ export class GameClient {
     this.input.takeLookDelta(lookDelta);
     // The trigger state comes from the predicted weapon rather than from the
     // raw input set, so it is the same "am I firing" the sim used.
-    const firing = (this.prediction.weapon.lastButtons & (1 << BUTTON.Fire)) !== 0;
+    const predictedWeapon = activeWeapon(this.prediction.loadout);
+    const firing = (predictedWeapon.lastButtons & (1 << BUTTON.Fire)) !== 0;
     this.cameraKick.update(dt, lookDelta.pitch, lookDelta.yaw, firing);
     this.viewmodelKick.update(dt, lookDelta.pitch, lookDelta.yaw);
     // Locomotion, from the SIMULATED character rather than from the raw key
@@ -629,7 +783,7 @@ export class GameClient {
     // Reload progress, from the PREDICTED weapon rather than from the replicated
     // flag. The flag says whether, this says how far — and it has to come from
     // prediction or the animation would run a round trip behind the ammo.
-    const reloadEnd = this.prediction.weapon.reloadEndTick;
+    const reloadEnd = predictedWeapon.reloadEndTick;
     if (reloadEnd > this.clientTick) {
       if (this.reloadTotalTicks === 0) this.reloadTotalTicks = reloadEnd - this.clientTick;
       local.reloadProgress = Math.max(
@@ -640,13 +794,66 @@ export class GameClient {
       this.reloadTotalTicks = 0;
       local.reloadProgress = 0;
     }
+
+    const cfg = activeConfig(this.prediction.loadout);
     local.coneDeg =
-      currentCone(
-        M1_WEAPON,
-        this.prediction.weapon,
-        b.flags,
-        Math.sqrt(b.vx * b.vx + b.vz * b.vz),
-      ) * RAD_TO_DEG;
+      cfg === undefined
+        ? 0
+        : currentCone(cfg, predictedWeapon, b.flags, Math.sqrt(b.vx * b.vx + b.vz * b.vz)) *
+          RAD_TO_DEG;
+
+    // --- the weapon's own states, for the HUD and the viewmodel -------------
+    //
+    // All four read straight off the predicted weapon rather than off the
+    // block, so every one of them is on the same clock as the trigger.
+    local.ammoMag = predictedWeapon.ammoMag;
+    local.ammoReserve = predictedWeapon.ammoReserve;
+    local.burstRemaining = predictedWeapon.burstRemaining;
+    local.beaming = predictedWeapon.beamActive;
+    local.chargeProgress =
+      cfg !== undefined && cfg.beam.chargeTicks > 0
+        ? Math.max(0, Math.min(1, predictedWeapon.charge / cfg.beam.chargeTicks))
+        : 0;
+    // The raise, as a fraction that runs 0→1 as the gun comes up. The viewmodel
+    // reads it directly; there is no separate swap animation state anywhere.
+    const raiseTotal = cfg?.raiseTicks ?? 0;
+    local.raiseProgress =
+      raiseTotal > 0 && this.prediction.loadout.raiseTicks > 0
+        ? Math.max(0, Math.min(1, 1 - this.prediction.loadout.raiseTicks / raiseTotal))
+        : 1;
+    local.venting = predictedWeapon.ventEndTick > this.clientTick;
+
+    // What F would take. The SAME `rackAt` the server honours the key with, so
+    // the prompt and the key can never disagree.
+    //
+    // `this.map` rather than `mapById(gameState.mapId)`: the id is 0 until the
+    // welcome lands, and `mapById` throws on an id it does not know — an
+    // unknown map is never a soft failure, which is right everywhere except in
+    // a per-frame callback that runs before the handshake.
+    const rackCfg = this.rackInReach(b.x, b.y, b.z);
+    local.interactPrompt = rackCfg?.name ?? "";
+
+    // The amp, winding up in front of the muzzle. Placed here rather than in
+    // the render layer because the muzzle position is a function of the EYE and
+    // the aim, both of which this loop already owns.
+    const charge = effects.charge;
+    charge.amount = local.beaming ? 1 : local.chargeProgress;
+    if (charge.amount > 0) {
+      const cp = Math.cos(local.pitch);
+      charge.dirX = -Math.sin(local.yaw) * cp;
+      charge.dirY = Math.sin(local.pitch);
+      charge.dirZ = -Math.cos(local.yaw) * cp;
+      charge.x = local.x;
+      charge.y = local.y + local.eye;
+      charge.z = local.z;
+    }
+    // Charging pulls the field IN — the opposite sign to the shot's punch, so
+    // the wind-up and the discharge read as two different events rather than as
+    // one long one. It also rumbles, at a level rather than per tick, because
+    // trauma is an impulse model and a wind-up is not an impulse.
+    if (local.chargeProgress > 0 && !local.beaming) {
+      this.shake.add(feel.view.chargeTrauma * local.chargeProgress * dt);
+    }
 
     // The reload pose ADDS to the kick rather than replacing it. Being shot at
     // mid-reload should still shake the gun, and a pose that overwrote the
@@ -701,7 +908,10 @@ export class GameClient {
     // exactly that reason. `exp(-rate*dt)` decays the same amount per unit of
     // TIME whatever the frame rate, which is what the config number claims.
     this.fovPunch = approach(this.fovPunch, 0, feel.view.fovPunchReturnPerSec, dt);
-    local.fov = this.baseFov + this.fovPunch;
+    // The charge narrows the field as it builds. Not a punch and not decayed:
+    // it is a LEVEL derived from the charge, so it follows the wind-up exactly
+    // and snaps back the instant the amp discharges or the trigger is let go.
+    local.fov = this.baseFov + this.fovPunch - feel.view.chargeFovDeg * local.chargeProgress;
 
     this.connection.maybePing(nowMs);
     this.updateStats(nowMs);

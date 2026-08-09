@@ -77,6 +77,21 @@ export class InputSampler {
   private attached = false;
 
   /**
+   * Whether this sampler is listening at all.
+   *
+   * False exactly while the dev console has the keyboard. The alternative —
+   * swallowing keys with `stopPropagation` from a capture-phase listener — does
+   * not work and is worth recording why: stopping propagation during CAPTURE
+   * prevents the event descending to its target, so the console's own text
+   * field never receives a character. The event phases cannot express "this
+   * element yes, that listener no".
+   *
+   * A flag can, and it says the rule plainly: while the console is open the
+   * game receives nothing.
+   */
+  private enabled = true;
+
+  /**
    * `performance.now()` of the most recent trigger PRESS, or -1.
    *
    * The sub-tick byte only means anything for the moment the trigger goes down.
@@ -85,6 +100,28 @@ export class InputSampler {
    * shared/sim/weapons.ts.
    */
   private firePressedAtMs = -1;
+
+  /**
+   * Weapon-selection presses waiting to be turned into a command bit.
+   *
+   * ── Why these are LATCHED and the movement keys are not ─────────────────────
+   *
+   * `down` is a level, sampled once per tick. A key held for less than 33 ms is
+   * therefore never seen at all — which is fine for movement (a 30 ms tap of
+   * `W` is not a step) and fine for the trigger (which has its own sub-tick
+   * latch), and NOT fine here. Tapping `2` to get to your sidearm is a reflex,
+   * it is fast, and a swap that silently does not happen is the worst possible
+   * outcome of one: the player is now shooting the gun they thought they had
+   * put away.
+   *
+   * So a weapon press is an EDGE, latched on keydown and cleared by the command
+   * that carries it — one press is exactly one selection, however briefly the
+   * key was held. The mouse wheel is in the same set because it has no key-up
+   * at all.
+   */
+  private wheelSwap = false;
+  private tapSlot1 = false;
+  private tapSlot2 = false;
 
   constructor(private readonly canvasProvider: () => HTMLElement | null) {}
 
@@ -96,6 +133,7 @@ export class InputSampler {
     window.addEventListener("mousemove", this.onMouseMove);
     window.addEventListener("mousedown", this.onMouseDown);
     window.addEventListener("mouseup", this.onMouseUp);
+    window.addEventListener("wheel", this.onWheel, { passive: false });
     window.addEventListener("contextmenu", this.onContextMenu);
     document.addEventListener("pointerlockchange", this.onPointerLockChange);
     window.addEventListener("blur", this.onBlur);
@@ -109,6 +147,7 @@ export class InputSampler {
     window.removeEventListener("mousemove", this.onMouseMove);
     window.removeEventListener("mousedown", this.onMouseDown);
     window.removeEventListener("mouseup", this.onMouseUp);
+    window.removeEventListener("wheel", this.onWheel);
     window.removeEventListener("contextmenu", this.onContextMenu);
     document.removeEventListener("pointerlockchange", this.onPointerLockChange);
     window.removeEventListener("blur", this.onBlur);
@@ -118,20 +157,52 @@ export class InputSampler {
     this.canvasProvider()?.requestPointerLock();
   }
 
+  /**
+   * Hand the keyboard to something else, or take it back.
+   *
+   * Everything held is released on the way out. Without that, opening the
+   * console mid-sprint leaves `ShiftLeft` and `KeyW` latched, and the player
+   * walks into a wall for as long as they are typing — the same failure
+   * `onBlur` already exists to prevent, arriving through a different door.
+   */
+  setEnabled(on: boolean): void {
+    if (this.enabled === on) return;
+    this.enabled = on;
+    if (!on) {
+      this.down.clear();
+      this.wheelSwap = false;
+      this.tapSlot1 = false;
+      this.tapSlot2 = false;
+      this.firePressedAtMs = -1;
+      this.lookDeltaPitch = 0;
+      this.lookDeltaYaw = 0;
+    }
+  }
+
   get locked(): boolean {
     return this.pointerLocked;
   }
 
   private onKeyDown = (e: KeyboardEvent): void => {
+    if (!this.enabled) return;
+    // Auto-repeat must not re-latch: holding `1` is one selection, not thirty.
+    if (!e.repeat) {
+      if (e.code === "Digit1") this.tapSlot1 = true;
+      else if (e.code === "Digit2") this.tapSlot2 = true;
+      else if (e.code === "KeyX") this.wheelSwap = true;
+    }
     this.down.add(e.code);
     if (shouldSwallowKey(e.code, this.pointerLocked)) e.preventDefault();
   };
 
   private onKeyUp = (e: KeyboardEvent): void => {
+    // Not gated: a key released while the console is open must still be
+    // forgotten, or it stays latched when the console closes.
     this.down.delete(e.code);
   };
 
   private onMouseDown = (e: MouseEvent): void => {
+    if (!this.enabled) return;
     if (!this.pointerLocked) {
       this.requestPointerLock();
       return;
@@ -142,6 +213,22 @@ export class InputSampler {
 
   private onMouseUp = (e: MouseEvent): void => {
     this.down.delete(`Mouse${e.button}`);
+  };
+
+  /**
+   * Mouse wheel: swap weapons.
+   *
+   * Direction is deliberately ignored. With exactly two slots, "up is primary,
+   * down is secondary" and "either way is the other one" produce the same
+   * result in every case except spinning the wheel while already on the slot
+   * you asked for — where the first does nothing and the second does nothing.
+   * The day there is a third slot this becomes a signed value; until then a
+   * direction check would be code that cannot be wrong because it cannot run.
+   */
+  private onWheel = (e: WheelEvent): void => {
+    if (!this.enabled || !this.pointerLocked) return;
+    e.preventDefault();
+    if (e.deltaY !== 0 || e.deltaX !== 0) this.wheelSwap = true;
   };
 
   /** Right mouse is ADS. It must not also open the context menu. */
@@ -170,6 +257,11 @@ export class InputSampler {
     // Without this, alt-tabbing mid-strafe leaves the key latched and the
     // player walks into a wall until they come back.
     this.down.clear();
+    // And a weapon press that arrived on the way out would swap their weapon
+    // the moment they came back.
+    this.wheelSwap = false;
+    this.tapSlot1 = false;
+    this.tapSlot2 = false;
   };
 
   private onPointerLockChange = (): void => {
@@ -178,7 +270,7 @@ export class InputSampler {
   };
 
   private onMouseMove = (e: MouseEvent): void => {
-    if (!this.pointerLocked) return;
+    if (!this.enabled || !this.pointerLocked) return;
     const k = BASE_SENSITIVITY * this.sensitivity;
     this.lookDeltaYaw -= e.movementX * k;
     this.lookDeltaPitch -= e.movementY * k;
@@ -233,6 +325,22 @@ export class InputSampler {
     // `Q` uses a health pack. `BUTTON.Use` was already reserved on the wire;
     // `Interact` stays free for M3's looting and the extraction channel.
     if (this.down.has("KeyQ")) buttons |= 1 << BUTTON.Use;
+    // `F` interacts: take a weapon off a rack today, loot a body in M3.
+    // `BUTTON.Interact` has been reserved on the wire since M0 for exactly this.
+    if (this.down.has("KeyF")) buttons |= 1 << BUTTON.Interact;
+    // Weapon selection. `1`/`2` name a slot, `X` and the mouse wheel are "the
+    // other one" — the thumb-and-forefinger version, which is what actually
+    // gets used under pressure. All three go on the wire as separate bits and
+    // are resolved by `sim/loadout.ts`, so both sides agree on what "the other
+    // one" meant on the tick it was pressed.
+    if (this.tapSlot1) buttons |= 1 << BUTTON.Slot1;
+    if (this.tapSlot2) buttons |= 1 << BUTTON.Slot2;
+    if (this.wheelSwap) buttons |= 1 << BUTTON.Swap;
+    // Consumed by the command that carries them, so one press is one selection
+    // however short it was. See the field comment.
+    this.tapSlot1 = false;
+    this.tapSlot2 = false;
+    this.wheelSwap = false;
 
     let subtick = 0;
     if (this.firePressedAtMs >= 0) {

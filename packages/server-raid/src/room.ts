@@ -46,23 +46,28 @@ import {
   Team,
   Velocity,
   WeaponSlot,
+  WeaponSlotB,
+  Loadout,
   BUTTON,
   PROP,
   Rng,
   CompositeWorld,
   DynamicBoxWorld,
-  applyWeaponFlags,
+  applyLoadoutFlags,
+  activeConfig,
+  configForSlot,
   createCharacterState,
   mapById,
   mapWorldById,
   writeWelcome,
   createFiredShot,
   createGameWorld,
-  createWeaponState,
-  createWeaponStepResult,
-  equipWeapon,
-  dcos,
-  dsin,
+  createLoadoutState,
+  createLoadoutStepResult,
+  equipLoadout,
+  FireMode,
+  HUMANOID_STD,
+  SLOT_COUNT,
   dequantizeMoveAxis,
   dequantizePitch,
   dequantizeYaw,
@@ -71,16 +76,19 @@ import {
   hullFor,
   orientedCubeExtents,
   playerHeightScale,
+  rackAt,
   readCharacter,
-  readWeapon,
+  readLoadout,
   stepCharacter,
-  stepWeapon,
+  stepLoadout,
+  weaponByKey,
+  weaponById,
   writeCharacter,
   writeImpact,
   writeKill,
   writeReload,
   writeShotFired,
-  writeWeapon,
+  writeLoadout,
   type CharacterState,
   type Command,
   type CollisionWorld,
@@ -88,9 +96,9 @@ import {
   type GameMap,
   type GameWorld,
   type MapTarget,
+  type LoadoutState,
   type MoveResult,
   type WeaponConfig,
-  type WeaponState,
 } from "@steel/shared";
 import { addComponent, addEntity, hasComponent, removeEntity } from "bitecs";
 import {
@@ -150,9 +158,21 @@ const DRONE_RESPAWN_TICKS = 150;
 /** Most shots one entity can fire in one tick. Matches sim/weapons.ts. */
 const MAX_SHOTS_PER_ENTITY_TICK = 4;
 
+/**
+ * How often a beam sample produces a broadcast impact, in samples.
+ *
+ * Mirrors `BEAM_IMPACT_EVERY` in `client/src/game/loop.ts`, which throttles the
+ * shooter's own predicted impacts for exactly the same reason. The two numbers
+ * are deliberately equal so a beam looks the same to the person firing it as to
+ * everyone else; they are not shared because the client's copy is a render
+ * decision and this one is also a bandwidth decision, and the day they need to
+ * differ neither should have to move the other.
+ */
+const BEAM_IMPACT_EVERY = 3;
+
 const propExtents = { x: 0, y: 0, z: 0 };
 const scratchChar = createCharacterState();
-const scratchWeapon = createWeaponState();
+const scratchLoadout = createLoadoutState();
 const scratchCmd: Command = {
   tick: 0,
   buttons: 0,
@@ -162,11 +182,20 @@ const scratchCmd: Command = {
   pitch: 0,
   subtick: 0,
 };
-const weaponResult = createWeaponStepResult();
-const scratchEquip = createWeaponState();
+const weaponResult = createLoadoutStepResult();
+const scratchEquip = createLoadoutState();
 const shotBuffer: FiredShot[] = Array.from({ length: MAX_SHOTS_PER_ENTITY_TICK }, createFiredShot);
 const droneShotBuffer: FiredShot[] = [createFiredShot()];
 const resolution = createShotResolution();
+/**
+ * Bodies a single piercing sample has already gone through.
+ *
+ * Reused rather than allocated per shot: the ARC-90 resolves one of these every
+ * tick it is firing, and a `Set` per tick per beaming player is exactly the
+ * kind of allocation that turns into a GC pause during the fight it was
+ * allocated for.
+ */
+const piercedScratch = new Set<number>();
 
 /** A shot waiting to be resolved once every entity has finished moving. */
 interface PendingShot {
@@ -178,6 +207,22 @@ interface PendingShot {
   rewindMs: number;
   /** Damage a drone deals; ignored for player weapons, which use their config. */
   flatDamage: number;
+  /**
+   * Whether this sample's impacts are worth telling anyone about.
+   *
+   * True for every ordinary round. Throttled for a BEAM, which resolves thirty
+   * times a second: at 1:1 a single ARC-90 costs every other client thirty
+   * impact events per second — 420 B/s of wire each, and, worse, thirty bursts,
+   * three hundred and sixty pieces of debris and thirty dust clouds, which
+   * recycles every particle pool in the game several times over and buries the
+   * rounds everyone ELSE is landing. Every third sample still reads as a
+   * continuous shower at the point of contact.
+   *
+   * `HIT_CONFIRM` and `DAMAGE_TAKEN` are NOT throttled with it. Those are
+   * information, not decoration — a victim who stops being told they are being
+   * hit two thirds of the time is a victim who cannot tell what is happening.
+   */
+  impactsVisible: boolean;
 }
 
 export class Room {
@@ -475,7 +520,7 @@ export class Room {
   private grantPickups(
     client: ClientConn,
     char: CharacterState,
-    weapon: WeaponState,
+    loadout: LoadoutState,
     tick: number,
   ): void {
     // A finished channel is worth health even if the player is standing
@@ -495,16 +540,83 @@ export class Room {
     // past what you spawned with would make resupplying strictly better than
     // never having fired, and the reserve number in the weapon config would
     // stop meaning anything.
-    const cfg = this.weaponConfigOf(client.eid);
-    const reserveMax = cfg?.reserve ?? 0;
-    takePickups(this.pickups_, char, weapon.ammoReserve, reserveMax, tick, pickupGrant);
+    //
+    // A crate resupplies BOTH weapons, and "do I need ammunition" is answered
+    // across the pair: a player standing on a crate with a full rifle and an
+    // empty sidearm should pick it up. Refusing because the gun in their hands
+    // happens to be full would be a rule nobody could see.
+    let needBefore = 0;
+    let needMax = 0;
+    for (let i = 0; i < SLOT_COUNT; i++) {
+      const cfg = configForSlot(loadout, i);
+      if (cfg === undefined) continue;
+      needBefore += loadout.slots[i]!.ammoReserve;
+      needMax += cfg.reserve;
+    }
+    takePickups(this.pickups_, char, needBefore, needMax, tick, pickupGrant);
 
     if (pickupGrant.ammoRounds > 0) {
-      weapon.ammoReserve = Math.min(reserveMax, weapon.ammoReserve + pickupGrant.ammoRounds);
+      // Split evenly and clamped per weapon, rather than all of it into the
+      // active gun: a resupply that only fed whatever you were holding would
+      // make swapping before you stepped on a crate a real optimisation, which
+      // is exactly the kind of thing nobody should have to know.
+      const share = Math.ceil(pickupGrant.ammoRounds / SLOT_COUNT);
+      for (let i = 0; i < SLOT_COUNT; i++) {
+        const cfg = configForSlot(loadout, i);
+        if (cfg === undefined) continue;
+        const w = loadout.slots[i]!;
+        w.ammoReserve = Math.min(cfg.reserve, w.ammoReserve + share);
+      }
     }
     if (pickupGrant.packs > 0) {
       char.healthPacks = Math.min(PICKUP.maxPacks, char.healthPacks + pickupGrant.packs);
     }
+  }
+
+  /**
+   * Take a weapon off a rack, if the player pressed F at one.
+   *
+   * ── Server-side, unpredicted, and that is deliberate ────────────────────────
+   *
+   * Equipping is not a movement rule, so there is nothing for the client to
+   * predict: the loadout changes, the local block carries it, and
+   * `Prediction.syncLoadout` re-equips on the next ack — the same path a
+   * respawn and the console's `give` already take. Predicting it would mean the
+   * client inventing a magazine the server had not issued, and the correction
+   * would land on the tick the player is looking at the ammo counter.
+   *
+   * The RANGE CHECK is shared (`rackAt`), which is the part that matters: the
+   * client draws its prompt from the same function, so a prompt that appears
+   * and a key that does nothing is not a state this can reach.
+   */
+  private serveWeaponRack(
+    client: ClientConn,
+    char: CharacterState,
+    loadout: LoadoutState,
+    buttons: number,
+  ): void {
+    const pressed = (buttons & (1 << BUTTON.Interact)) !== 0;
+    const edge = pressed && !client.lastInteract;
+    client.lastInteract = pressed;
+    if (!edge) return;
+    if ((char.flags & STATE.Downed) !== 0) return;
+
+    const rack = rackAt(this.map, char.x, char.y, char.z);
+    if (rack === null) return;
+    const cfg = weaponByKey(rack.weapon);
+
+    // Already holding it: do nothing rather than re-issue. Re-equipping would
+    // silently refill the magazine, which turns every rack into an ammo crate
+    // you can lean on — and makes the reload optional in the one room where
+    // reload timing is measured.
+    const slot = cfg.slotKind;
+    if (loadout.slots[slot]!.configId === cfg.id) return;
+
+    client.loadoutKeys[slot as 0 | 1] = cfg.key;
+    this.equipLoadoutFor(client);
+    // Re-read, because `equipLoadoutFor` wrote through the ECS and the caller
+    // is holding a scratch copy it is about to write back over the top.
+    readLoadout(client.eid, loadout);
   }
 
   private stepTargets(tick: number): void {
@@ -609,7 +721,8 @@ export class Room {
     this.nextSpawnIndex++;
     this.teleportClient(eid, spawn.x, spawn.y, spawn.z, spawn.yaw);
     Health.current[eid] = Health.max[eid]!;
-    this.equipM1Weapon(eid, WeaponSlot.seed[eid]!);
+    const conn = this.connOf(eid);
+    if (conn !== null) this.equipLoadoutFor(conn);
     this.syncDeathState(eid, this.world.tick);
   }
 
@@ -676,6 +789,38 @@ export class Room {
         Health.current[conn.eid] = Math.max(0, Math.min(Health.max[conn.eid]!, arg));
         return `${conn.name} health ${Health.current[conn.eid]}`;
       }
+      case DevCmd.SetLoadout: {
+        // `arg` is `primaryId | secondaryId << 8`, one byte each, with two
+        // reserved values: 0 empties that hand and 0xFF leaves it alone.
+        //
+        // "Leave it alone" is what makes `give` a single-weapon command. Without
+        // it every `give kr7` would also have to name a sidearm, and forgetting
+        // to would silently disarm the other hand — which is the kind of rule
+        // nobody discovers until they reach for a pistol that is not there.
+        // 0xFF is safe as a sentinel because it is not a legal id: the lock
+        // assigns from 1 upward and this byte would have to be a real weapon.
+        const KEEP = 0xff;
+        const wanted = [arg & 0xff, (arg >> 8) & 0xff];
+        const keys: [string, string] = [conn.loadoutKeys[0], conn.loadoutKeys[1]];
+        for (let slot = 0; slot < SLOT_COUNT; slot++) {
+          const id = wanted[slot]!;
+          if (id === KEEP) continue;
+          if (id === 0) {
+            keys[slot as 0 | 1] = "";
+            continue;
+          }
+          const cfg = weaponById(id);
+          if (cfg === undefined) return `no weapon id ${id}`;
+          // An id that names a weapon for the OTHER hand is refused rather than
+          // quietly accepted: "two railguns" is a balance question and not
+          // something a dev command should answer by accident.
+          if (cfg.slotKind !== slot) return `${cfg.name} is not a slot-${slot} weapon`;
+          keys[slot as 0 | 1] = cfg.key;
+        }
+        conn.loadoutKeys = keys;
+        this.equipLoadoutFor(conn);
+        return `${conn.name} loadout → ${keys.filter((k) => k !== "").join(" + ") || "(empty)"}`;
+      }
       default:
         return null;
     }
@@ -729,6 +874,8 @@ export class Room {
     addComponent(this.world, NetworkId, eid);
     addComponent(this.world, Replicated, eid);
     addComponent(this.world, WeaponSlot, eid);
+    addComponent(this.world, WeaponSlotB, eid);
+    addComponent(this.world, Loadout, eid);
     addComponent(this.world, PlayerTag, eid);
 
     Position.x[eid] = spawn.x;
@@ -753,9 +900,11 @@ export class Room {
     // both sides derive the same random cone from it, so the tracer the shooter
     // sees is the line the server resolved. See shared/sim/weapons.ts.
     conn.weaponSeed = hash32(this.seed, conn.id, 0x5eed);
-    this.equipM1Weapon(eid, conn.weaponSeed);
-
+    // The entity id has to be on the connection before the loadout is issued:
+    // `equipLoadoutFor` writes through it.
     conn.eid = eid;
+    this.equipLoadoutFor(conn);
+
     conn.name = name;
     conn.team = Team.id[eid]!;
     conn.authed = true;
@@ -765,12 +914,23 @@ export class Room {
     this.physics?.addPlayer(eid, spawn.x, spawn.y, spawn.z);
   }
 
-  private equipM1Weapon(eid: number, seed: number): void {
-    // `equipWeapon` is shared with the client's prediction, and it has to be:
-    // when the two sides built this state separately they disagreed about the
-    // starting fire credit, which put every firing player in a permanent
-    // correction loop. See the comment on `equipWeapon`.
-    writeWeapon(eid, equipWeapon(scratchEquip, M1_WEAPON, seed));
+  /**
+   * Issue a client's loadout into their entity.
+   *
+   * `equipLoadout` is shared with the client's prediction, and it has to be:
+   * when the two sides built weapon state separately they disagreed about the
+   * starting fire credit, which put every firing player in a permanent
+   * correction loop. See the comment on `equipWeapon`.
+   *
+   * The KEYS come from the connection rather than from a constant, so a dev
+   * loadout survives a respawn. M4 replaces `conn.loadoutKeys` with whatever
+   * the meta service escrowed and nothing else here changes.
+   */
+  private equipLoadoutFor(conn: ClientConn): void {
+    const configs = conn.loadoutKeys.map((key) =>
+      key === "" ? null : (weaponByKey(key) as WeaponConfig),
+    );
+    writeLoadout(conn.eid, equipLoadout(scratchEquip, configs, conn.weaponSeed));
   }
 
   removeClient(clientId: number): void {
@@ -796,9 +956,16 @@ export class Room {
     return ARCHETYPE.Player;
   }
 
-  /** Weapon config an entity is holding, or undefined if it holds none. */
+  /**
+   * Weapon config an entity currently has UP, or undefined if its hands are
+   * empty. Reads the ECS rather than a cached config, because the loadout is
+   * the storage of record and a second copy of "what am I holding" is how a
+   * player ends up firing one gun and reloading another.
+   */
   weaponConfigOf(eid: number): WeaponConfig | undefined {
-    return WeaponSlot.configId[eid] === M1_WEAPON.id ? M1_WEAPON : undefined;
+    const slot = Loadout.activeSlot[eid] ?? 0;
+    const store = slot === 0 ? WeaponSlot : WeaponSlotB;
+    return weaponById(store.configId[eid] ?? 0);
   }
 
   isAlive(eid: number): boolean {
@@ -863,7 +1030,7 @@ export class Room {
       scratchChar.healTicks = client.healTicks;
       scratchChar.lastUse = client.healLastUse;
       scratchChar.healCompleted = false;
-      readWeapon(client.eid, scratchWeapon);
+      readLoadout(client.eid, scratchLoadout);
 
       // Usually one command. More than one means the client ran ahead of us —
       // a frame hitch, a burst of packets — and we are draining the backlog by
@@ -905,7 +1072,7 @@ export class Room {
         // happens on every join, because the server runs neutral ticks before
         // the first command arrives, and again whenever a connection goes quiet
         // long enough that the server starts simulating from last intent.
-        if (client.stepKind === StepKind.Apply) this.stepClientWeapon(client, tick);
+        if (client.stepKind === StepKind.Apply) this.stepClientLoadout(client, tick);
 
         if (this.physics !== null) {
           this.pushContactedProps(move);
@@ -914,15 +1081,18 @@ export class Room {
 
         // Pickups and the completed heal, after the move — you take what you
         // are standing on at the END of the step, not where you started it.
-        this.grantPickups(client, scratchChar, scratchWeapon, tick);
+        this.grantPickups(client, scratchChar, scratchLoadout, tick);
+        // And the armoury, for the same reason: walking up to a rack and
+        // pressing F in the same tick should work.
+        this.serveWeaponRack(client, scratchChar, scratchLoadout, scratchCmd.buttons);
       }
 
-      applyWeaponFlags(scratchChar, scratchWeapon, tick);
+      applyLoadoutFlags(scratchChar, scratchLoadout, tick);
       client.healthPacks = scratchChar.healthPacks;
       client.healTicks = scratchChar.healTicks;
       client.healLastUse = scratchChar.lastUse;
       writeCharacter(this.world, client.eid, scratchChar);
-      writeWeapon(client.eid, scratchWeapon);
+      writeLoadout(client.eid, scratchLoadout);
 
       this.physics?.setPlayerPosition(
         client.eid,
@@ -957,15 +1127,20 @@ export class Room {
     if (this.lastTickMs > this.peakTickMs) this.peakTickMs = this.lastTickMs;
   }
 
-  /** Run one client's weapon for the command currently in `scratchCmd`. */
-  private stepClientWeapon(client: ClientConn, tick: number): void {
-    const cfg = this.weaponConfigOf(client.eid);
-    if (cfg === undefined) return;
-
-    stepWeapon(
-      scratchWeapon,
+  /**
+   * Run one client's loadout for the command currently in `scratchCmd`.
+   *
+   * The config is read from `scratchLoadout` AFTER the step rather than before
+   * it, and that ordering is load-bearing now that a swap exists: a command
+   * that both swaps and fires resolves the swap first, so the round belongs to
+   * the weapon that is up at the END of the step. Reading the config first
+   * would attribute it to the gun that was just put away — wrong damage, wrong
+   * range, wrong id on the wire.
+   */
+  private stepClientLoadout(client: ClientConn, tick: number): void {
+    stepLoadout(
+      scratchLoadout,
       scratchCmd,
-      cfg,
       scratchChar,
       eyeHeight(scratchChar.flags),
       tick,
@@ -976,6 +1151,10 @@ export class Room {
     if (weaponResult.reloadPhase >= 0) {
       this.broadcastReload(client.eid, weaponResult.reloadPhase);
     }
+
+    if (weaponResult.shotCount === 0) return;
+    const cfg = activeConfig(scratchLoadout);
+    if (cfg === undefined) return;
 
     const rewindMs = rewindMsFor(client.rttMs);
     for (let s = 0; s < weaponResult.shotCount; s++) {
@@ -988,6 +1167,8 @@ export class Room {
         shot: { ...src },
         rewindMs,
         flatDamage: 0,
+        impactsVisible:
+          cfg.fireMode !== FireMode.Beam || src.shotIndex % BEAM_IMPACT_EVERY === 0,
       });
     }
   }
@@ -1024,6 +1205,7 @@ export class Room {
         shot: { ...droneShotBuffer[0]! },
         rewindMs: 0,
         flatDamage: cfgEnemy.weapon.damage,
+        impactsVisible: true,
       });
     }
   }
@@ -1045,16 +1227,21 @@ export class Room {
       const alive = this.isAlive(eid);
       const slot = this.history.track(eid);
       if (alive && slot >= 0) {
+        // The PLAYER's hitbox, not the hitbox named by whatever weapon they
+        // happen to be holding. Those were the same object while there was one
+        // weapon; with five they are the same object only by coincidence, and
+        // the day someone authors a weapon with a different `hitbox` field the
+        // shape of every player in the room would change with their loadout.
         this.history.record(
           eid,
-          M1_WEAPON.hitbox,
+          HUMANOID_STD,
           Position.x[eid]!,
           Position.y[eid]!,
           Position.z[eid]!,
           playerHeightScale(MoveState.flags[eid]!),
         );
       }
-      this.targets.push({ eid, slot, hitbox: M1_WEAPON.hitbox, alive });
+      this.targets.push({ eid, slot, hitbox: HUMANOID_STD, alive });
     }
 
     for (let i = 0; i < this.droneEids.length; i++) {
@@ -1103,93 +1290,123 @@ export class Room {
     return false;
   }
 
+  /**
+   * Resolve every shot queued this tick.
+   *
+   * A round stops at the first body it meets. A BEAM does not: it carries on
+   * through up to `beam.pierce` of them and only the wall ends it, which is the
+   * whole of the difference between a rifle and a death ray and is why the
+   * ARC-90 is worth its wind-up. Penetration is a re-cast with the bodies
+   * already hit excluded rather than a second traversal, so the rewind, the
+   * cover check, the zone multiplier and the falloff have exactly one
+   * implementation — see `resolveShot`'s `ignore` parameter.
+   */
   private resolvePendingShots(tick: number): void {
     for (let i = 0; i < this.pendingShots.length; i++) {
       const p = this.pendingShots[i]!;
       const shooter =
         p.shooterClientId === 0 ? null : (this.clients.get(p.shooterClientId) ?? null);
 
-      resolveShot(
-        this.history,
-        this.shotCollision,
-        p.shooterEid,
-        p.cfg,
-        p.shot,
-        tick,
-        p.rewindMs,
-        this.targets,
-        resolution,
-      );
-      this.shotsResolved++;
-
       // Everyone but the shooter needs the muzzle event; the shooter already
       // played it locally the moment they pulled the trigger. Sending it back
       // would be a second flash one round trip late.
       this.broadcastShotFired(p, tick, shooter);
 
-      const damage = p.flatDamage > 0 ? p.flatDamage : resolution.damage;
+      const passes = p.cfg.fireMode === FireMode.Beam ? p.cfg.beam.pierce : 1;
+      piercedScratch.clear();
 
-      if (resolution.hitEid === 0) {
-        // A round that hits a crate moves it. Momentum is a config number in
-        // honest newton-seconds and is NOT scaled by damage falloff: a bullet
-        // does not shed momentum on the way to the target the way it sheds
-        // lethality. Landed at the impact point rather than the centre of mass,
-        // so a corner hit spins the crate and a face hit slides it.
-        if (resolution.hitBoxEid !== 0 && this.physics !== null) {
-          const j = p.cfg.impulseNs;
-          this.physics.applyImpulseAtPoint(
-            resolution.hitBoxEid,
-            p.shot.dirX * j,
-            p.shot.dirY * j,
-            p.shot.dirZ * j,
-            resolution.ix,
-            resolution.iy,
-            resolution.iz,
-          );
-        }
-        this.broadcastImpact(resolution, shooter);
-        continue;
-      }
-
-      const victimEid = resolution.hitEid;
-      if (this.isInvulnerable(victimEid)) {
-        // Still report the impact, so the shooter sees the round land — a god
-        // player who looks bulletproof AND invisible to hit feedback makes the
-        // range useless for checking that hits register at all.
-        this.broadcastImpact(resolution, shooter);
-        continue;
-      }
-      const outcome = applyDamage(victimEid, damage, tick);
-      if (outcome.applied === 0) continue;
-      this.hitsRegistered++;
-
-      const isAi = hasComponent(this.world, DroneTag, victimEid);
-      // A hit drone is knocked off its line and has to stabilise before it can
-      // shoot again. Applied here, after the flight step, so it is felt on the
-      // next tick — the same order the player's own damage takes.
-      if (isAi) {
-        staggerDrone(victimEid, p.shot.dirX, p.shot.dirY, p.shot.dirZ, outcome.applied);
-      }
-      if (shooter !== null) {
-        sendHitConfirm(shooter, resolution, outcome, isAi);
-      }
-      this.broadcastImpact(resolution, shooter);
-
-      const victimConn = this.connOf(victimEid);
-      if (victimConn !== null) {
-        sendDamageTaken(
-          victimConn,
+      for (let pass = 0; pass < passes; pass++) {
+        resolveShot(
+          this.history,
+          this.shotCollision,
           p.shooterEid,
-          outcome.applied,
-          p.shot.originX,
-          p.shot.originZ,
-          Position.x[victimEid]!,
-          Position.z[victimEid]!,
+          p.cfg,
+          p.shot,
+          tick,
+          p.rewindMs,
+          this.targets,
+          resolution,
+          pass === 0 ? null : piercedScratch,
         );
-      }
+        this.shotsResolved++;
 
-      if (outcome.killed) this.onDeath(p.shooterEid, victimEid, p.cfg, resolution.zone, tick);
+        // Nothing alive on this line: the sample has reached the wall (or run
+        // out of range), which ends it however much pierce is left.
+        if (resolution.hitEid === 0) {
+          this.applyWorldHit(p, shooter);
+          break;
+        }
+
+        piercedScratch.add(resolution.hitEid);
+        this.applyBodyHit(p, shooter, tick);
+      }
     }
+  }
+
+  /** A sample that reached geometry: momentum into the crate, then the mark. */
+  private applyWorldHit(p: PendingShot, shooter: ClientConn | null): void {
+    // A round that hits a crate moves it. Momentum is a config number in
+    // honest newton-seconds and is NOT scaled by damage falloff: a bullet
+    // does not shed momentum on the way to the target the way it sheds
+    // lethality. Landed at the impact point rather than the centre of mass,
+    // so a corner hit spins the crate and a face hit slides it.
+    if (resolution.hitBoxEid !== 0 && this.physics !== null) {
+      const j = p.cfg.impulseNs;
+      this.physics.applyImpulseAtPoint(
+        resolution.hitBoxEid,
+        p.shot.dirX * j,
+        p.shot.dirY * j,
+        p.shot.dirZ * j,
+        resolution.ix,
+        resolution.iy,
+        resolution.iz,
+      );
+    }
+    if (p.impactsVisible) this.broadcastImpact(resolution, shooter);
+  }
+
+  /** A sample that reached a body. Reads the current `resolution`. */
+  private applyBodyHit(p: PendingShot, shooter: ClientConn | null, tick: number): void {
+    const damage = p.flatDamage > 0 ? p.flatDamage : resolution.damage;
+    const victimEid = resolution.hitEid;
+
+    if (this.isInvulnerable(victimEid)) {
+      // Still report the impact, so the shooter sees the round land — a god
+      // player who looks bulletproof AND invisible to hit feedback makes the
+      // range useless for checking that hits register at all.
+      if (p.impactsVisible) this.broadcastImpact(resolution, shooter);
+      return;
+    }
+    const outcome = applyDamage(victimEid, damage, tick);
+    if (outcome.applied === 0) return;
+    this.hitsRegistered++;
+
+    const isAi = hasComponent(this.world, DroneTag, victimEid);
+    // A hit drone is knocked off its line and has to stabilise before it can
+    // shoot again. Applied here, after the flight step, so it is felt on the
+    // next tick — the same order the player's own damage takes.
+    if (isAi) {
+      staggerDrone(victimEid, p.shot.dirX, p.shot.dirY, p.shot.dirZ, outcome.applied);
+    }
+    if (shooter !== null) {
+      sendHitConfirm(shooter, resolution, outcome, isAi);
+    }
+    if (p.impactsVisible) this.broadcastImpact(resolution, shooter);
+
+    const victimConn = this.connOf(victimEid);
+    if (victimConn !== null) {
+      sendDamageTaken(
+        victimConn,
+        p.shooterEid,
+        outcome.applied,
+        p.shot.originX,
+        p.shot.originZ,
+        Position.x[victimEid]!,
+        Position.z[victimEid]!,
+      );
+    }
+
+    if (outcome.killed) this.onDeath(p.shooterEid, victimEid, p.cfg, resolution.zone, tick);
   }
 
   /**
@@ -1270,12 +1487,12 @@ export class Room {
       MoveState.flags[eid] = 0;
       Health.current[eid] = Health.max[eid]!;
       this.syncDeathState(eid, tick);
-      this.equipM1Weapon(eid, WeaponSlot.seed[eid]!);
-      // A fresh life is a fresh loadout. The weapon is re-equipped with a full
-      // reserve two lines up, so leaving the packs would make dying the cheapest
-      // way to get ammunition without spending the packs you were carrying.
+      // A fresh life is a fresh loadout. Both weapons come back with a full
+      // reserve, so leaving the packs would make dying the cheapest way to get
+      // ammunition without spending the packs you were carrying.
       const conn = this.connOf(eid);
       if (conn !== null) {
+        this.equipLoadoutFor(conn);
         conn.healthPacks = 0;
         conn.healTicks = 0;
         conn.healLastUse = 0;

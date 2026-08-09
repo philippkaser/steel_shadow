@@ -23,12 +23,48 @@ const DEG_TO_RAD = 0.017453292519943295;
  * Fire modes. A genuinely new firing BEHAVIOUR is the one case §8 allows to
  * touch code: it adds a value here and a branch in `sim/weapons.ts`, and
  * nothing else.
+ *
+ * `Burst` and `Beam` are the two that cashed that promise in. Both needed a
+ * branch in `stepWeapon` and three fields on `WeaponState`; neither needed a
+ * line anywhere else in the sim, the protocol or the renderer's shot path.
+ *
+ *  - **Burst** commits: one trigger press buys `burstCount` rounds, and they
+ *    come out at the weapon's own rate whatever the finger does afterwards.
+ *    Then a cooldown before the next press is honoured. That commitment is the
+ *    whole feel — a burst rifle you can cancel is a semi-auto with extra steps.
+ *  - **Beam** charges: the trigger fills `charge` to `chargeTicks`, and at the
+ *    top the weapon starts firing one sample per tick until the magazine is
+ *    dry. It also commits, and for the same reason — the fantasy is that you
+ *    decide to end something and then it ends, not that you feather it.
  */
 export const FireMode = {
   Auto: 0,
   Semi: 1,
+  Burst: 2,
+  Beam: 3,
 } as const;
 export type FireMode = (typeof FireMode)[keyof typeof FireMode];
+
+/**
+ * Which of the two hands a weapon is carried in.
+ *
+ * A player carries one primary and one secondary (`sim/loadout.ts`), and this
+ * is what stops a loadout of two railguns. It is a property of the WEAPON
+ * rather than of the slot because it is a balance statement — "this is a
+ * sidearm" — and balance statements belong in the data.
+ */
+export const WeaponSlotKind = {
+  Primary: 0,
+  Secondary: 1,
+} as const;
+export type WeaponSlotKind = (typeof WeaponSlotKind)[keyof typeof WeaponSlotKind];
+
+/** Slots a player carries. Index into `LoadoutState.slots`. */
+export const SLOT = {
+  Primary: 0,
+  Secondary: 1,
+} as const;
+export const SLOT_COUNT = 2;
 
 export interface ConeConfig {
   hipBase: number;
@@ -79,6 +115,61 @@ export interface RecoilConfig {
   viewmodel: ViewmodelRecoilConfig;
   traumaPerShot: number;
 }
+
+/**
+ * The burst, for `FireMode.Burst`.
+ *
+ * `cooldownTicks` is measured from the LAST round of the burst, not from the
+ * press, so it is a rhythm the player can learn rather than a number that
+ * changes with how fast the burst happened to come out. It is also the only
+ * thing standing between a burst rifle and a semi-auto: without it, mashing the
+ * trigger fires bursts back to back and the weapon has no cadence of its own.
+ */
+export interface BurstConfig {
+  readonly count: number;
+  readonly cooldownTicks: number;
+}
+
+/**
+ * The charge-and-commit beam, for `FireMode.Beam`.
+ *
+ * Every number here is a beat in one four-beat event, and they are separate
+ * numbers because the player experiences them separately: the wind-up you can
+ * hear coming, the moment it catches, the drain that decides how long you own
+ * the room, and the recovery that decides how badly you are caught out
+ * afterwards.
+ *
+ *  - `chargeTicks` — trigger down to discharge. The telegraph, for you and for
+ *    whoever is looking at you.
+ *  - `dischargePerTick` — how fast a released trigger loses charge. Non-zero,
+ *    or a player could hold a fully-charged amp indefinitely and the wind-up
+ *    would cost nothing after the first time.
+ *  - `drainPerTick` — rounds of amp per tick of beam. Magazine ÷ drain × tick
+ *    is how many seconds the beam lasts, and that is the number the fantasy
+ *    lives in.
+ *  - `pierce` — how many bodies one sample passes through. A death ray that
+ *    stops at the first shoulder is a rifle.
+ *  - `ventTicks` — dead time after the amp runs dry, before anything can be
+ *    done with the weapon at all. The price of the commitment.
+ */
+export interface BeamConfig {
+  readonly chargeTicks: number;
+  readonly dischargePerTick: number;
+  readonly drainPerTick: number;
+  readonly pierce: number;
+  readonly ventTicks: number;
+}
+
+/**
+ * How long the weapon takes to come UP, in ticks.
+ *
+ * Owned by the weapon for the same reason the rest pose is: a railgun that
+ * snaps to the shoulder as fast as a pistol has no weight, and weight is most
+ * of what the railgun is for. It is the one cost a swap has, and making it a
+ * per-weapon number is what makes "switch to the sidearm" a real answer to a
+ * dry magazine.
+ */
+export const DEFAULT_RAISE_TICKS = 9;
 
 /**
  * How a weapon SITS and MOVES — the animation numbers that belong to the gun.
@@ -138,7 +229,11 @@ export interface WeaponConfig {
   readonly id: number;
   readonly key: string;
   readonly name: string;
+  /** One line the HUD can show. What this gun is FOR, in the player's words. */
+  readonly role: string;
   readonly fireMode: FireMode;
+  /** Which hand it is carried in. See `WeaponSlotKind`. */
+  readonly slotKind: WeaponSlotKind;
   readonly rpm: number;
   /**
    * Ticks between shots, in 1/256ths.
@@ -173,6 +268,12 @@ export interface WeaponConfig {
   readonly reloadTacticalTicks: number;
   readonly reloadEmptyTicks: number;
   readonly adsTicks: number;
+  /** Ticks this weapon takes to come up after a swap. See `DEFAULT_RAISE_TICKS`. */
+  readonly raiseTicks: number;
+  /** Only meaningful for `FireMode.Burst`. Defaulted, never optional at use. */
+  readonly burst: BurstConfig;
+  /** Only meaningful for `FireMode.Beam`. Defaulted, never optional at use. */
+  readonly beam: BeamConfig;
   readonly hitbox: HitboxConfig;
   /** Radians, `[yawOffset, pitchOffset]`, indexed by shot number. */
   readonly spray: readonly (readonly [number, number])[];
@@ -317,9 +418,54 @@ function parseFireMode(what: string, v: unknown): FireMode {
   const s = str(what, v, "fireMode");
   if (s === "auto") return FireMode.Auto;
   if (s === "semi") return FireMode.Semi;
+  if (s === "burst") return FireMode.Burst;
+  if (s === "beam") return FireMode.Beam;
   // The one case §8 allows to touch code. If you are here to add a mode, add it
   // to `FireMode`, add the branch in sim/weapons.ts, and stop.
   return fail(what, `unknown fireMode "${s}" — adding one is a sim change, see architecture §8`);
+}
+
+function parseSlotKind(what: string, v: unknown): WeaponSlotKind {
+  const s = str(what, v, "slot");
+  if (s === "primary") return WeaponSlotKind.Primary;
+  if (s === "secondary") return WeaponSlotKind.Secondary;
+  return fail(what, `unknown slot "${s}" — expected "primary" or "secondary"`);
+}
+
+/**
+ * The burst block. Required for `FireMode.Burst`, refused otherwise.
+ *
+ * Refused rather than ignored: a `burst` block on an automatic weapon is
+ * someone expecting a behaviour they are not going to get, and a config that
+ * silently does nothing is the failure mode this whole file exists to prevent.
+ */
+function parseBurst(key: string, raw: unknown, mode: FireMode): BurstConfig {
+  if (mode !== FireMode.Burst) {
+    if (raw !== undefined) fail(key, 'a "burst" block needs fireMode "burst"');
+    return { count: 1, cooldownTicks: 0 };
+  }
+  const b = obj(key, raw, "burst");
+  return {
+    count: num(key, b.count, "burst.count", 2, 15),
+    cooldownTicks: num(key, b.cooldownTicks, "burst.cooldownTicks", 0, 255),
+  };
+}
+
+/** The beam block. Required for `FireMode.Beam`, refused otherwise. */
+function parseBeam(key: string, raw: unknown, mode: FireMode): BeamConfig {
+  if (mode !== FireMode.Beam) {
+    if (raw !== undefined) fail(key, 'a "beam" block needs fireMode "beam"');
+    return { chargeTicks: 0, dischargePerTick: 0, drainPerTick: 0, pierce: 0, ventTicks: 0 };
+  }
+  const b = obj(key, raw, "beam");
+  return {
+    // `charge` rides in the local block as a u8, so the wire is the ceiling.
+    chargeTicks: num(key, b.chargeTicks, "beam.chargeTicks", 1, 255),
+    dischargePerTick: num(key, b.dischargePerTick, "beam.dischargePerTick", 1, 255),
+    drainPerTick: num(key, b.drainPerTick, "beam.drainPerTick", 1, 255),
+    pierce: num(key, b.pierce, "beam.pierce", 1, 16),
+    ventTicks: num(key, b.ventTicks, "beam.ventTicks", 0, 255),
+  };
 }
 
 /**
@@ -342,8 +488,30 @@ function parseFireMode(what: string, v: unknown): FireMode {
 const VIEWMODEL_POSE_DEFAULTS = {
   restX: 0.13,
   restY: -0.12,
-  restZ: -0.25,
+  // `fitModel` centres a model on its own bounds, so a weapon of length L
+  // straddles this point by L/2 in each direction. restZ therefore has to scale
+  // with the gun: at −0.25 a 1.12 m railgun puts 56 cm of itself behind the
+  // camera and the remainder across the entire frame. Every weapon longer than
+  // the pistol overrides this.
+  restZ: -0.32,
   lengthMetres: 0.22,
+  /**
+   * How the model is turned to face down the camera's forward axis.
+   *
+   * All five supplied models share one authoring convention — muzzle at −X,
+   * grip and stock at +X — which was established by rasterising each glb to a
+   * side view and looking at it, not inferred. A yaw of −90° about Y maps −X
+   * onto −Z, and −Z is where the camera is looking. So this is the convention
+   * and none of the five overrides it; an override in a weapon's config means
+   * "this model was authored differently", which is the only thing it should
+   * ever mean.
+   *
+   * It was briefly +90, changed on the strength of a 640×360 screenshot, and
+   * the guns pointed back at their owner until a person looked at one and said
+   * so. Recorded because the lesson generalises: a viewmodel is a picture, the
+   * only test for a picture is looking at one, and a thumbnail is not looking
+   * at one.
+   */
   yawDeg: -90,
   pitchDeg: 0,
   rollDeg: 0,
@@ -422,11 +590,15 @@ export function parseWeaponConfig(key: string, raw: unknown): WeaponConfig {
     ([x, y]) => [-x * DEG_TO_RAD, y * DEG_TO_RAD] as const,
   );
 
+  const fireMode = parseFireMode(key, w.fireMode);
+
   return {
     id: idOf("weapon", key),
     key,
     name: str(key, w.name, "name"),
-    fireMode: parseFireMode(key, w.fireMode),
+    role: str(key, w.role, "role"),
+    fireMode,
+    slotKind: parseSlotKind(key, w.slot),
     rpm,
     fireIntervalQ8: Math.max(1, Math.round(((TICK_HZ * 60) / rpm) * 256)),
     magazine: num(key, w.magazine, "magazine", 1, 65535),
@@ -438,6 +610,13 @@ export function parseWeaponConfig(key: string, raw: unknown): WeaponConfig {
     reloadTacticalTicks: num(key, reload.tactical, "reloadTicks.tactical", 1, 65535),
     reloadEmptyTicks: num(key, reload.empty, "reloadTicks.empty", 1, 65535),
     adsTicks: num(key, w.adsTicks, "adsTicks", 0, 255),
+    // A u8 on the wire, like everything else that counts down in the local block.
+    raiseTicks:
+      w.raiseTicks === undefined
+        ? DEFAULT_RAISE_TICKS
+        : num(key, w.raiseTicks, "raiseTicks", 0, 255),
+    burst: parseBurst(key, w.burst, fireMode),
+    beam: parseBeam(key, w.beam, fireMode),
     hitbox: hitboxByName(str(key, w.hitbox, "hitbox")),
     spray,
     sprayResetTicks: num(key, w.sprayResetTicks, "sprayResetTicks", 0, 65535),
@@ -587,9 +766,60 @@ export function enemyById(id: number): EnemyConfig | undefined {
   return enemies.byId.get(id);
 }
 
-/** The weapon every player spawns with in M1. M4's loadouts replace this. */
+/**
+ * The weapon every player spawns with in M1, and still the reference gun.
+ *
+ * It is now a SECONDARY: the VK-9 was always a heavy sidearm — 220 RPM, 50
+ * damage, a tank shell in a pistol frame — and calling it the primary was an
+ * artefact of it being the only weapon that existed. Everything tuned against
+ * it stays true; it just sits in the other hand now.
+ */
 export const M1_WEAPON = weaponByKey("vk9");
 export const M1_DRONE = enemyByKey("sentry_drone");
+
+/**
+ * What a player spawns holding until M4's stash decides otherwise.
+ *
+ * Deliberately a pair of keys rather than two exported configs: the loadout is
+ * a CHOICE, and the day the meta service starts making it, this constant is the
+ * only thing that has to stop being a constant.
+ */
+export const DEFAULT_LOADOUT: readonly [string, string] = ["kr7", "vk9"];
+
+/** Every weapon that may be carried in a given slot. Drives the dev picker. */
+export function weaponsForSlot(kind: WeaponSlotKind): readonly WeaponConfig[] {
+  return weapons.all.filter((w) => w.slotKind === kind);
+}
+
+/**
+ * Rounds a beam weapon puts out per second of held beam, and how long it lasts.
+ *
+ * Exported because three different places wanted to divide a magazine by a
+ * drain rate and get "seconds of death ray" — the HUD, the feel lab and the
+ * bandwidth tool — and three copies of that division is three chances to write
+ * it upside down.
+ */
+export function beamSeconds(cfg: WeaponConfig): number {
+  if (cfg.fireMode !== FireMode.Beam || cfg.beam.drainPerTick <= 0) return 0;
+  return cfg.magazine / cfg.beam.drainPerTick / TICK_HZ;
+}
+
+/**
+ * Rounds per second this weapon can actually put on the wire, sustained.
+ *
+ * NOT `rpm / 60`. A burst weapon spends `cooldownTicks` doing nothing between
+ * bursts and a beam fires exactly one sample per tick whatever its rpm says, so
+ * `rpm` alone overstates both — which matters, because this is the number the
+ * event-bandwidth budget is computed from and overstating it there is the
+ * harmless direction only by luck.
+ */
+export function sustainedRoundsPerSec(cfg: WeaponConfig): number {
+  if (cfg.fireMode === FireMode.Beam) return TICK_HZ;
+  const raw = cfg.rpm / 60;
+  if (cfg.fireMode !== FireMode.Burst) return raw;
+  const burstSeconds = (cfg.burst.count - 1) / raw + cfg.burst.cooldownTicks / TICK_HZ;
+  return burstSeconds > 0 ? cfg.burst.count / burstSeconds : raw;
+}
 
 /**
  * Damage after distance falloff, before the zone multiplier.

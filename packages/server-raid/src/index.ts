@@ -16,9 +16,11 @@ import {
   TICK_HZ,
   readHello,
   mapByName,
+  DEFAULT_LOADOUT,
   overrideWeapon,
   readDev,
   readInput,
+  writeDevReply,
   writePong,
   writeReject,
   type DevCommand,
@@ -133,10 +135,20 @@ const server = Bun.serve<SocketData>({
       if (req.method !== "POST") return new Response("POST only", { status: 405, headers: CORS });
       return req
         .json()
-        .then((patch) => {
-          const cfg = overrideWeapon("vk9", patch as WeaponOverrides);
-          console.log(`[raid] feel lab: vk9 now ${cfg.rpm} RPM, ${cfg.damage} dmg`);
-          return Response.json({ ok: true, rpm: cfg.rpm, damage: cfg.damage }, { headers: CORS });
+        .then((body) => {
+          // The client names the weapon. It has to: the lab's numbers describe
+          // whatever is in the player's hands, and a server that assumed one
+          // weapon would apply a rate-of-fire change to a different gun than
+          // the one the client just changed — which is precisely the "the lab
+          // measures its own desync" failure the endpoint exists to avoid.
+          const { weapon, ...patch } = (body ?? {}) as { weapon?: string };
+          const key = typeof weapon === "string" && weapon.length > 0 ? weapon : DEFAULT_LOADOUT[0];
+          const cfg = overrideWeapon(key, patch as WeaponOverrides);
+          console.log(`[raid] feel lab: ${key} now ${cfg.rpm} RPM, ${cfg.damage} dmg`);
+          return Response.json(
+            { ok: true, weapon: key, rpm: cfg.rpm, damage: cfg.damage },
+            { headers: CORS },
+          );
         })
         .catch((e: unknown) =>
           Response.json({ ok: false, error: String(e) }, { status: 400, headers: CORS }),
@@ -216,10 +228,23 @@ const server = Bun.serve<SocketData>({
         }
 
         case MsgId.C_DEV: {
-          if (!DEV || !conn.authed) return;
+          if (!conn.authed) return;
           readDev(reader, devScratch);
+          // The refusal is reported rather than silent. A console whose commands
+          // vanish without a word is a console that cannot tell "the server said
+          // no" from "nothing happened", and that ambiguity is most of what made
+          // the old panel confusing against a production server.
+          if (!DEV) {
+            outWriter.reset();
+            writeDevReply(outWriter, false, "server not started with STEEL_DEV=1");
+            ws.sendBinary(outWriter.slice());
+            return;
+          }
           const note = room.runDevCommand(conn, devScratch.cmd, devScratch.arg);
           if (note !== null) console.log(`[dev] ${note}`);
+          outWriter.reset();
+          writeDevReply(outWriter, note !== null, note ?? `unknown command ${devScratch.cmd}`);
+          ws.sendBinary(outWriter.slice());
           return;
         }
 

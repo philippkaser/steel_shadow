@@ -2068,3 +2068,550 @@ honest units instead." Two turned up here.
   controls that. At the old value the flash covered roughly 60° of the screen:
   every shot whited out the impact it had just caused, so all the work at the
   far end of the round was invisible for its first 75 ms.
+
+---
+
+## 24. Five weapons, two hands: the loadout, and the two new fire modes
+
+§8 promised that adding a weapon touches its own config file and nothing else,
+and named the one exception in advance: *"a genuinely new behaviour — a
+charge-up weapon, say. That adds one `fireMode` enum value and one entry in the
+strategy table."* This is that promise being cashed, four times, and it is worth
+recording which parts of it held and which needed structure that did not exist.
+
+**Three of the four weapons were pure data.** The KR-7 (assault), the WSP-4
+(SMG) and the pistol's demotion to secondary are JSON and nothing else — no sim
+change, no protocol change, no render change. §8 was right about them.
+
+**Two things needed code, and both were foreseen.** The PLR-3's burst and the
+ARC-90's beam are `FireMode.Burst` and `FireMode.Beam`: two enum values and two
+branches in `stepWeapon`, exactly as predicted. What §8 did *not* anticipate is
+that both branches carry STATE across ticks — a burst's unspent rounds, a beam's
+charge and its commitment — and state that crosses a tick has to survive
+reconciliation, which means it goes on the wire. That is the real cost of a new
+fire mode and it is not one enum value: it is three fields on `WeaponState`,
+two bytes in the local block, and a protocol bump.
+
+**One thing needed structure §8 never mentioned at all: carrying two.**
+
+---
+
+### 24.1 The loadout is one integer plus two weapons
+
+`shared/sim/loadout.ts`. A player has `slots[2]`, an `activeSlot`, and a
+`raiseTicks` countdown. `stepLoadout` resolves the slot request, then calls
+`stepWeapon` on whichever weapon is up — so there is still exactly one weapon
+implementation and it does not know that a second weapon exists.
+
+The swap is **predicted**, for the same reason movement is. A weapon change that
+waited for an ack would put a full round trip between the key and the gun
+moving, and that is the most visible latency a shooter can have.
+
+Three decisions inside it are worth the words:
+
+**The swap is a RAISE, not a holster-then-draw.** The obvious model is two
+timers with the switch at the boundary. It is also two integers on the wire, two
+things to rewind, and a third state ("neither weapon is up") that every consumer
+has to learn about. What it buys is a beat where a gun goes down. That beat is
+worth having, so it is kept — as part of the raise: the active slot flips on the
+tick of the input, and the new weapon is unusable for its own `raiseTicks` while
+the viewmodel lifts it from below frame. One integer, one state, and the player
+cannot tell the difference. What they *can* tell is that the railgun takes 0.6 s
+to come up and the sidearm takes 0.2 s, which is the thing the mechanic is for.
+
+**Stowing abandons everything in flight.** A half-finished reload, an unspent
+burst, a part-charged amp. A reload that survived a swap would make the swap a
+free cancel — start one, switch away, switch back with it still running — and
+every one of those is a rule a player has to be *told* rather than one they can
+feel.
+
+**A live beam cannot be stowed at all** (`canStow`). Committing to the ARC-90's
+discharge means committing to it; being able to duck out by tapping `2` would
+delete the only cost the weapon has.
+
+**The swap edge lives on the LOADOUT, not on the weapon.** `stowWeapon` clears
+the weapon's `lastButtons` deliberately — so that coming back to a weapon with
+the trigger already held reads as a fresh press rather than firing a burst
+nobody asked for. If the swap edge read that same field it would see a held key
+as a fresh press and the player would ping-pong between slots for as long as
+they held it. Two edges, two histories.
+
+---
+
+### 24.2 The two new fire modes, and what each one commits to
+
+Both are **commitments**, and that is the design rather than an implementation
+detail. A burst you can cancel is a semi-auto with a worse trigger; a beam you
+can feather is a machine gun with extra steps.
+
+**Burst** (`PLR-3 TRIDENT`). One press buys `burst.count` rounds and the trigger
+has no further say. `cooldownTicks` is measured from the LAST round out, not
+from the press, so the cadence is the same whether the burst was clean or ran
+the magazine dry mid-way — a rhythm the player can learn rather than a number
+that changes with circumstance. Three rounds inside 80 ms read as one thump, and
+inside 26 m three of them kill: the whole weapon is "land the burst, they drop".
+
+**Beam** (`ARC-90 CINDER`). Four beats, four config numbers, because the player
+experiences them separately:
+
+| beat | number | what it is |
+|---|---|---|
+| wind-up | `chargeTicks` 22 | 0.73 s of telegraph, for you and for whoever is looking at you |
+| bleed | `dischargePerTick` 3 | released charge drains 3× faster than it built, so feathering buys nothing |
+| the beam | `drainPerTick` 1 | magazine ÷ drain ÷ tick rate = 2.5 seconds of owning the room |
+| the bill | `ventTicks` 24 | 0.8 s of nothing at all, afterwards |
+
+It fires one sample per tick — "rate of fire" is not a property a beam has, so
+`drainPerTick` is the honest knob — with **no cone and no spray at all**. That
+is what the wind-up buys, and it is the cleanest statement of the weapon: the
+ARC-90 is not inaccurate, it is *slow to start and impossible to stop*.
+
+`ventEndTick` is a separate field from `reloadEndTick` and not merged into it,
+because the two do different things when they expire: a reload moves
+ammunition, a vent moves nothing. Sharing the field would have the amp refill
+itself for free every time it burned out, which is the opposite of a cost.
+
+---
+
+### 24.3 Penetration is a re-cast, not a second traversal
+
+A death ray that stops at the first shoulder is a rifle. So a beam sample passes
+through up to `beam.pierce` bodies, and only the wall ends it.
+
+The obvious implementation — collect every intersection along the ray and sort
+them — would be a second definition of what a hit is, sitting next to
+`resolveShot`, which already knows about the rewind, the cover bound, the zone
+multiplier and the falloff. So penetration is instead the SAME function called
+again with an `ignore` set of everything the sample has already gone through.
+`pierce` is capped at 16, so the repeated casts are bounded and tiny next to one
+tick of movement.
+
+The cost of getting this wrong would not have been a crash. It would have been a
+weapon that quietly did single-target damage while its documentation said
+otherwise.
+
+---
+
+### 24.4 What the local block had to grow, and what it deliberately did not
+
+32 bytes → 43. Both slots' config id and ammunition, the active slot, the raise
+countdown, the burst's unspent rounds and the beam's charge. 330 B/s per client
+against a 30 KB/s budget, and `bun run check:protocol` reports it.
+
+The argument for each is the same one v4 made about the magazine: these are pure
+functions of the command stream right up until the server runs a step the client
+did not, and after that *nothing else in the protocol can resolve them*.
+
+Three things were deliberately left off:
+
+- **The stowed weapon's fire credit, spray index and bloom.** Nothing about a
+  weapon can advance while it is put away, and `stowWeapon` zeroes what would
+  have been stale anyway.
+- **A remote player's charge.** 22 ticks of a state nobody else can act on. The
+  thing an enemy needs to see is the discharge, and that is unmissable.
+- **A "beaming" state flag.** The replicated `stateFlags` byte has no bits left
+  (see `SERVER_OWNED_STATE`), and it does not need one: a beam broadcasts a
+  `SHOT_FIRED` per tick like anything else, and the client treats consecutive
+  samples from one shooter as one live beam.
+
+That last decision has a bandwidth consequence, and it is why
+`tools/protocol-size.ts` stopped modelling the pistol. It was projecting the
+event budget off `M1_WEAPON` — the 220 RPM sidearm, the *quietest* thing anyone
+can carry — which understated it by a factor of four. It now derives the loudest
+weapon from `sustainedRoundsPerSec`, which is `rpm / 60` for an automatic, the
+burst's true cadence for a burst, and the tick rate for a beam. Seven players
+all beaming is 22.4 KB/s: under budget, with 1.34× rather than 2× of headroom.
+
+---
+
+### 24.5 The consequences that reached other systems
+
+Adding four weapons did not touch the renderer's shot path, the movement
+solver, the lag-comp history or the AI. It did surface five places that had
+quietly assumed there was one weapon:
+
+1. **The player's hitbox came from the weapon.** `recordHistory` recorded every
+   player using `M1_WEAPON.hitbox`. That was the same object as `HUMANOID_STD`
+   by coincidence, and the day someone authored a weapon with a different
+   `hitbox` field, every player in the room would have changed SHAPE with their
+   loadout. It reads `HUMANOID_STD` now — the player's hitbox belongs to the
+   player.
+
+2. **The feel store was one weapon's numbers.** It now follows what is in the
+   player's hands, which means the split between "the gun's numbers" and "the
+   body's numbers" (§22) stopped being documentation and became code that runs:
+   `weaponView(cfg)` is the set `applyWeaponFeel` assigns on every swap, and
+   everything outside it survives untouched. A number in the wrong half is now a
+   *visible* bug — a player's gait changing when they swap — rather than a
+   comment nobody checks.
+
+3. **The feel lab hardcoded `"vk9"` server-side.** Correct with one weapon; a
+   silent desync generator with five. Dragging the SMG's rate of fire would have
+   changed the SMG on the client and the sidearm on the server, and the lab
+   would have measured the difference and called it recoil. The client names the
+   weapon in the request now.
+
+4. **The dev panel's teleports were bound to bare digits**, which are weapon
+   slots. They moved behind Alt, and `tools/measure-frame.mjs` moved with them —
+   a dev key that also swapped the gun would make whatever frame it was about to
+   measure untrue.
+
+5. **Weapon selection could be tapped faster than a tick.** `down` is a level
+   sampled once per 33 ms, which is fine for movement and fatal here: tapping
+   `2` for your sidearm is a reflex, and a swap that silently does not happen
+   leaves the player shooting the gun they thought they had put away. Slot
+   presses are latched on keydown and consumed by the command that carries them,
+   like the trigger's sub-tick stamp and the mouse wheel.
+
+---
+
+### 24.6 What the tests learned
+
+`weapon-prediction.test.ts` used to assert one property against one weapon. It
+now runs the agreement tests **against every weapon in `ALL_WEAPONS`** and reads
+every expectation off the config — because with five weapons "the client and the
+server agree" is five properties, and the four new ones are exactly where the
+risk moved. A suite that only exercised the automatic weapon would be green
+while the pulse rifle fired four rounds on the client and three on the server.
+
+Two existing tests turned out to have been measuring a weapon rather than a
+mechanism, and both were strengthened rather than relaxed:
+
+- **"recovery outruns the climb"** compared `M1_WEAPON.rpm` against the *live
+  feel store*, which silently became a comparison between two different guns the
+  moment the store started following the equipped weapon. It is now asserted for
+  every weapon, against `sustainedRoundsPerSec` so a burst weapon's cooldown and
+  a beam's tick rate are accounted for rather than its nominal rpm.
+
+- **"the peak of the viewmodel kick does not depend on framerate"** was one
+  assertion doing two jobs. The SMG's rise rate is 165/s — a 6 ms time constant,
+  and one 30 fps frame is five of those. No integrator can report the peak of a
+  curve it samples once, long after the peak has passed, and demanding that it
+  does is demanding the spring be slower rather than correct. So the claim is
+  split: a 10% spread across framerates that can resolve the rise, and
+  **monotonicity in the timestep** across all of them. The second is a *better*
+  test of the original bug than the spread was — `min(1, rate*dt)` made the kick
+  an assignment at low framerates and a spring at high ones, so the measured
+  peak went 0.180 → 0.210 → 0.206 → 0.201: not monotonic, and hardest at 60. A
+  spread test tolerates that if the numbers happen to land close together.
+  Monotonicity does not.
+
+The tail test's tolerance is now derived from the weapon's own return rate
+rather than being a flat 20% — because what is left after the exponential form
+is right is pure sampling error, and its size is `rate × dt`. The flat number
+was really the VK-9's rate in disguise, and it failed the moment a weapon
+returned faster.
+
+---
+
+### 24.7 Still open
+
+- **No audio.** Every weapon names its samples in `audio` and none of them
+  exist, which is the same blocker M1 sign-off already carries. The ARC-90 needs
+  the most: a wind-up, a catch, a two-and-a-half-second loop, and a vent. Its
+  whole legibility to an *enemy* is currently visual only.
+- **The viewmodel poses are unmeasured.** Each weapon carries a `viewmodel`
+  block — rest offset, length, orientation — and the orientation in particular
+  is a guess that the supplied models share the pistol's authoring convention.
+  Every one of them is a live slider in the feel lab; none has been sat with.
+- **The beam's colour budget is unmeasured against a real frame.** A 200 m
+  accent column is the largest accent area the game can produce and exactly the
+  case art-direction's 3% was written about. `beamCoreMetres` and
+  `beamGlowMetres` are sliders and the look HUD's meter is the thing that
+  decides them — that measurement has not been made.
+- **Drones still borrow `M1_WEAPON`'s ballistics** for range and falloff shape
+  while doing their own flat damage. Giving AI its own weapon config was M5's
+  job and remains undone; it is now the last place a weapon config is used for
+  something that is not a player's weapon.
+
+---
+
+## 25. The gun nobody could see, and the panel that hid it
+
+Three things came out of the first play session with five weapons. One was a
+bug with no symptom at the origin, one was a picture nobody had looked at, and
+one was a tool that had been in the way for two milestones.
+
+### 25.1 `Box3.setFromObject` returns WORLD bounds
+
+The viewmodel was invisible. Not misplaced by centimetres — gone.
+
+`fitModel` scales a loaded glb so its longest axis is the weapon's own
+`lengthMetres` and then recentres it on its bounds. It measured with
+`Box3.setFromObject`, which returns **world** bounds, and that is fine exactly
+once: while the model is still detached, world and local are the same thing.
+
+Five weapons meant the model had to be refitted when the player swapped, which
+moved the call from a `useMemo` during render — before the object was in the
+scene graph — to an effect that runs after React has parented it to the group
+that TRACKS THE CAMERA. From then on the recentre subtracted the camera's world
+position from the model's local position, and the gun was left tens of metres
+behind the player.
+
+The part worth remembering is that **the bug has no symptom at the origin**. At
+(0, 0, 0) world and local agree and everything looks right. The dev room spawns
+at (−8, 0, 12), which is the only reason it showed at all.
+
+`localBounds` computes each mesh's geometry box through
+`inverse(object.matrixWorld) · child.matrixWorld`, which is independent of the
+parent, of the object's current scale, and of anything the caller did first. It
+is in its own file with a test that parents the model to something translated
+before measuring — every other test in that file passes against the broken
+version.
+
+A second fault sat underneath it and would have survived the first fix: the
+refit was keyed on the POSE NUMBERS alone. Marking the pose dirty when a load
+resolves and then waiting for React to commit the new model leaves a window
+where the old model is still mounted — that frame fits the old model and records
+the new pose as done, so the model that actually arrives is never fitted. It
+stays at scale 1, which for these assets is a gun nine times too big with the
+camera inside it. It is keyed on object identity now, which has no window.
+
+### 25.2 Every weapon pointed backwards, and had since M1
+
+All five supplied glbs run their long axis along +X with the muzzle at +X, so
+facing one down the camera's −Z is a **+90°** turn about Y. `yawDeg` was −90,
+and had been since the pistol arrived in M1.
+
+There is no test that would have caught this and there should not be one. A
+viewmodel is a picture; the only test for a picture is looking at one. What CAN
+be recorded is the measurement — the model's own bounds are 1.9 × 0.844 × 0.208,
+the long axis is X, and +90 is what maps it to −Z — so that the next person
+changes the number for a reason rather than by trying both.
+
+Two things fell out of fixing it:
+
+- **The orientation was a React `rotation` prop**, so the feel lab's three
+  orientation sliders moved numbers that never reached the model. The feel store
+  is a plain mutable object by design and nothing re-renders when it changes —
+  which makes any tuning value read as a prop a control connected to nothing.
+  Pose and fit are applied imperatively in the frame callback now, four float
+  compares a frame.
+- **`restZ` has to scale with the weapon.** The fit centres a model on its own
+  bounds, so a weapon of length L straddles the rest point by L/2 either side.
+  At the pistol's −0.25 the 1.12 m railgun put 56 cm of itself behind the camera
+  and the remainder across the whole frame.
+
+### 25.3 The dev panel was in the way, twice
+
+It **obscured its own subject**: a column of buttons over the middle of every
+capture, and `?hud=0` — the switch that takes the interface away so a frame can
+be judged — took the controls with it. The tool and the subject could not be on
+screen at once.
+
+Its **key bindings owned keys the game wanted**: `1`–`9` teleported, which
+stopped being free the moment weapons had slots, and `M`, `N`, `G`, `P`, `0`
+and `.` were each one collision away from the same problem. Moving the
+teleports behind Alt was a patch on the shape, not a fix — a dev key that also
+does something in the game makes whatever you were about to look at untrue.
+
+A console has neither problem: one key, on screen only while you are typing,
+and **no bindings at all**. The command table is a pure function of a string in
+its own file, so prefix resolution, ambiguity, argument validation and
+context-dependent completion are all tested without a DOM.
+
+Three things it needed underneath, each interesting for its own reason:
+
+**`S_DEV_REPLY`, and why it is not a version bump.** `runDevCommand` has always
+produced a sentence and always thrown it into a server-side log, which is the
+wrong place: the person who needs to know a command was refused is the one who
+typed it. The version gate exists so a stale tab cannot misparse a packet whose
+LAYOUT moved; a new server→client id moves no byte of any existing message and
+the client's dispatch already ignores ids it does not know. An old client drops
+these and is otherwise correct.
+
+**A "keep this hand" sentinel.** `give` names one weapon, so `SetLoadout` needed
+a third meaning beyond "this weapon" and "empty": 0xFF leaves a slot alone.
+Without it every `give kr7` would silently disarm the sidearm — the kind of rule
+nobody discovers until they reach for it.
+
+**A flag on `InputSampler`, not an event trick.** The first version swallowed
+keys from a capture-phase listener, and it could not work: `stopPropagation`
+during CAPTURE prevents the event descending to its target, so the console's own
+text field never received a character. The event phases cannot express "this
+element yes, that listener no". A flag can, and it states the rule plainly —
+while the console is open the game receives nothing. Everything held is released
+on the way out, or opening the console mid-sprint leaves `W` latched, which is
+the failure `onBlur` already exists to prevent arriving through another door.
+
+### 25.4 The armoury: map data, not entities
+
+Weapon racks in the dev room: walk up, press `F`, take that weapon.
+
+The obvious implementation is an archetype, a spawn record and a `configId` on
+the wire. It would work and it would cost bytes per client per tick to replicate
+a fact neither side can disagree about — a rack never moves, never runs out and
+never disappears, so both sides have everything they need the moment
+`S_WELCOME` names the map. Ammunition and health packs ARE replicated, and the
+difference is exactly that they can be taken: `Health` carries whether one is
+still there and two clients must not disagree about it.
+
+So a rack is map data, the client builds its scene graph once from it, and the
+whole feature costs nothing on the wire.
+
+What that buys has to be paid for in one place: **the range check has exactly
+one implementation** (`sim/racks.ts`). The client draws "F · TAKE ARC-90 CINDER"
+from it and the server honours the key from it. A prompt derived from a second
+definition of "close enough" would appear on a tick where the key does nothing,
+which reads as an input bug and is not one.
+
+Three rules the interaction needed:
+
+- **Edge-triggered, not level.** Standing at a rack with `F` held would re-equip
+  thirty times a second and refill the magazine every one of them.
+- **Taking the weapon you already hold does nothing.** Same argument from the
+  other side: otherwise every rack is an ammo crate you can lean on, and the
+  reload becomes optional in the one room where reload timing is measured.
+- **It changes the CHOICE, not the weapon state.** `conn.loadoutKeys` is what a
+  respawn re-issues from, so a weapon taken off a rack is still in your hands
+  after you die — which is what makes the dev room usable for tuning something
+  that kills you.
+
+The row itself is derived from the weapon registry rather than typed out, so a
+sixth weapon dropped into `config/weapons/` grows a sixth rack without anyone
+editing a map. That is the same promise §8 makes about the sim, applied to the
+room the sim is tested in.
+
+The one real cost is bytes: five weapons at 12–15 MB is 65 MB of glb fetched in
+the background when the dev room mounts. It is worth paying there and nowhere
+else — the fetch doubles as a warm cache, so every model the racks pull down is
+one the viewmodel does not stall on later, and a raid map has no racks and pays
+none of it.
+
+---
+
+## 26. Two effects that were drawn every frame and could not be seen
+
+Three things came back from a play session: *"the weapons are the wrong way
+around"*, *"no visible laser (also weren't there visible trails for the bullets
+originally?)"*, and *"love and polish"*. The first two turned out to be one
+class of fault twice, and it is a class §21 named but did not exhaust: **a
+rendering bug with no error, no wrong number, and nothing missing from any
+readout.**
+
+### 26.1 The guns pointed backwards, and a thumbnail said they did not
+
+`yawDeg` on all four new weapons was `+90`. I had set it during the previous
+session by looking at a 640×360 capture and deciding the barrel was on the
+correct side. It was not; the guns were pointing back at their owner, and it
+took a person playing the game to say so.
+
+The fix was not to flip the sign and hope. Each `glb` was parsed, its triangles
+rasterised to a side-on orthographic image, and the images looked at. All five
+models are authored the same way — **muzzle at −X, grip and stock at +X** — and a
+yaw of −90° about Y maps −X onto −Z, which is where the camera looks. So −90 is
+the convention, it lives in `VIEWMODEL_POSE_DEFAULTS` once, and all four
+per-weapon overrides are gone. An override in a weapon's config now means "this
+model was authored differently", which is the only thing it should ever mean.
+
+The general lesson is about the evidence, not the axis. A viewmodel is a
+picture; the only test for a picture is looking at one; and a 640×360 thumbnail
+of a gun that fills a third of the frame is not looking at one. Where a
+screenshot is too small to settle a question, render the asset itself at a size
+that can.
+
+### 26.2 An effect drawn along the view axis has no screen-space extent
+
+The beam was worse, because every single readout said it was working. Live in
+the pool, one instance, alpha 1.0, on `ACCENT_LAYER`, `frustumCulled={false}`,
+matrix written every frame with a clean orthonormal basis and a length of 27.1
+metres, the HUD reading `DISCHARGE` and the amp draining. Nothing to fix,
+according to everything the game could tell us. And an empty frame.
+
+The geometry is the whole story. A tracer and a beam are both a unit quad rolled
+about their own axis to face the viewer (`billboard.ts`), and **that quad's plane
+always contains its axis**. Point the axis down the view direction and the plane
+contains the view direction too — the quad is edge-on, and a plane seen edge-on
+projects to a line of zero width.
+
+Every shot the local player takes runs down their view axis by construction. So
+this was true of every tracer and every beam the player had ever fired. The
+tracer's origin was the eye, so it projected to a single point at the crosshair.
+The beam had a 12 cm downward nudge (`BEAM_LOCAL_DROP`), which does not help:
+it makes the quad a horizontal ribbon 12 cm under the camera, still edge-on,
+now a wedge about 24 px tall at 720p with most of it behind the viewmodel.
+
+It is worth being precise about why an offset alone cannot fix this, because the
+obvious repair is to make the nudge bigger. It cannot work at any size. The quad
+contains its axis; the axis is the view direction; therefore the plane contains
+the view direction, whatever the offset. What has to change is the **axis**.
+
+The fix is what a real gun does: the round leaves the *barrel*, which is down
+and to the right of your eye, and travels to a point on your view axis. That
+line is off-axis at the near end and converges at the far end, so it has real
+screen extent along its whole length — a wedge from the lower right of the frame
+to the crosshair, which is what a first-person laser has looked like since
+Quake. It is also simply true, which is why it looks right.
+
+**The muzzle is derived, never tuned.** `ViewmodelPoseConfig` already says where
+the gun on screen ends: the model is centred at (`restX`, `restY`, `restZ`) and
+is `lengthMetres` long down −Z after its yaw, so the muzzle is
+`restZ − lengthMetres/2` and costs nothing to know. The VK-9 fires from 43 cm in
+front of the eye and the ARC-90 from 1.34 m, which is a difference between those
+two guns and not a constant either of them should have been carrying. This
+deleted four hardcoded feel numbers — the flash's `0.55` forward and `0.09`
+down, and the beam's `BEAM_LOCAL_START` and `BEAM_LOCAL_DROP` — each of which
+was a guess at a quantity the weapon config already held. One definition, in
+`render/localMuzzle.ts`, used by the flash, the tracer, the beam and the charge
+orb.
+
+What it deliberately does **not** read is the viewmodel's live transform. Sway,
+bob and kick move the gun a couple of centimetres, and a beam anchored to them
+would swing its far end metres across the room: a 2 cm wobble at the muzzle is a
+40 cm wobble at a wall 28 m away. The muzzle comes from the REST pose, which is
+where the barrel is on average and stays put while the gun jumps about in front
+of it.
+
+### 26.3 The beam was also wearing the tracer's gradient
+
+Half the invisibility was geometry and half was the ramp. Both effects sampled
+`makeTracerTexture`, whose alpha is `u³` along the length — correct for a round
+in flight, which is bright at the head and fades behind it. A beam is not in
+flight. It is a standing column, and `u³` on a standing column puts every scrap
+of its opacity at the FAR end, which for the shooter is the point on the
+crosshair where the whole thing converges to nothing. Twenty-seven metres of
+beam, rendered as a few pixels at the tip.
+
+`makeDischargeTexture` is the opposite ramp: opaque along its whole length, hot
+at the muzzle and cooling over the first third, easing out over the last tenth so
+the column does not end in a hard edge where it meets the wall — the impact
+burst covers that seam. Same two palette stops, so no new colour enters the
+frame.
+
+### 26.4 What the test asserts
+
+Not "the muzzle is at position P" — that is the implementation restated. The
+test projects the drawn line's two endpoints through a real `PerspectiveCamera`
+and asserts they land **more than a tenth of the frame apart**, for all five
+weapons' poses. It also asserts the property in its negative form: the
+eye-anchored line the code used to draw is measured at a separation of zero.
+That second assertion is the one that would have caught this before a browser
+ever ran, and it is two lines.
+
+The measured cost, from the look HUD with the budget meter on: the ARC-90's beam
+at its full 28 m is **0.26% accent coverage** against art-direction's 3% target
+and 5% hard fail. The open question in CLAUDE.md — whether `beamCoreMetres` and
+`beamGlowMetres` fit inside the budget — is answered, and it fits with an order
+of magnitude to spare. It is worth saying that this number was previously 0.00%
+for the honest reason that the beam was not being drawn.
+
+### 26.5 What the beam's width is actually constrained by
+
+With the beam visible for the first time, its two width sliders could finally be
+judged against a frame instead of guessed at, and the answer was the opposite of
+what the frame suggested. The shipped `beamGlowMetres` of 1.35 makes a very wide
+column — at a 1.34 m muzzle it fans across most of the lower frame — and the
+obvious reaction is to narrow it.
+
+Narrowing deletes the weapon. The internal target is 320×180 (art-direction §7),
+so a 0.38 m column is under a pixel across for most of its length and the
+discharge reads as a faint smudge; at 640×360 output the measured accent
+coverage falls from 0.84% to 0.13%, which is the meter agreeing that there is
+almost nothing there. **The low internal resolution is the binding constraint on
+every accent effect's width**, not the colour budget — the budget has room
+(1.53% peak against 3%) and the pixel grid does not.
+
+That generalises past this weapon: any accent that has to be legible has to be
+wide enough to survive the downsample, and `tracerWidthMetres` at 13 cm for a
+9 mm round is the same trade already made once and already documented in its own
+comment. It is worth stating as a rule rather than rediscovering it per effect.

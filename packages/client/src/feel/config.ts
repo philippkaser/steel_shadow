@@ -26,9 +26,18 @@
  * `simEditable` is what the lab checks before it lets a slider move.
  */
 
-import { M1_WEAPON, type WeaponConfig } from "@steel/shared";
+import { DEFAULT_LOADOUT, weaponByKey, type WeaponConfig } from "@steel/shared";
 
 const DEG = 0.017453292519943295;
+
+/**
+ * What the store describes before a server has said otherwise.
+ *
+ * The default PRIMARY rather than `M1_WEAPON`: the store's initial values are
+ * what the first frame renders with, and a client that started life holding the
+ * sidearm's rest pose would pop the moment the first snapshot arrived.
+ */
+const DEFAULT_PRIMARY = weaponByKey(DEFAULT_LOADOUT[0]);
 
 export interface ViewFeel {
   // --- camera kick ---------------------------------------------------------
@@ -358,11 +367,15 @@ export interface ViewFeel {
   /**
    * How far along the ray the visible streak BEGINS, metres.
    *
-   * Without this the streak is anchored at the muzzle, and the muzzle is at the
-   * camera — so a 90° FOV renders the first frame of every tracer as a bright
-   * bar across the middle of the screen. Starting it a few metres out is what
-   * makes a tracer read as a round leaving rather than as something happening
-   * to your face.
+   * Measured from wherever the streak is drawn from, which for your own rounds
+   * is the viewmodel muzzle and for everyone else's is the shooter.
+   *
+   * This used to be 3.5 m, and it was covering for a different bug. The local
+   * streak was anchored at the EYE, so its first frames were a bar across the
+   * middle of the screen — and starting it several metres out hid that, at the
+   * cost of also hiding the near, wide part of every tracer, which is the only
+   * part with any screen-space extent (`render/localMuzzle.ts`). Now that the
+   * streak leaves the barrel, it only has to clear the gun.
    *
    * Short shots keep a proportional streak instead of losing it entirely; see
    * `useCombatFrame`.
@@ -384,6 +397,80 @@ export interface ViewFeel {
    * were fat. 13 cm is roughly 2 px at 30 m and 5 at 10 m.
    */
   tracerWidthMetres: number;
+  // --- the discharge beam ---------------------------------------------------
+  //
+  // The ARC-90's continuous beam and the wind-up before it. Body numbers rather
+  // than weapon numbers even though only one weapon uses them today: they
+  // describe how a BEAM looks, and the second beam weapon should look like the
+  // first one unless somebody decides otherwise.
+  /**
+   * Seconds a beam survives without a fresh sample.
+   *
+   * The whole of the dropped-packet defence, and the only number that decides
+   * whether the beam flickers. Must be comfortably over one tick (33 ms) and
+   * comfortably under the time a player would notice it trailing after the amp
+   * died. 0.12 s is roughly three ticks.
+   */
+  beamHoldSeconds: number;
+  /** How wide the core of the beam is, metres. Compare `tracerWidthMetres`. */
+  beamCoreMetres: number;
+  /**
+   * How wide the soft outer sheath is, metres.
+   *
+   * A single quad reads as a strip of tape. Two — a hot narrow core inside a
+   * dim wide sheath — is what makes it read as something with an atmosphere
+   * around it, and it costs one extra instanced quad per beam.
+   */
+  beamGlowMetres: number;
+  /**
+   * Seconds of flare at the moment the beam catches, and how much wider it is.
+   *
+   * The discharge is the single most important frame the weapon has: three
+   * quarters of a second of wind-up all pays off here. A beam that simply
+   * appears at its steady width has thrown that away.
+   */
+  beamFlareSeconds: number;
+  beamFlareMult: number;
+  /** How hard the beam's own light drives the muzzle light, 0..1 of a shot. */
+  beamLightMult: number;
+  /**
+   * How wide the glow where the beam MEETS something is, metres.
+   *
+   * A beam without one does not read as hitting anything — it reads as a
+   * column that happens to stop, and where it stops is the one place the player
+   * is actually looking. It is a level rather than an event for the same reason
+   * the beam itself is (see `Beam` in effects.ts): the arrival is continuous,
+   * and thirty overlapping accent quads a second would be a flicker and a
+   * colour-budget failure at once.
+   *
+   * The impact BURST, debris and dust still fire at the contact point on their
+   * own throttle. Those are the event; this is the standing light.
+   */
+  beamContactMetres: number;
+  /** How much the contact glow breathes, 0..1, and how fast in Hz. */
+  beamContactPulse: number;
+  beamContactHz: number;
+  /**
+   * Metres across the charge orb gets at full charge.
+   *
+   * Where it SITS is not a slider: it is the muzzle, derived from the weapon's
+   * own viewmodel pose. It used to be `chargeOffsetMetres` in front of the eye,
+   * which is a number that cannot be right for two guns at once — 0.75 m put
+   * the ARC-90's amp half a metre behind its own barrel.
+   */
+  chargeMetres: number;
+  /**
+   * How much the charge pulls the FOV IN, degrees, at full charge.
+   *
+   * The opposite sign to `fovPunchDeg`, and deliberately: a shot pushes the
+   * field out because something violent just happened, and the wind-up pulls it
+   * in because something violent is ABOUT to. Between them the ARC-90's whole
+   * event is legible with the sound off.
+   */
+  chargeFovDeg: number;
+  /** Trauma at full charge — a low rumble that builds. Not per-tick; a level. */
+  chargeTrauma: number;
+
   /** Seconds the decal a round leaves stays on the wall. */
   impactSeconds: number;
   /** How wide the chip is, metres. A 9mm crater in concrete is a few cm. */
@@ -522,6 +609,61 @@ export interface FeelStore {
   simEditable: boolean;
 }
 
+/**
+ * The half of `ViewFeel` that BELONGS TO THE GUN.
+ *
+ * Split out from the body's half — rather than left as one function — because
+ * with five weapons the split stops being documentation and starts being code
+ * that runs: every swap calls `applyWeaponFeel`, which assigns exactly these
+ * keys and leaves everything else alone. A number in the wrong half is now a
+ * visible bug (a player's gait changing when they swap, or a railgun that kicks
+ * like a pistol) rather than a comment nobody checks.
+ *
+ * The boundary is `ViewmodelPoseConfig`'s, and the argument for where it sits
+ * is written out there.
+ */
+function weaponView(cfg: WeaponConfig): Partial<ViewFeel> {
+  const cam = cfg.recoil.camera;
+  const vm = cfg.recoil.viewmodel;
+  const vp = cfg.viewmodel;
+  return {
+    camKickPitch: cam.kick / DEG,
+    camKickYaw: cam.kickYaw / DEG,
+    camReturnFrac: cam.returnFrac,
+    camRisePerSec: cam.risePerSec / DEG,
+    camReturnPerSec: cam.returnPerSec / DEG,
+    camRecentrePerSec: cam.recentrePerSec / DEG,
+
+    vmKickBack: vm.kickBack,
+    vmKickUp: vm.kickUp,
+    vmKickRotDeg: vm.kickRotDeg / DEG,
+    vmRisePerSec: vm.risePerSec,
+    vmReturnPerSec: vm.returnPerSec,
+
+    vmSwayPerRadPerSec: vp.swayPerRadPerSec,
+    vmSwayMax: vp.swayMax,
+    vmSwayReturnPerSec: vp.swayReturnPerSec,
+    vmSwayYawDeg: vp.swayYaw / DEG,
+    vmSwayRollDeg: vp.swayRoll / DEG,
+    vmRestX: vp.restX,
+    vmRestY: vp.restY,
+    vmRestZ: vp.restZ,
+    vmModelLengthMetres: vp.lengthMetres,
+    vmModelYawDeg: vp.yaw / DEG,
+    vmModelPitchDeg: vp.pitch / DEG,
+    vmModelRollDeg: vp.roll / DEG,
+
+    reloadDipMetres: vp.reloadDipMetres,
+    reloadPullMetres: vp.reloadPullMetres,
+    reloadRollDeg: vp.reloadRoll / DEG,
+    reloadPitchDeg: vp.reloadPitch / DEG,
+    reloadDownFrac: vp.reloadDownFrac,
+    reloadHoldFrac: vp.reloadHoldFrac,
+
+    traumaPerShot: cfg.recoil.traumaPerShot,
+  };
+}
+
 function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
   const cam = cfg.recoil.camera;
   const vm = cfg.recoil.viewmodel;
@@ -624,8 +766,24 @@ function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
     // accent-coloured lines a second per shooter, which is a laser show and a
     // colour-budget problem. At this cadence it is neither.
     tracerFraction: 1,
-    tracerStartMetres: 3.5,
+    tracerStartMetres: 0.5,
     tracerWidthMetres: 0.13,
+
+    beamHoldSeconds: 0.12,
+    // Four times a tracer. A tracer is a round in flight and wants to be
+    // legible; this is a column of plasma and wants to be the widest thing in
+    // the frame apart from the room.
+    beamCoreMetres: 0.5,
+    beamGlowMetres: 1.35,
+    beamFlareSeconds: 0.13,
+    beamFlareMult: 3.2,
+    beamLightMult: 0.55,
+    beamContactMetres: 1.1,
+    beamContactPulse: 0.22,
+    beamContactHz: 11,
+    chargeMetres: 0.42,
+    chargeFovDeg: 7,
+    chargeTrauma: 0.28,
     // The decal outlives the event by an order of magnitude, which is the
     // point: 0.55 s was short enough that a wall never accumulated evidence
     // that anyone had been shooting at it.
@@ -699,19 +857,50 @@ function simFromWeapon(cfg: WeaponConfig): SimFeel {
 }
 
 /**
+ * The weapon the store is currently describing.
+ *
+ * Held so `resetFeel` reverts to the gun in the player's hands rather than to
+ * whichever one happened to be the default — a revert button that put the
+ * railgun's numbers on the SMG would be worse than no revert button.
+ */
+let currentWeapon: WeaponConfig = DEFAULT_PRIMARY;
+
+/**
  * The live store. Mutated in place — never replaced — so every system that
  * captured a reference at startup sees changes without a subscription.
  */
 export const feel: FeelStore = {
-  view: viewFromWeapon(M1_WEAPON),
-  sim: simFromWeapon(M1_WEAPON),
+  view: viewFromWeapon(DEFAULT_PRIMARY),
+  sim: simFromWeapon(DEFAULT_PRIMARY),
   simEditable: false,
 };
 
+/**
+ * Rebind the weapon-owned half of the store. Called on every swap.
+ *
+ * Only the weapon's half: the body's numbers — bob, lean, jump, landing,
+ * breathing, shake limits, impact particles — are deliberately untouched, so a
+ * player's gait does not change when they change guns. That is the whole point
+ * of `weaponView` being a separate function.
+ *
+ * Idempotent and cheap, but not free, so the caller only fires it on an actual
+ * change (`Prediction.onLoadoutChanged`), never per frame.
+ */
+export function applyWeaponFeel(cfg: WeaponConfig): void {
+  currentWeapon = cfg;
+  Object.assign(feel.view, weaponView(cfg));
+  Object.assign(feel.sim, simFromWeapon(cfg));
+}
+
+/** What the feel lab is currently describing. */
+export function feelWeapon(): WeaponConfig {
+  return currentWeapon;
+}
+
 /** Reset to what the weapon JSON says. The lab's "revert" button. */
 export function resetFeel(): void {
-  Object.assign(feel.view, viewFromWeapon(M1_WEAPON));
-  Object.assign(feel.sim, simFromWeapon(M1_WEAPON));
+  Object.assign(feel.view, viewFromWeapon(currentWeapon));
+  Object.assign(feel.sim, simFromWeapon(currentWeapon));
 }
 
 /**
@@ -726,6 +915,10 @@ export function exportFeelJson(): string {
   const s = feel.sim;
   return JSON.stringify(
     {
+      // Which file to paste this into. With one weapon that was obvious; with
+      // five, a block of numbers with no name on it is a block of numbers that
+      // ends up in the wrong gun.
+      "//": `packages/shared/src/config/weapons/${currentWeapon.key}.json`,
       rpm: s.rpm,
       magazine: s.magazine,
       damage: { base: s.damage },

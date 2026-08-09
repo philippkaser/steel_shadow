@@ -192,6 +192,19 @@ export const BUTTON = {
   LeanL: 8,
   LeanR: 9,
   Melee: 10,
+  /**
+   * Weapon selection. Three bits for two slots, deliberately.
+   *
+   * `Swap` is "the other one" and is what a player's thumb actually does under
+   * pressure; `Slot1`/`Slot2` are absolute and are what a player uses when they
+   * know which gun they want. Sending all three rather than resolving them on
+   * the client keeps the rule in `sim/loadout.ts`, where both sides run it —
+   * resolving "the other one" client-side would mean the two disagree about
+   * what "the other one" was on any tick where a correction is in flight.
+   */
+  Swap: 11,
+  Slot1: 12,
+  Slot2: 13,
 } as const;
 
 /** Bit positions in the replicated `stateFlags` byte. Wire-visible — append only. */

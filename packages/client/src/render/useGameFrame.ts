@@ -360,6 +360,25 @@ function updateViewmodel(group: Group | null, camera: { quaternion: Quaternion; 
  */
 function updateMuzzleLight(light: PointLight | null): void {
   if (light === null) return;
+  const push = feel.view.muzzleLightOffsetMetres;
+
+  // A live beam owns the light outright, and it should: it is a continuous
+  // source that lasts two and a half seconds, against a flash that lasts 75 ms.
+  // Letting them compete on `life` would have a single pistol shot blink the
+  // room brighter than a running death ray, because the flash is younger.
+  //
+  // Steady rather than flickering. The beam's whole character is that the room
+  // is LIT for as long as it runs — a light that pulsed with the sample rate
+  // would put a 30 Hz strobe on every surface, which is both wrong and the
+  // single most unpleasant thing a renderer can do.
+  for (const b of gameState.effects.beams) {
+    if (!b.active) continue;
+    light.position.set(b.x + b.dirX * push, b.y + b.dirY * push, b.z + b.dirZ * push);
+    light.intensity = feel.view.muzzleLightIntensity * feel.view.beamLightMult;
+    light.distance = feel.view.muzzleLightRangeMetres;
+    return;
+  }
+
   let best: (typeof gameState.effects.flashes)[number] | null = null;
   for (const f of gameState.effects.flashes) {
     if (!f.active) continue;
@@ -370,7 +389,6 @@ function updateMuzzleLight(light: PointLight | null): void {
     return;
   }
   // Out in front of the barrel — see the config note on why this is not zero.
-  const push = feel.view.muzzleLightOffsetMetres;
   light.position.set(
     best.x + best.dirX * push,
     best.y + best.dirY * push,

@@ -12,13 +12,23 @@ on its own camera layer, bloom that can only see accents, ordered dither, grain
 and a NEAREST upscale. No TAA. The palette is data with the contrast tables
 asserted, `tools/measure_reference.py` makes art-direction §10's method
 runnable, and the colour budget is **counted** — live in the look HUD and
-offline by driving a real browser through the dev room. 410 tests.
+offline by driving a real browser through the dev room. 571 tests.
 
 **M2 is not finished** for the same shape of reason M1 was not: art-direction
 §11 asks for "one image that would be accepted as the target frame" and there
 isn't one, so every look constant is a live slider rather than a decision. Two
 other M2 blockers stand — the font licence and a reference for the data cores.
 See "Blocking M2" below.
+
+**Five weapons are in, two at a time.** A player carries one primary and one
+secondary and swaps between them: the KR-7 (assault), the WSP-4 (SMG), the PLR-3
+(a committed three-round burst), the ARC-90 (a charged, committed, piercing
+beam), and the VK-9, which is now the sidearm it always was. The loadout is
+`shared/sim/loadout.ts`, the swap is predicted, and `docs/architecture.md` §24
+is the whole of the design. This is M5 content arriving early against an M2
+frame, and it is the test §8 set for the architecture — three of the four
+weapons were pure data; the burst and the beam cost one `FireMode` value and one
+branch each, exactly as §8 predicted, plus the wire state §8 did not anticipate.
 
 Three post-mortems are recorded in `docs/architecture.md`. §16 covers four bugs
 caught by tests — the headline being that the humanoid torso capsule swallowed
@@ -133,6 +143,11 @@ These are the ones that get violated by accident. Several should be CI checks
   end is a mechanism, not a preference: a flash added onto a mid-grey floor
   clamps to white and stops being colour. If the colour budget reads 0.00% while
   the gun is firing, the lighting is the bug.
+- **A dev tool must not obscure the thing it is for, or own keys the game
+  wants.** The dev panel did both — a column of buttons over the middle of the
+  frame, and `?hud=0` took its controls away with it, so the tool and the
+  subject could never be on screen together. It is a console now
+  (`client/src/ui/Console.tsx`), one key, and **no dev key bindings at all**.
 - **Every look constant is a `leva` value in the look lab**, on the same terms as
   gun feel, with honest units — AO radius in metres, dither in output
   quantisation steps. `client/src/feel/look.ts`.
@@ -176,6 +191,61 @@ These are the ones that get violated by accident. Several should be CI checks
   never turning. Bound the attempt on progress, not on arrival: proving a point
   is reachable is pathfinding, and abandoning one you are not getting closer to
   is four lines.
+- **A fire mode that carries state across ticks pays for it on the wire.**
+  §8 promised a new firing behaviour costs one `FireMode` value and one branch.
+  That is true of the branch and false of the state: a burst's unspent rounds
+  and a beam's charge survive between ticks, so they survive reconciliation, so
+  they are in the local block. Budget two bytes and a protocol bump, not an enum.
+- **A commitment is only a commitment if nothing cancels it.** The burst
+  ignores the trigger once it starts and the beam ignores it once it catches —
+  otherwise a burst rifle is a semi-auto with a worse trigger and a death ray is
+  a machine gun with a wind-up. The one thing that stops a beam is death;
+  swapping cannot (`canStow`), because ducking out by tapping `2` would delete
+  the only cost the weapon has.
+- **Stowing abandons everything in flight** — a half-finished reload, an unspent
+  burst, a part-charged amp. A reload that survived a swap makes the swap a free
+  cancel, and that is a rule the player has to be *told* rather than one they
+  can feel.
+- **The swap edge lives on the LOADOUT, not on the weapon.** `stowWeapon` clears
+  the weapon's `lastButtons` on purpose, so returning to a weapon with the
+  trigger held reads as a fresh press. An edge sharing that field sees a held
+  key as a fresh press and ping-pongs between slots for as long as it is held.
+- **A model is fitted in its OWN space, never in world space.**
+  `Box3.setFromObject` returns WORLD bounds, which is fine exactly once — while
+  the model is detached — and catastrophic afterwards: fitting a viewmodel
+  already parented to the camera-following group subtracts the camera's
+  position from the model's local position and puts the gun in the next room.
+  At the origin the bug has no symptom at all. `render/fitModel.ts`.
+- **A viewmodel is a picture, and the only test for a picture is looking at
+  one.** Every supplied glb runs its long axis along +X with the muzzle at +X,
+  so `yawDeg` is +90; it was −90 from M1 until someone looked, which pointed
+  every weapon in the game back at its owner. Nothing in the suite could catch
+  it and nothing should be expected to.
+- **Anything the feel lab can move must be applied IMPERATIVELY.** The feel
+  store is a plain mutable object and nothing re-renders when it changes, so a
+  value read as a React prop is a slider connected to nothing. The viewmodel's
+  orientation was exactly that.
+- **A weapon-selection key is an EDGE, latched on keydown.** `down` is a level
+  sampled once per tick, so a tap shorter than 33 ms is never seen — fine for
+  movement, fatal for weapon selection, because a swap that silently does not
+  happen leaves the player shooting the gun they thought they had put away.
+- **Penetration is the same cast again with an ignore set, never a second
+  traversal.** `resolveShot` already owns the rewind, the cover bound, the zone
+  multiplier and the falloff; a "collect and sort every intersection" pass would
+  be a second definition of what a hit is.
+- **The player's hitbox belongs to the PLAYER, not to the weapon they hold.**
+  `M1_WEAPON.hitbox` and `HUMANOID_STD` were the same object by coincidence, and
+  reading the first meant every player would change shape with their loadout the
+  day a weapon named a different one.
+- **A tuning tool must name the weapon it is tuning.** The feel lab's server
+  endpoint hardcoded `"vk9"`, which was correct with one weapon and a silent
+  desync generator with five: the client would move the SMG's numbers and the
+  server the sidearm's, and the lab would measure the difference and call it
+  recoil.
+- **A bandwidth budget must model the LOUDEST weapon, not the default one.**
+  `tools/protocol-size.ts` projected the event budget off a 220 RPM sidearm and
+  was low by 4×. It derives the worst case from `sustainedRoundsPerSec` now —
+  which is not `rpm / 60` for a burst weapon and is not `rpm` at all for a beam.
 - **Hit registration and movement collide against DIFFERENT sets, on purpose.**
   Movement may only use crates both sides agree on — the asleep ones — because
   it is predicted. The server alone decides what a round hit, so rounds resolve
@@ -358,7 +428,11 @@ Build in order. Each ends in something playable.
   fourth zone at T-4:00, AI patrols, death dropping kit. Session-local, no database.
 - **M4 — Persistence.** Accounts, stash, loadouts, meta service. Should stay boring.
 - **M5 — Content depth.** Second and third weapons, attachments, second enemy, skills.
-  The test of whether the architecture was modular.
+  The test of whether the architecture was modular. *The weapons landed early —
+  five of them, plus the two-slot loadout — against an M2 frame. §8's promise
+  held: three were pure data, the burst and the beam cost one `FireMode` value
+  and one branch each. Attachments, the second enemy and skills are untouched.
+  See `docs/architecture.md` §24, including what it left open.*
 
 ---
 
@@ -377,6 +451,48 @@ bun run ids:sync     # append ids for new config files
 bun run check:palette  # re-derive art-direction §5 from reference/ (needs Pillow)
 bun run check:frame    # drive a browser, measure real frames against the budget
 ```
+
+### The weapons, and what each is for
+
+Every one of these is a power fantasy first and a stat block second. The numbers
+are in `shared/src/config/weapons/`; what they are FOR is here.
+
+| | slot | what it is |
+|---|---|---|
+| **KR-7 WARDEN** | primary | 620 RPM, 27 dmg. The workhorse — four body shots, a learnable spray, always a defensible answer. The gun everything else is measured against. |
+| **WSP-4 STILETTO** | primary | 1020 RPM, 17 dmg, brutal falloff past 14 m. Overwhelming volume inside a room and nearly useless outside one. Six hits to kill in the time the KR-7 lands four. |
+| **PLR-3 TRIDENT** | primary | 3-round burst at 1500 RPM with a 0.23 s cooldown, 34 dmg. One burst inside 26 m kills; two outside it. The whole weapon is "land the burst, they drop", and the burst is committed the instant you press. |
+| **ARC-90 CINDER** | primary | 0.73 s wind-up, then 2.5 seconds of continuous piercing beam at 330 dps through up to six bodies, then 0.8 s of venting. No cone, no falloff, no way to stop it once it catches. A siege weapon you point at a corridor. |
+| **VK-9** | secondary | 220 RPM, 50 dmg. A tank shell in a pistol frame. The M1 reference gun, now in the hand it always belonged in. |
+
+Controls: `1`/`2` select a slot, `X` and the mouse wheel swap to the other one,
+`F` takes a weapon off a rack.
+Each weapon's `raiseTicks` is how long it takes to come up — 0.2 s for the
+sidearm, 0.6 s for the railgun — and that cost is the whole of what makes
+"switch to the sidearm" a real answer to a dry magazine.
+
+### The dev console
+
+Backquote opens it. It replaced the dev panel, which obscured the frame it was
+meant to help you judge and owned keys the game wanted — `1`–`9` teleported,
+which stopped being free the moment weapons had slots. **There are no dev key
+bindings any more.**
+
+```
+give <weapon>   equip a weapon into whichever hand its config names
+map <name>      switch map — everyone is re-inserted
+tp <station>    teleport to one of this map's stations
+noclip god freeze  step [ticks]  drones <n>  hp <n>  reset  help
+```
+
+Prefixes resolve (`give arc`), tab completes, up and down are history, and the
+server's answer is printed — including a refusal, which is the whole reason it
+exists. `packages/client/src/ui/console/commands.ts` is the table; it is a pure
+function of a string and is tested without a DOM.
+
+The dev room also has an **armoury**: a rack per weapon, derived from the
+registry rather than typed out, so a sixth weapon grows a sixth rack. Walk up
+and press `F`. `tp armoury` puts you in front of the row.
 
 `bun run dev` sets `STEEL_DEV=1`, which is one switch with three effects: dev
 commands accepted, the dev room as the starting map, the feel lab's write
@@ -483,9 +599,28 @@ Four calls made while building M1. None contradicts a non-negotiable.
   your kit and sends you to the menu.
 
 Blocking M1 **sign-off**: audio samples (layered transient/body/tail +
-round-robins, plus 3–4 impulse responses) and the M1 weapon viewmodel. Neither
-can be generated here. Every system they plug into is built and every timing
-around them is a live slider in the feel lab.
+round-robins, plus 3–4 impulse responses). The viewmodel is no longer blocking —
+five models are wired in, each named by its own weapon's config. Audio has got
+*worse* since it was written down: there are now five weapons wanting it and the
+ARC-90 needs a shape nothing else does — a wind-up, a catch, a two-and-a-half
+second loop and a vent. Its whole legibility to an enemy is currently visual.
+
+Blocking **weapon sign-off** specifically, on top of that: nobody has sat with
+the viewmodel poses. The ORIENTATION is settled — all five models are authored
+muzzle-at-−X, established by rasterising each glb and looking at it, so `yawDeg`
+is −90 and none of them overrides it (`docs/architecture.md` §26.1). What is
+still open is the REST POSE, and it has one specific problem: `restZ` is
+`−0.21 − lengthMetres/2` for every weapon, so all five sit with their stock
+21 cm from the eye and swallow the lower-right quadrant of the frame. Pushing
+them back needs `restX`/`restY` to grow with the distance or the gun drifts into
+the middle of the screen, which is worse. That coupling is the argument for a
+narrower viewmodel FOV, and it is not built. Every value is a live slider.
+
+The beam's size is **no longer unmeasured**: the ARC-90's full 28 m discharge
+peaks at **1.53% accent coverage** at 1280×720 against art-direction's 3% target
+and 5% hard fail. Narrower is not better — at 0.38 m the glow is sub-pixel
+against the 320×180 internal target for most of its length and the weapon
+disappears, which is what settled `beamGlowMetres` at 1.35.
 
 Blocking M2 **sign-off**: font licensing (a JP glyph set is a very different cost
 from Latin-only), a reference for the data cores (`core.green` is invented — no

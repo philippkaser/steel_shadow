@@ -13,13 +13,15 @@
 import { describe, expect, test } from "bun:test";
 import {
   BUTTON,
+  DevCmd,
   EventId,
   HIT_FLAG,
   HITZONE,
   HUMANOID_STD,
   Health,
   M1_DRONE,
-  M1_WEAPON,
+  DEFAULT_LOADOUT,
+  weaponByKey,
   PLAYER_HEALTH,
   Position,
   RESPAWN_TICKS,
@@ -38,6 +40,14 @@ import {
 } from "@steel/shared";
 import { ClientConn } from "../src/net/client.ts";
 import { Room } from "../src/room.ts";
+
+/**
+ * The weapon a player actually spawns holding.
+ *
+ * Read from `DEFAULT_LOADOUT` rather than named, so these tests follow the
+ * game's own default rather than asserting against a gun nobody is issued.
+ */
+const EQUIPPED = weaponByKey(DEFAULT_LOADOUT[0]);
 
 /** Collect the events a client was actually sent, decoded. */
 class Recorder {
@@ -183,7 +193,7 @@ describe("hit zones, against a stationary player", () => {
     const hit = shooter.hitConfirms[0]!;
     expect(hit.zone).toBe(HITZONE.Head);
     expect(hit.victim).toBe(victim.conn.eid);
-    expect(hit.damage).toBeGreaterThan(M1_WEAPON.damage);
+    expect(hit.damage).toBeGreaterThan(EQUIPPED.damage);
     expect(hit.flags & HIT_FLAG.Headshot).toBeTruthy();
     // A player, not AI.
     expect(hit.flags & HIT_FLAG.Ai).toBeFalsy();
@@ -195,7 +205,7 @@ describe("hit zones, against a stationary player", () => {
     shootAt(a.room, a.shooter, a.victim.conn.eid, 1.1);
     const torso = a.shooter.hitConfirms[0]!;
     expect(torso.zone).toBe(HITZONE.Torso);
-    expect(torso.damage).toBe(M1_WEAPON.damage);
+    expect(torso.damage).toBe(EQUIPPED.damage);
 
     const b = twoPlayers();
     shootAt(b.room, b.shooter, b.victim.conn.eid, 0.45);
@@ -241,7 +251,7 @@ describe("hit zones, against a stationary player", () => {
     expect(Health.current[victim.conn.eid]!).toBe(0);
     for (let i = 0; i < RESPAWN_TICKS + 5; i++) room.tick();
     expect(Health.current[victim.conn.eid]!).toBe(PLAYER_HEALTH);
-    expect(WeaponSlot.ammoMag[victim.conn.eid]!).toBe(M1_WEAPON.magazine);
+    expect(WeaponSlot.ammoMag[victim.conn.eid]!).toBe(EQUIPPED.magazine);
   });
 
   test("firing at the floor registers nothing", () => {
@@ -266,6 +276,118 @@ describe("hit zones, against a stationary player", () => {
       room.tick();
     }
     expect(room.hitsRegistered).toBe(0);
+  });
+});
+
+/**
+ * The beam, through the real `Room`.
+ *
+ * The thing worth asserting is PENETRATION, because it is the only part of the
+ * weapon a unit test on `sim/weapons.ts` cannot see: the sim produces one
+ * `FiredShot` per tick and knows nothing about how many bodies it goes through.
+ * That decision lives in `Room.resolvePendingShots`, and getting it wrong would
+ * not have crashed anything — it would have quietly shipped a death ray that
+ * did single-target damage while its config said `pierce: 6`.
+ */
+describe("the discharge beam goes through people", () => {
+  const BEAM = weaponByKey("arc90");
+
+  /**
+   * A shooter and `n` victims stood in a line along +X, one metre apart.
+   *
+   * Along +X for the same reason `shootAt` is: the greybox spawns sit 3 m from
+   * the −Z wall, so firing "forward" from spawn hits concrete. At the spawn
+   * height rather than y=0, or the ground probe has nothing to catch and they
+   * sink through the floor.
+   */
+  function lineUp(n: number): { room: Room; shooter: Recorder; victims: Recorder[] } {
+    const room = new Room(1234, null);
+    // Through the real dev command rather than by assigning `loadoutKeys`, so
+    // this exercises the path a player would actually take to hold the thing —
+    // and so a broken `SetLoadout` fails here rather than only in a browser.
+    // Secondary id 0 empties that slot: nothing here should be able to swap.
+    room.devEnabled = true;
+    const shooter = new Recorder(1);
+    room.addClient(shooter.conn, "shooter");
+    expect(room.runDevCommand(shooter.conn, DevCmd.SetLoadout, BEAM.id)).not.toBeNull();
+    expect(room.weaponConfigOf(shooter.conn.eid)?.key).toBe(BEAM.key);
+    const victims: Recorder[] = [];
+    for (let i = 0; i < n; i++) {
+      const v = new Recorder(2 + i);
+      room.addClient(v.conn, `victim${i}`);
+      victims.push(v);
+    }
+    return { room, shooter, victims };
+  }
+
+  /** Hold the trigger through the wind-up and `beamTicks` of discharge. */
+  function beam(
+    room: Room,
+    shooter: Recorder,
+    victims: Recorder[],
+    beamTicks: number,
+  ): void {
+    const eid = shooter.conn.eid;
+    const eye = {
+      x: Position.x[eid]!,
+      y: Position.y[eid]! + eyeHeight(0),
+      z: Position.z[eid]!,
+    };
+    // `chargeTicks + beamTicks - 1`, because the tick the charge COMPLETES is
+    // also the tick the first sample leaves: the beam catches and fires in the
+    // same step. So `beamTicks: 1` is one sample and `beamTicks: 0` stops one
+    // tick short of the discharge.
+    const total = BEAM.beam.chargeTicks + beamTicks - 1;
+    for (let tick = 1; tick <= total; tick++) {
+      victims.forEach((v, i) => {
+        // Held in place for the whole run. A victim with no queued commands is
+        // simulated with gravity only, so re-placing them each tick keeps the
+        // rewind sampling a stack of identical rows rather than a fall.
+        Position.x[v.conn.eid] = eye.x + 6 + i * 1.5;
+        Position.y[v.conn.eid] = 0.05;
+        Position.z[v.conn.eid] = eye.z;
+      });
+      const first = victims[0]!.conn.eid;
+      const at = {
+        x: Position.x[first]!,
+        y: Position.y[first]! + HUMANOID_STD.zones[HITZONE.Torso]!.y0 + 0.2,
+        z: Position.z[first]!,
+      };
+      const { yaw, pitch } = look(eye, at);
+      shooter.conn.enqueueInput([cmd(1 << BUTTON.Fire, yaw, pitch)], tick);
+      room.tick();
+    }
+  }
+
+  test("one sample damages everyone standing in the line", () => {
+    const { room, shooter, victims } = lineUp(3);
+    // Exactly one tick of discharge, so this cannot pass by accident through a
+    // long beam eventually clipping each of them separately.
+    beam(room, shooter, victims, 1);
+
+    for (const v of victims) {
+      expect(Health.current[v.conn.eid]!).toBeLessThan(PLAYER_HEALTH);
+    }
+    // And the shooter was told about all three, which is what makes it read as
+    // one shot that went through people rather than three unrelated hits.
+    expect(shooter.hitConfirms.length).toBe(3);
+  });
+
+  test("it stops at the pierce limit rather than going through everything", () => {
+    // One more body than the config allows through. The last one must survive.
+    const { room, shooter, victims } = lineUp(BEAM.beam.pierce + 1);
+    beam(room, shooter, victims, 1);
+
+    const hurt = victims.filter((v) => Health.current[v.conn.eid]! < PLAYER_HEALTH);
+    expect(hurt.length).toBe(BEAM.beam.pierce);
+    expect(Health.current[victims[victims.length - 1]!.conn.eid]!).toBe(PLAYER_HEALTH);
+  });
+
+  test("nothing comes out during the wind-up", () => {
+    const { room, shooter, victims } = lineUp(1);
+    beam(room, shooter, victims, 0);
+    expect(room.hitsRegistered).toBe(0);
+    expect(Health.current[victims[0]!.conn.eid]!).toBe(PLAYER_HEALTH);
   });
 });
 

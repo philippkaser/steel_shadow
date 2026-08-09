@@ -174,11 +174,17 @@ describe("S_SNAPSHOT", () => {
     const before = w.length;
     writeLocalBlock(w, createLocalBlock());
     expect(w.length - before).toBe(LOCAL_BLOCK_BYTES);
-    // 30 through v7; 32 from v8, which added `healthPacks` and `healTicks`.
+    // 30 through v7; 32 from v8, which added `healthPacks` and `healTicks`; 43
+    // from v9, which replaced one weapon with a LOADOUT — both slots' config id
+    // and ammo, the active slot, the raise timer, and the burst and charge that
+    // the new fire modes carry.
+    //
     // The literal is the point of the test — it makes growing the block a
     // deliberate act with a version bump attached rather than a side effect of
     // adding a field, because the block goes out once per snapshot per client.
-    expect(LOCAL_BLOCK_BYTES).toBe(32);
+    // Eleven bytes is 330 B/s per client, against a 30 KB/s budget; the price
+    // is in `bun run check:protocol` and it is paid knowingly.
+    expect(LOCAL_BLOCK_BYTES).toBe(43);
   });
 
   test("entityRecordBytes agrees with what writeEntityRecord actually writes", () => {

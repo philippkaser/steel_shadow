@@ -43,6 +43,7 @@ import { useLayoutEffect, useMemo, useRef } from "react";
 import type { InstancedMesh } from "three";
 import { AdditiveBlending, Color } from "three";
 import {
+  MAX_BEAMS,
   MAX_BURSTS,
   MAX_DEBRIS,
   MAX_DUST,
@@ -55,6 +56,7 @@ import {
   makeChipTexture,
   makePuffTexture,
   makeSparkTexture,
+  makeDischargeTexture,
   makeTracerTexture,
 } from "./impactTextures.ts";
 import { enableInstanceAlpha } from "./instanceAlpha.ts";
@@ -79,7 +81,23 @@ export function Combat() {
   const debris = useRef<InstancedMesh>(null);
   const blood = useRef<InstancedMesh>(null);
   const dust = useRef<InstancedMesh>(null);
-  useCombatFrame(flashes, tracers, impacts, bursts, debris, blood, dust);
+  const beamCores = useRef<InstancedMesh>(null);
+  const beamGlows = useRef<InstancedMesh>(null);
+  const beamHits = useRef<InstancedMesh>(null);
+  const charge = useRef<InstancedMesh>(null);
+  useCombatFrame(
+    flashes,
+    tracers,
+    impacts,
+    bursts,
+    debris,
+    blood,
+    dust,
+    beamCores,
+    beamGlows,
+    beamHits,
+    charge,
+  );
 
   // One upload each, disposed with the component. Not module constants: a
   // texture outliving the WebGL context it was uploaded to is how a map change
@@ -90,6 +108,7 @@ export function Combat() {
       chip: makeChipTexture(),
       puff: makePuffTexture(),
       beam: makeTracerTexture(),
+      discharge: makeDischargeTexture(),
       spark: makeSparkTexture(),
     }),
     [],
@@ -115,11 +134,40 @@ export function Combat() {
     flashes.current?.layers.set(ACCENT_LAYER);
     tracers.current?.layers.set(ACCENT_LAYER);
     blood.current?.layers.set(ACCENT_LAYER);
+    // The beam and its wind-up are the muzzle flash, continued — the same
+    // accent, on the same layer, for the same reason. They do NOT add a sixth
+    // colour: they are drawn in the muzzle ramp's own stops — `muzzleCore` for
+    // the beam's centre, `muzzleMid` for its sheath and the charge orb — which
+    // is exactly what art-direction §4 already lists as accent one of five. A
+    // discharging weapon is a discharging weapon whether it lasts 75 ms or two
+    // and a half seconds.
+    //
+    // They are also the single largest accent area the game can produce, which
+    // is why `beamCoreMetres` and `beamGlowMetres` are sliders and why the
+    // budget meter in the look HUD is the thing that decides whether they are
+    // right. A 200 m column across the frame is exactly the case
+    // art-direction's 3% was written about.
+    beamCores.current?.layers.set(ACCENT_LAYER);
+    beamGlows.current?.layers.set(ACCENT_LAYER);
+    beamHits.current?.layers.set(ACCENT_LAYER);
+    charge.current?.layers.set(ACCENT_LAYER);
 
     // Per-instance opacity, so `life` can drive the fade directly. Without it
     // the only per-instance channel is the matrix, and "fading" has to be
     // faked by shrinking — see `instanceAlpha.ts`.
-    for (const ref of [flashes, tracers, impacts, bursts, debris, blood, dust]) {
+    for (const ref of [
+      flashes,
+      tracers,
+      impacts,
+      bursts,
+      debris,
+      blood,
+      dust,
+      beamCores,
+      beamGlows,
+      beamHits,
+      charge,
+    ]) {
       if (ref.current !== null) enableInstanceAlpha(ref.current);
     }
   }, []);
@@ -229,6 +277,73 @@ export function Combat() {
           map={textures.spark}
           color={new Color(ACCENT.bloodFresh)}
           transparent
+          depthWrite={false}
+          toneMapped={false}
+        />
+      </instancedMesh>
+
+      {/* The discharge beam, as TWO quads: a hot narrow core inside a dim wide
+          sheath. One quad reads as a strip of tape stuck across the room; the
+          pair reads as something with an atmosphere around it, and the second
+          costs one more instanced draw for the whole raid.
+
+          Same cylindrical billboard as the tracer — see `useCombatFrame` — so
+          the column keeps its own axis and rolls to face the viewer instead of
+          swinging off the line it is actually killing along. */}
+      <instancedMesh ref={beamGlows} args={[undefined, undefined, MAX_BEAMS]} frustumCulled={false}>
+        <planeGeometry args={[1, 1]} />
+        <meshBasicMaterial
+          map={textures.discharge}
+          color={new Color(ACCENT.muzzleMid)}
+          transparent
+          blending={AdditiveBlending}
+          depthWrite={false}
+          toneMapped={false}
+        />
+      </instancedMesh>
+      <instancedMesh ref={beamCores} args={[undefined, undefined, MAX_BEAMS]} frustumCulled={false}>
+        <planeGeometry args={[1, 1]} />
+        <meshBasicMaterial
+          map={textures.discharge}
+          color={new Color(ACCENT.muzzleCore)}
+          transparent
+          blending={AdditiveBlending}
+          depthWrite={false}
+          toneMapped={false}
+        />
+      </instancedMesh>
+
+      {/* Where the beam MEETS something. One billboarded orb per live beam,
+          held at the contact point for as long as the beam is there.
+
+          A level, not an event, exactly like the beam it belongs to: the
+          arrival is continuous, and spawning a flash thirty times a second
+          would flicker and would spend the whole accent budget on one weapon.
+          The impact burst, debris and dust still fire here on their own
+          throttle — those are the event, this is the standing light. */}
+      <instancedMesh ref={beamHits} args={[undefined, undefined, MAX_BEAMS]} frustumCulled={false}>
+        <planeGeometry args={[1, 1]} />
+        <meshBasicMaterial
+          map={textures.flash}
+          color={new Color(ACCENT.muzzleMid)}
+          transparent
+          blending={AdditiveBlending}
+          depthWrite={false}
+          toneMapped={false}
+        />
+      </instancedMesh>
+
+      {/* The amp winding up: one billboarded orb in front of the muzzle that
+          grows with the charge. Local only — a remote player's charge is not
+          replicated, because the thing an enemy needs to be able to see is the
+          discharge, and that is unmissable. */}
+      <instancedMesh ref={charge} args={[undefined, undefined, 1]} frustumCulled={false}>
+        <planeGeometry args={[1, 1]} />
+        <meshBasicMaterial
+          map={textures.flash}
+          color={new Color(ACCENT.muzzleMid)}
+          transparent
+          blending={AdditiveBlending}
           depthWrite={false}
           toneMapped={false}
         />

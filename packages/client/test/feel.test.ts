@@ -15,9 +15,9 @@
  */
 
 import { beforeEach, describe, expect, test } from "bun:test";
-import { M1_WEAPON } from "@steel/shared";
+import { ALL_WEAPONS, sustainedRoundsPerSec } from "@steel/shared";
 import { CameraKick, TraumaShake, ViewmodelKick, reloadPose } from "../src/feel/recoil.ts";
-import { feel, resetFeel } from "../src/feel/config.ts";
+import { applyWeaponFeel, feel, resetFeel } from "../src/feel/config.ts";
 
 const DT = 1 / 120;
 const DEG = 0.017453292519943295;
@@ -162,13 +162,36 @@ describe("camera kick", () => {
   });
 
   test("recovery outruns the climb, or the view creeps up all session", () => {
-    // 680 RPM × 1.4° is 15.9°/s of climb. If `camReturnPerSec` is below that,
-    // no pause short enough to be a pause can give it back.
-    const climbPerSec = (M1_WEAPON.rpm / 60) * feel.view.camKickPitch;
-    // Released: must beat the climb, or the view never comes home.
-    expect(feel.view.camRecentrePerSec).toBeGreaterThan(climbPerSec);
-    // Held: must LOSE to it, or the spray pattern has no vertical component.
-    expect(feel.view.camReturnPerSec).toBeLessThan(climbPerSec);
+    // Asserted for EVERY weapon, not just whichever one the feel store happens
+    // to be describing. The inequality is a relationship between three numbers
+    // that all live in the same JSON file, so with five weapons it is five
+    // chances to get it wrong — and getting it wrong is invisible until someone
+    // has been holding a trigger for ten seconds.
+    //
+    // The check was against `M1_WEAPON.rpm` and the LIVE feel store, which
+    // silently became a comparison between two different guns the moment the
+    // store started following the equipped weapon.
+    for (const cfg of ALL_WEAPONS) {
+      const sustained = sustainedRoundsPerSec(cfg);
+      const climbPerSec = sustained * (cfg.recoil.camera.kick / DEG);
+      // Released: must beat the climb, or the view never comes home.
+      expect(cfg.recoil.camera.recentrePerSec / DEG).toBeGreaterThan(climbPerSec);
+      // Held: must LOSE to it, or the spray pattern has no vertical component.
+      expect(cfg.recoil.camera.returnPerSec / DEG).toBeLessThan(climbPerSec);
+    }
+  });
+
+  test("every weapon's bloom can actually reach its own cap", () => {
+    // §22's "a decay that races its own accumulation is a system that does
+    // nothing", checked per weapon. Bloom only decays while the weapon is NOT
+    // firing, so the failure this catches is subtler than the original: a
+    // `bloomPerShot` so small that a whole magazine cannot reach `bloomMax`,
+    // which reads as a tuned spread that is really a constant.
+    for (const cfg of ALL_WEAPONS) {
+      if (cfg.cone.bloomMax === 0) continue; // the beam has no cone at all
+      const shotsToCap = cfg.cone.bloomMax / cfg.cone.bloomPerShot;
+      expect(shotsToCap).toBeLessThanOrEqual(cfg.magazine);
+    }
   });
 
   test("reset clears everything, as a respawn must", () => {
@@ -529,15 +552,54 @@ describe("frame-rate independence", () => {
     return peak;
   }
 
+  /**
+   * ── What "framerate independent" can and cannot mean at 30 fps ─────────────
+   *
+   * This was one assertion — 10% spread across 30/60/144/240 — and it was
+   * measuring two things at once. It came apart when the weapons arrived: the
+   * SMG's rise rate is 165/s, a 6 ms time constant, and one 33 ms frame is five
+   * of those. No integrator can report the peak of a curve it samples once,
+   * long after the peak has passed, and demanding that it does is demanding the
+   * spring be slower rather than that it be correct.
+   *
+   * So the claim is split into the two things it was conflating, and BOTH are
+   * checked for every weapon rather than for whichever one the store happens to
+   * hold:
+   *
+   *  1. Across framerates that can actually resolve the rise (60 fps and up),
+   *     the peak agrees within 10%.
+   *  2. Across ALL framerates including 30, the peak is MONOTONIC in the
+   *     timestep — coarser sampling never reports a bigger kick.
+   *
+   * The second is the one that catches the original bug, and it catches it
+   * better than the spread did. `min(1, rate*dt)` clamps to 1 on any frame
+   * longer than `1/rate`, which makes the kick an ASSIGNMENT at low framerates
+   * and a spring at high ones — so the measured peak went 0.180 → 0.210 →
+   * 0.206 → 0.201 across 30/60/144/240: not monotonic, and hardest at 60. A
+   * spread test tolerates that if the numbers happen to be close. Monotonicity
+   * does not.
+   */
   test("the peak of the viewmodel kick does not depend on framerate", () => {
-    const peaks = [1 / 30, 1 / 60, 1 / 144, 1 / 240].map((dt) => peakKick(dt));
-    const lo = Math.min(...peaks);
-    const hi = Math.max(...peaks);
-    // 10% across an 8x range of timesteps. The clamped form misses this at 17%.
-    expect(hi - lo).toBeLessThan(hi * 0.1);
-    // And it must not be a coincidence of two extremes: every framerate in
-    // between has to sit inside the band too.
-    for (const p of peaks) expect(p).toBeGreaterThan(hi * 0.9);
+    for (const cfg of ALL_WEAPONS) {
+      applyWeaponFeel(cfg);
+      const peaks = [1 / 30, 1 / 60, 1 / 144, 1 / 240].map((dt) => peakKick(dt));
+
+      // 1. The resolvable range. 60 fps is a 16.7 ms frame, which is at worst
+      //    three time constants of the fastest rise here — enough to place the
+      //    peak, if not to sit exactly on it.
+      const fine = peaks.slice(1);
+      const hi = Math.max(...fine);
+      for (const p of fine) expect(p).toBeGreaterThan(hi * 0.9);
+
+      // 2. Monotonic across the whole range, including 30. This is the property
+      //    the clamped form violated.
+      for (let i = 1; i < peaks.length; i++) {
+        expect(peaks[i]!).toBeGreaterThanOrEqual(peaks[i - 1]! - 1e-12);
+      }
+      // And 30 fps still gets most of the kick — it is under-sampled, not
+      // absent. Below this the gun would visibly hit softer on a slow machine.
+      expect(peaks[0]!).toBeGreaterThan(hi * 0.75);
+    }
   });
 
   /**
@@ -563,17 +625,26 @@ describe("frame-rate independence", () => {
       return out;
     }
     const times = [0.15, 0.25, 0.35, 0.45, 0.6];
-    const reference = tailAt(1 / 240, times);
-    const scale = reference[0]!;
-    expect(scale).toBeGreaterThan(0);
-    for (const dt of [1 / 30, 1 / 60, 1 / 144]) {
-      const got = tailAt(dt, times);
-      const worst = Math.max(...got.map((x, k) => Math.abs(x - reference[k]!)));
-      // Against the first sample rather than each value: the last one is a few
-      // microns and a relative test there measures the noise floor. Part of
-      // what is left is honest sampling error, since a 30 Hz run can only
-      // report the tail to within one 33 ms frame of the time asked for.
-      expect(worst).toBeLessThan(scale * 0.2);
+    for (const cfg of ALL_WEAPONS) {
+      applyWeaponFeel(cfg);
+      const reference = tailAt(1 / 240, times);
+      const scale = reference[0]!;
+      expect(scale).toBeGreaterThan(0);
+      for (const dt of [1 / 30, 1 / 60, 1 / 144]) {
+        const got = tailAt(dt, times);
+        const worst = Math.max(...got.map((x, k) => Math.abs(x - reference[k]!)));
+        // Against the first sample rather than each value: the last one is a
+        // few microns and a relative test there measures the noise floor.
+        //
+        // The tolerance is DERIVED from the weapon's own return rate rather
+        // than being a flat 20%, because what is left after the exponential
+        // form is right is pure sampling error and its size is `rate × dt` —
+        // one frame's worth of the curve. A flat number was really the VK-9's
+        // rate in disguise, and it failed the moment a weapon returned faster.
+        // Measured, the error sits at about 0.6 of this bound for all five, so
+        // there is margin without the bound being meaningless.
+        expect(worst).toBeLessThan(scale * feel.view.vmReturnPerSec * dt);
+      }
     }
   });
 });

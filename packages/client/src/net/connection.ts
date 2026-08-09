@@ -16,6 +16,7 @@ import {
   createDecodedEventBatch,
   createDecodedSnapshot,
   readEventBatch,
+  readDevReply,
   readSnapshot,
   readWelcome,
   seqNewerThan,
@@ -46,6 +47,8 @@ export interface ConnectionCallbacks {
    * reader from `shared/protocol/events.ts` or ignores it.
    */
   onEvent(event: DecodedEvent, reader: BinaryReader): void;
+  /** A `C_DEV` came back with something to say. Dev console only. */
+  onDevReply?(ok: boolean, text: string): void;
 }
 
 const emptyBaseline = new Map<number, EntitySnapshot>();
@@ -233,6 +236,12 @@ export class Connection {
         // number, but a sustained change should show up within a second.
         this.rttMs = this.rttMs === 0 ? rtt : this.rttMs * 0.8 + rtt * 0.2;
         this.transport.rttMs = this.rttMs;
+        return;
+      }
+
+      case MsgId.S_DEV_REPLY: {
+        const reply = readDevReply(this.reader);
+        this.cb.onDevReply?.(reply.ok, reply.text);
         return;
       }
 

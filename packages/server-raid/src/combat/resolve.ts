@@ -126,6 +126,19 @@ export function resolveShot(
   rewindMs: number,
   targets: readonly CombatTarget[],
   out: ShotResolution,
+  /**
+   * Entities this cast must pretend are not there.
+   *
+   * Only ever non-empty for a piercing weapon, where it holds everything the
+   * same sample has already gone through. Passing an ignore set and re-casting
+   * is deliberately how penetration is built rather than "collect every
+   * intersection and sort": the rewind, the wall bound, the zone multiplier and
+   * the falloff are all already correct in this function, and a second
+   * traversal that reimplemented them would be a second definition of what a
+   * hit is. `pierce` is capped at 16, so the repeated casts are bounded and
+   * tiny next to one tick of movement.
+   */
+  ignore: ReadonlySet<number> | null = null,
 ): ShotResolution {
   out.hitEid = 0;
   out.hitBoxEid = 0;
@@ -166,6 +179,7 @@ export function resolveShot(
     const target = targets[i]!;
     if (!target.alive || target.slot < 0) continue;
     if (target.eid === shooterEid) continue; // you cannot shoot yourself
+    if (ignore !== null && ignore.has(target.eid)) continue; // already pierced
 
     for (let zone = 0; zone < HITBOX_VOLUMES; zone++) {
       if (!history.sample(target.slot, zone, targetTick, volume)) continue;

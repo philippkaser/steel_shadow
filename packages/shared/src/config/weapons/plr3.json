@@ -1,0 +1,111 @@
+{
+  "name": "PLR-3 TRIDENT",
+  "role": "PULSE · one burst, one decision",
+  "slot": "primary",
+  "fireMode": "burst",
+  "rpm": 1500,
+  "burst": {
+    "count": 3,
+    "cooldownTicks": 7
+  },
+  "magazine": 24,
+  "reserve": 120,
+  "rangeM": 140,
+  "damage": {
+    "base": 34,
+    "falloff": [
+      [0, 1],
+      [26, 1],
+      [55, 0.62]
+    ]
+  },
+  "impulseNs": 46,
+  "reloadTicks": {
+    "tactical": 58,
+    "empty": 78
+  },
+  "adsTicks": 7,
+  "raiseTicks": 11,
+  "hitbox": "humanoid_std",
+  "spray": [
+    [0.0, 0.0],
+    [0.04, 0.34],
+    [-0.05, 0.66],
+    [0.0, 0.0],
+    [0.05, 0.36],
+    [-0.06, 0.7],
+    [0.0, 0.04],
+    [0.06, 0.4],
+    [-0.07, 0.76],
+    [0.0, 0.08],
+    [0.07, 0.46],
+    [-0.08, 0.84],
+    [0.0, 0.12],
+    [0.08, 0.52],
+    [-0.09, 0.92],
+    [0.0, 0.16],
+    [0.09, 0.58],
+    [-0.1, 1.0],
+    [0.0, 0.2],
+    [0.1, 0.64],
+    [-0.11, 1.08],
+    [0.0, 0.24],
+    [0.11, 0.7],
+    [-0.12, 1.16]
+  ],
+  "sprayResetTicks": 16,
+  "cone": {
+    "hipBase": 1.0,
+    "adsBase": 0.05,
+    "bloomPerShot": 0.2,
+    "bloomMax": 0.9,
+    "decayPerSec": 5.5,
+    "movePerMetrePerSec": 0.19,
+    "airborneAdd": 2.6,
+    "crouchMult": 0.62
+  },
+  "recoil": {
+    "camera": {
+      "kick": 3.2,
+      "kickYaw": 0.55,
+      "returnFrac": 0.62,
+      "risePerSec": 210,
+      "returnPerSec": 9,
+      "recentrePerSec": 165
+    },
+    "viewmodel": {
+      "kickBack": 0.11,
+      "kickUp": 0.05,
+      "kickRotDeg": 11,
+      "risePerSec": 190,
+      "returnPerSec": 9
+    },
+    "traumaPerShot": 0.42
+  },
+  "viewmodel": {
+    "restX": 0.17,
+    "restY": -0.16,
+    "restZ": -0.68,
+    "lengthMetres": 0.94,
+    "swayPerRadPerSec": 0.02,
+    "swayMax": 0.055,
+    "swayReturnPerSec": 7.5,
+    "swayYawDeg": 5.0,
+    "swayRollDeg": 3.2,
+    "reloadDipMetres": 0.22,
+    "reloadPullMetres": 0.08,
+    "reloadRollDeg": 28,
+    "reloadPitchDeg": 22,
+    "reloadDownFrac": 0.24,
+    "reloadHoldFrac": 0.4
+  },
+  "audio": {
+    "fire": "plr3_fire",
+    "tail": "plr3_tail",
+    "reload": "plr3_reload"
+  },
+  "assets": {
+    "viewmodel": "plr3.glb",
+    "world": "plr3.glb"
+  }
+}

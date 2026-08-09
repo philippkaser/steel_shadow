@@ -74,6 +74,69 @@ export interface LocalRenderState {
   coneDeg: number;
   /** `performance.now()` of the last empty trigger pull, for the click. */
   dryFireAt: number;
+
+  // --- the active weapon's own states ---------------------------------------
+  //
+  // All predicted, all on the trigger's clock rather than the ack's. See the
+  // block that publishes them in `game/loop.ts`.
+  /** Rounds still owed by a committed burst. 0 on everything else. */
+  burstRemaining: number;
+  /** The discharge beam is live. */
+  beaming: boolean;
+  /** Beam wind-up, 0..1. Zero when nothing is charging. */
+  chargeProgress: number;
+  /** The amp is venting after burnout — the weapon can do nothing at all. */
+  venting: boolean;
+  /**
+   * How far through raising the weapon after a swap, 0..1. 1 when settled.
+   *
+   * There is no separate "swapping" flag and no swap animation state: this
+   * fraction IS the swap, and the viewmodel lifts the gun from below frame on
+   * it. One number, so nothing can disagree about whether a swap is happening.
+   */
+  raiseProgress: number;
+  /**
+   * What pressing F right now would take, or "" when there is nothing.
+   *
+   * Computed by the loop from the map's racks and the player's own position
+   * through the SAME range check the server uses (`rackAt`). A prompt derived
+   * from a second definition of "close enough" would appear on a tick where the
+   * key does nothing, which reads as an input bug and is not one.
+   */
+  interactPrompt: string;
+}
+
+/** One carried weapon, as the HUD and the viewmodel need it. */
+export interface SlotRenderState {
+  /** Config key, or "" for an empty slot. */
+  key: string;
+  name: string;
+  role: string;
+  /** Filename under `/assets/`, from the weapon's config. */
+  viewmodelAsset: string;
+  magazine: number;
+  ammoMag: number;
+  ammoReserve: number;
+  /** Draws its ammunition as a charge bar rather than a round count. */
+  beamWeapon: boolean;
+}
+
+export interface LoadoutRenderState {
+  activeSlot: number;
+  slots: SlotRenderState[];
+}
+
+function emptySlot(): SlotRenderState {
+  return {
+    key: "",
+    name: "",
+    role: "",
+    viewmodelAsset: "",
+    magazine: 0,
+    ammoMag: 0,
+    ammoReserve: 0,
+    beamWeapon: false,
+  };
 }
 
 export interface NetStats {
@@ -135,7 +198,26 @@ export const gameState = {
     reloadProgress: 0,
     coneDeg: 0,
     dryFireAt: 0,
+    burstRemaining: 0,
+    beaming: false,
+    chargeProgress: 0,
+    venting: false,
+    raiseProgress: 1,
+    interactPrompt: "",
   } as LocalRenderState,
+  /**
+   * What the player is carrying. Written by the loop whenever it changes, read
+   * by the HUD and the viewmodel.
+   *
+   * A plain object rather than React state even though it changes rarely: the
+   * viewmodel reads it inside `useFrame` to decide which model is up, and one
+   * object that some consumers subscribe to and others poll is one object with
+   * two sources of truth.
+   */
+  loadout: {
+    activeSlot: 0,
+    slots: [emptySlot(), emptySlot()],
+  } as LoadoutRenderState,
   /** Owned by the interpolator; the render layer only reads it. */
   remotes: new Map<number, RemoteRenderState>() as ReadonlyMap<number, RemoteRenderState>,
   /** Transient combat effects. Owned by the loop; the render layer only reads. */

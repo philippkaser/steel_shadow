@@ -8,11 +8,19 @@
  * TypeScript to add a weapon. `--verify` fails CI if it is stale.
  */
 
+import arc90 from "./weapons/arc90.json" with { type: "json" };
+import kr7 from "./weapons/kr7.json" with { type: "json" };
+import plr3 from "./weapons/plr3.json" with { type: "json" };
 import vk9 from "./weapons/vk9.json" with { type: "json" };
+import wsp4 from "./weapons/wsp4.json" with { type: "json" };
 import sentry_drone from "./enemies/sentry_drone.json" with { type: "json" };
 
 export const RAW_WEAPONS: Readonly<Record<string, unknown>> = {
+  arc90,
+  kr7,
+  plr3,
   vk9,
+  wsp4,
 };
 
 export const RAW_ENEMIES: Readonly<Record<string, unknown>> = {

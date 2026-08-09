@@ -8,6 +8,7 @@
 
 import {
   BinaryWriter,
+  DEFAULT_LOADOUT,
   MAX_PACKET_BYTES,
   SNAPSHOT_HISTORY_TICKS,
   type EntitySnapshot,
@@ -81,6 +82,19 @@ export class ClientConn {
   authed = false;
   /** Per-raid cone seed, sent in S_WELCOME. See shared/sim/weapons.ts. */
   weaponSeed = 0;
+  /**
+   * The weapons this player is carrying, by config key, primary first.
+   *
+   * On the connection rather than in the ECS because it is the LOADOUT — the
+   * choice — and not the weapon state. The ECS holds what the two guns are
+   * currently doing; this holds which two guns they are, so a respawn can put
+   * the same pair back rather than resetting everyone to the default. In M4 the
+   * meta service fills this from the stash at insertion and nothing else about
+   * the equip path changes.
+   *
+   * An empty string is an empty slot.
+   */
+  loadoutKeys: [string, string] = [DEFAULT_LOADOUT[0], DEFAULT_LOADOUT[1]];
   /** `DEV_STATE` bits. Always 0 unless the server was started with STEEL_DEV=1. */
   devFlags = 0;
 
@@ -99,6 +113,16 @@ export class ClientConn {
   healthPacks = 0;
   healTicks = 0;
   healLastUse = 0;
+
+  /**
+   * Previous tick's `Interact` bit, for the edge that takes a weapon.
+   *
+   * On the connection for the same reason the heal channel is: nothing outside
+   * this player's own step ever asks whether they were holding F last tick.
+   * Edge-triggered rather than level, or standing at a rack would re-equip
+   * thirty times a second and reset the magazine every one of them.
+   */
+  lastInteract = false;
 
   /** Unconsumed commands, ascending by client tick. */
   private readonly queue: QueuedCommand[] = [];
@@ -258,6 +282,7 @@ export class ClientConn {
     this.healthPacks = 0;
     this.healTicks = 0;
     this.healLastUse = 0;
+    this.lastInteract = false;
   }
 
   recordSnapshot(tick: number, state: Map<number, EntitySnapshot>): void {

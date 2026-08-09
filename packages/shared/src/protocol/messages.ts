@@ -18,6 +18,20 @@ import type { BinaryReader } from "./reader.ts";
 import type { BinaryWriter } from "./writer.ts";
 
 /**
+ * Bumped to 9: the local block describes a LOADOUT, not a weapon.
+ *
+ * A player carries two. Which is up, how long until it is usable, and both
+ * magazines all have to survive a correction, for the same reason the single
+ * magazine already did (see v4 below): they are pure functions of the command
+ * stream right up until the server runs a step the client did not, and after
+ * that nothing else in the protocol can resolve them.
+ *
+ * `weaponPhase` and `charge` come with them. They are the burst's unspent
+ * rounds and the beam's wind-up — new weapon state that a replay reproduces
+ * and a desync cannot, and both are cheap: four bits and a byte. Getting the
+ * charge wrong is the expensive one, because it is the difference between the
+ * amp discharging and not.
+ *
  * Bumped to 8: `healthPacks` and `healTicks` in the local block.
  *
  * Both are predicted from the command stream, so in the healthy case the client
@@ -57,7 +71,7 @@ import type { BinaryWriter } from "./writer.ts";
  * v3: sub-tick fire stamps, the cone seed in S_WELCOME, S_EVENT_BATCH.
  * v2: `inputBacklog` in the snapshot header (client tick steering).
  */
-export const PROTO_VERSION = 8;
+export const PROTO_VERSION = 9;
 
 export const MsgId = {
   // client → server
@@ -76,6 +90,19 @@ export const MsgId = {
   S_PONG: 0x84,
   S_INVENTORY: 0x85,
   S_RAID_STATE: 0x86,
+  /**
+   * The answer to a `C_DEV`, as a line of text for the console.
+   *
+   * A new server→client id and NOT a `PROTO_VERSION` bump, which is worth
+   * saying out loud because the rule elsewhere is the opposite. The version
+   * gate exists so a stale tab cannot misparse a packet whose LAYOUT moved;
+   * this adds an id rather than moving any byte of any existing message, and
+   * the client's dispatch already ignores ids it does not know (see the
+   * `default` in `net/connection.ts`). An old client talking to a new server
+   * drops these on the floor and is otherwise correct — which is exactly the
+   * behaviour a version bump would be protecting against.
+   */
+  S_DEV_REPLY: 0x87,
 } as const;
 export type MsgId = (typeof MsgId)[keyof typeof MsgId];
 
@@ -279,20 +306,46 @@ export interface LocalBlock {
   qPitch: number;
   health: number;
   stateFlags: number;
-  weaponSlot: number;
-  ammoMag: number;
-  ammoReserve: number;
+  /** Which slot is up: 0 primary, 1 secondary. */
+  activeSlot: number;
   /**
-   * Fire-rate accumulator and spray index.
+   * Config id in each slot, in slot order. 0 means the slot is empty.
+   *
+   * Sent every tick rather than once at the handshake, and the two bytes are
+   * worth it: this is how the client learns what it is holding at all. A
+   * loadout can change mid-raid — a respawn, M4's stash, the dev picker — and a
+   * client that was told once would go on predicting with the wrong rate of
+   * fire and the wrong magazine size for the rest of the match.
+   */
+  slotConfigIds: [number, number];
+  /** Magazine and reserve, in slot order. Both slots, always. */
+  slotAmmoMag: [number, number];
+  slotAmmoReserve: [number, number];
+  /** Ticks before the active weapon may be used. See `sim/loadout.ts`. */
+  raiseTicks: number;
+  /**
+   * Fire-rate accumulator and spray index, for the ACTIVE weapon.
    *
    * Both are derived from the command stream, so in the healthy case the client
    * already has them — and in the unhealthy case they are the only way it can
-   * ever get back in step. See the PROTO_VERSION note.
+   * ever get back in step. See the PROTO_VERSION note. The stowed weapon needs
+   * none of it: nothing about it can advance while it is put away.
    */
   fireCreditQ8: number;
   shotIndex: number;
   /** Monotonic rounds-fired counter. Keys the random cone — see sim/weapons.ts. */
   shotSeq: number;
+  /**
+   * `WEAPON_PHASE` bits for the active weapon: unspent burst rounds, and
+   * whether the beam is live.
+   *
+   * Packed rather than given a byte each because they are both tiny and both
+   * only mean anything to one fire mode, and the local block is the one
+   * structure in the protocol paid for on every tick of every client.
+   */
+  weaponPhase: number;
+  /** Beam charge, in ticks. 0 on anything that does not charge. */
+  charge: number;
   /**
    * `DEV_STATE` bits — noclip, god, frozen.
    *
@@ -308,7 +361,19 @@ export interface LocalBlock {
   healTicks: number;
 }
 
-export const LOCAL_BLOCK_BYTES = 32;
+/**
+ * `weaponPhase` bits. Append-only, like every other wire constant.
+ *
+ * Four bits of burst is a burst of up to 15, which is comfortably past
+ * `BurstConfig.count`'s own ceiling — so the packing can never silently
+ * truncate a legal config.
+ */
+export const WEAPON_PHASE = {
+  BurstMask: 0x0f,
+  BeamActive: 1 << 4,
+} as const;
+
+export const LOCAL_BLOCK_BYTES = 43;
 export const SNAPSHOT_HEADER_BYTES = 13;
 
 export function createLocalBlock(): LocalBlock {
@@ -323,12 +388,16 @@ export function createLocalBlock(): LocalBlock {
     qPitch: 0,
     health: 0,
     stateFlags: 0,
-    weaponSlot: 0,
-    ammoMag: 0,
-    ammoReserve: 0,
+    activeSlot: 0,
+    slotConfigIds: [0, 0],
+    slotAmmoMag: [0, 0],
+    slotAmmoReserve: [0, 0],
+    raiseTicks: 0,
     fireCreditQ8: 0,
     shotIndex: 0,
     shotSeq: 0,
+    weaponPhase: 0,
+    charge: 0,
     devFlags: 0,
     healthPacks: 0,
     healTicks: 0,
@@ -469,12 +538,19 @@ export function writeLocalBlock(w: BinaryWriter, b: LocalBlock): void {
     .i16(b.qPitch)
     .u8(b.health)
     .u8(b.stateFlags)
-    .u8(b.weaponSlot)
-    .u16(b.ammoMag)
-    .u16(b.ammoReserve)
+    .u8(b.activeSlot)
+    .u16(b.slotConfigIds[0])
+    .u16(b.slotConfigIds[1])
+    .u16(b.slotAmmoMag[0])
+    .u16(b.slotAmmoMag[1])
+    .u16(b.slotAmmoReserve[0])
+    .u16(b.slotAmmoReserve[1])
+    .u8(b.raiseTicks)
     .u16(b.fireCreditQ8)
     .u16(b.shotIndex)
     .u16(b.shotSeq)
+    .u8(b.weaponPhase)
+    .u8(b.charge)
     .u8(b.devFlags)
     .u8(b.healthPacks)
     .u8(b.healTicks);
@@ -550,12 +626,19 @@ export function readSnapshot(r: BinaryReader, out: DecodedSnapshot): DecodedSnap
   b.qPitch = r.i16();
   b.health = r.u8();
   b.stateFlags = r.u8();
-  b.weaponSlot = r.u8();
-  b.ammoMag = r.u16();
-  b.ammoReserve = r.u16();
+  b.activeSlot = r.u8();
+  b.slotConfigIds[0] = r.u16();
+  b.slotConfigIds[1] = r.u16();
+  b.slotAmmoMag[0] = r.u16();
+  b.slotAmmoMag[1] = r.u16();
+  b.slotAmmoReserve[0] = r.u16();
+  b.slotAmmoReserve[1] = r.u16();
+  b.raiseTicks = r.u8();
   b.fireCreditQ8 = r.u16();
   b.shotIndex = r.u16();
   b.shotSeq = r.u16();
+  b.weaponPhase = r.u8();
+  b.charge = r.u8();
   b.devFlags = r.u8();
   b.healthPacks = r.u8();
   b.healTicks = r.u8();
@@ -682,6 +765,15 @@ export const DevCmd = {
   Reset: 6,
   /** `arg` is a health value. Used to test damage and death on demand. */
   SetHealth: 7,
+  /**
+   * Re-issue this player's loadout. `arg` is `primaryId | secondaryId << 8`.
+   *
+   * Config ids rather than slot indices, because `ids.lock.json` is the only
+   * stable name a weapon has (see `config/registry.ts`) and a dev command that
+   * addressed weapons by array position would repoint itself the next time
+   * someone dropped a JSON file in.
+   */
+  SetLoadout: 8,
 } as const;
 export type DevCmd = (typeof DevCmd)[keyof typeof DevCmd];
 
@@ -698,4 +790,25 @@ export function readDev(r: BinaryReader, out: DevCommand): DevCommand {
   out.cmd = r.u8();
   out.arg = r.i32();
   return out;
+}
+
+// ---------------------------------------------------------------------------
+// S_DEV_REPLY — 0x87  (dev room only)
+// ---------------------------------------------------------------------------
+
+/**
+ * What the server did with a dev command, in words.
+ *
+ * `Room.runDevCommand` has always produced this string and always thrown it
+ * away into a server-side log, which is the wrong place for it: the person who
+ * needs to know that a command was REFUSED is the one who typed it. Without
+ * this the console can only report what it sent, which makes "nothing happened"
+ * and "the server said no" look identical.
+ */
+export function writeDevReply(w: BinaryWriter, ok: boolean, text: string): void {
+  w.u8(MsgId.S_DEV_REPLY).u8(ok ? 1 : 0).str8(text);
+}
+
+export function readDevReply(r: BinaryReader): { ok: boolean; text: string } {
+  return { ok: r.u8() !== 0, text: r.str8() };
 }

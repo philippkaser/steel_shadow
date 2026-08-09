@@ -1,0 +1,91 @@
+{
+  "name": "ARC-90 CINDER",
+  "role": "RAILGUN · charge, commit, erase",
+  "slot": "primary",
+  "fireMode": "beam",
+  "rpm": 1800,
+  "beam": {
+    "chargeTicks": 22,
+    "dischargePerTick": 3,
+    "drainPerTick": 1,
+    "pierce": 6,
+    "ventTicks": 24
+  },
+  "magazine": 75,
+  "reserve": 150,
+  "rangeM": 200,
+  "damage": {
+    "base": 11,
+    "falloff": [
+      [0, 1],
+      [200, 1]
+    ]
+  },
+  "impulseNs": 40,
+  "reloadTicks": {
+    "tactical": 96,
+    "empty": 120
+  },
+  "adsTicks": 12,
+  "raiseTicks": 18,
+  "hitbox": "humanoid_std",
+  "spray": [
+    [0.0, 0.0]
+  ],
+  "sprayResetTicks": 30,
+  "cone": {
+    "hipBase": 0.0,
+    "adsBase": 0.0,
+    "bloomPerShot": 0.0,
+    "bloomMax": 0.0,
+    "decayPerSec": 1.0,
+    "movePerMetrePerSec": 0.0,
+    "airborneAdd": 0.0,
+    "crouchMult": 1.0
+  },
+  "recoil": {
+    "camera": {
+      "kick": 0.35,
+      "kickYaw": 0.05,
+      "returnFrac": 0.5,
+      "risePerSec": 40,
+      "returnPerSec": 3.0,
+      "recentrePerSec": 70
+    },
+    "viewmodel": {
+      "kickBack": 0.012,
+      "kickUp": 0.005,
+      "kickRotDeg": 1.4,
+      "risePerSec": 60,
+      "returnPerSec": 5
+    },
+    "traumaPerShot": 0.075
+  },
+  "viewmodel": {
+    "restX": 0.18,
+    "restY": -0.18,
+    "restZ": -0.78,
+    "lengthMetres": 1.12,
+    "swayPerRadPerSec": 0.012,
+    "swayMax": 0.04,
+    "swayReturnPerSec": 5,
+    "swayYawDeg": 3.4,
+    "swayRollDeg": 2.2,
+    "reloadDipMetres": 0.28,
+    "reloadPullMetres": 0.1,
+    "reloadRollDeg": 22,
+    "reloadPitchDeg": 18,
+    "reloadDownFrac": 0.22,
+    "reloadHoldFrac": 0.46
+  },
+  "audio": {
+    "fire": "arc90_beam",
+    "tail": "arc90_vent",
+    "reload": "arc90_reload",
+    "charge": "arc90_charge"
+  },
+  "assets": {
+    "viewmodel": "arc90.glb",
+    "world": "arc90.glb"
+  }
+}
