@@ -44,6 +44,25 @@ bun run dev           # both processes → http://localhost:3000
 Open `http://localhost:3000` in two tabs and click to capture the mouse. No
 query parameters needed.
 
+### Playing it on one port
+
+Dev is two processes on two ports, so 8080 has to be reachable as well. A
+**built** game is one process on one port:
+
+```bash
+bun run build                                                  # → packages/client/dist
+PORT=80 STEEL_CLIENT_DIST=packages/client/dist bun run start   # → http://host/
+```
+
+A websocket is an HTTP Upgrade on an ordinary HTTP connection, not a second
+connection needing a second port — `ws://` defaults to 80 — so one listener
+serves the bundle and upgrades `/ws` on the same port. That is what to run
+behind a network that only allows port 80, and there is no reverse proxy in it.
+
+The client works out which shape it is in at build time and needs no
+configuration either way. `?raid=ws://host:port/ws` overrides it for anything
+else — a raid server on another machine, or a dev client against a deployed one.
+
 `bun run dev` is **dev mode**: it starts in the dev room, accepts dev commands,
 and opens the feel lab's write endpoint. The client learns all of that from the
 server at the handshake and shows the dev panel by itself, so from there you can
@@ -119,7 +138,8 @@ Environment variables on the raid server:
 | `STEEL_DEV=1` | Dev mode. Set by `bun run dev`. Accepts `C_DEV`, starts in the dev room, opens the feel-lab endpoint — each still individually overridable below. |
 | `STEEL_MAP` | Which map to start on. Defaults to `dev_room` in dev mode and `m0_room` otherwise, so `STEEL_MAP=m0_room bun run dev` is a dev server that starts in the greybox. |
 | `STEEL_FEEL_LAB` | The lab's write endpoint. Follows `STEEL_DEV` unless set. |
-| `PORT` | Default 8080. |
+| `PORT` | Default 8080. `PORT=80` for the single-port shape above. |
+| `STEEL_CLIENT_DIST` | Serve a built client from this directory, so one process on one port is the whole game. Unset means the raid server serves only `/ws` and `/health`. |
 | `STEEL_SEED` | Default 1. |
 | `STEEL_PROPS` | Sandbox crates, default 24. |
 | `STEEL_DRONES` | Default **0** — drones get in the way of testing PvP. The dev panel spawns them live, and `STEEL_DRONES=3` restores the old default. |

@@ -25,12 +25,33 @@ import {
   type InputPacket,
   type WeaponOverrides,
 } from "@steel/shared";
+import { join, resolve, sep } from "node:path";
 import { ClientConn } from "./net/client.ts";
 import { PhysicsWorld } from "./physics.ts";
 import { Room } from "./room.ts";
 import { startTickLoop } from "./tick.ts";
 
 const PORT = Number(process.env.PORT ?? 8080);
+
+/**
+ * Directory of a built client bundle to serve alongside the websocket, or null.
+ *
+ * This is what collapses the game to ONE process on ONE port. A websocket is an
+ * HTTP Upgrade on an ordinary HTTP connection, not a second connection needing
+ * a second port, so a listener that serves `index.html` can upgrade `/ws` on
+ * the same port — and `http://host/` with no port is reachable on a network
+ * that only allows 80. `PORT=80 STEEL_CLIENT_DIST=… bun run start`.
+ *
+ * Off unless set, because the raid server's job is the raid: a deployment that
+ * puts the bundle on a CDN wants nothing to do with this, and the plain server
+ * should stay plain.
+ *
+ * Files are read at RUNTIME, by path. Nothing here imports from `client/` and
+ * nothing may — `check:boundaries` enforces it, and a raid server that had to
+ * be rebuilt because a component changed would be the wrong shape entirely.
+ */
+const CLIENT_DIST = process.env.STEEL_CLIENT_DIST ?? null;
+
 const SEED = Number(process.env.STEEL_SEED ?? 1);
 /** Sandbox crates. Set to 0 for a bare room. */
 const PROP_COUNT = Number(process.env.STEEL_PROPS ?? 24);
@@ -103,6 +124,43 @@ const inputScratch: InputPacket = { clientTick: 0, lastServerTick: 0, commands: 
 const devScratch: DevCommand = { cmd: 0, arg: 0 };
 const outWriter = new BinaryWriter(MAX_PACKET_BYTES);
 
+/**
+ * Serve one file out of the built client bundle.
+ *
+ * Falls back to `index.html` so a deep link reaches the app rather than a 404 —
+ * the client owns its own routing. Async because `Bun.file(...).exists()` is,
+ * and returning the promise keeps it off the tick loop's back.
+ */
+async function serveClient(pathname: string): Promise<Response> {
+  const dist = CLIENT_DIST as string;
+  const rel = pathname === "/" ? "/index.html" : pathname;
+  if (rel.includes("\0")) return new Response("no", { status: 400 });
+
+  // Containment is asserted on the RESOLVED path, not on the shape of the
+  // request. `new URL` in the caller already folds `../` out of a pathname, so
+  // a `.includes("..")` check passes everything on a normalised string and
+  // looks like it is doing the work — it is not, and the day something reaches
+  // here without having been through `new URL` it would be the only guard.
+  // Resolving and comparing prefixes does not care how the path was spelled.
+  const root = resolve(dist);
+  const target = resolve(join(root, rel));
+  if (target !== root && !target.startsWith(root + sep)) {
+    return new Response("no", { status: 400 });
+  }
+
+  const file = Bun.file(target);
+  if (await file.exists()) return new Response(file);
+
+  const index = Bun.file(join(dist, "index.html"));
+  if (await index.exists()) return new Response(index);
+
+  return new Response(
+    `STEEL_CLIENT_DIST is set to ${dist} but there is no index.html there. ` +
+      `Run \`bun run build\` first.`,
+    { status: 503 },
+  );
+}
+
 const server = Bun.serve<SocketData>({
   port: PORT,
   fetch(req, srv) {
@@ -125,7 +183,7 @@ const server = Bun.serve<SocketData>({
     }
     if (url.pathname === "/dev/feel") {
       if (!FEEL_LAB) return new Response("feel lab disabled", { status: 404 });
-      // The client dev server is on :3000 and this is on :8080, so the lab's
+      // In dev the client is on :3000 and this is on :8080, so the lab's
       // push is a cross-origin request and the browser preflights it. Wide-open
       // CORS is fine here and nowhere else: the endpoint only exists when
       // STEEL_FEEL_LAB=1, which is never true in a deployed build.
@@ -147,6 +205,7 @@ const server = Bun.serve<SocketData>({
       if (srv.upgrade(req, { data: { clientId } })) return undefined;
       return new Response("upgrade failed", { status: 400 });
     }
+    if (CLIENT_DIST !== null) return serveClient(url.pathname);
     return new Response("steel-shadow raid server", { status: 200 });
   },
   websocket: {

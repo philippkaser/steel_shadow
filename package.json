@@ -9,6 +9,8 @@
     "dev": "bun run --filter '*' dev",
     "dev:raid": "bun run --cwd packages/server-raid dev",
     "dev:client": "bun run --cwd packages/client dev",
+    "build": "bun run --cwd packages/client build",
+    "start": "bun run --cwd packages/server-raid start",
     "test": "bun test",
     "check": "bun run check:types && bun run check:boundaries && bun run check:ids && bun run check:protocol",
     "check:types": "tsc -p packages/shared && tsc -p packages/server-raid && tsc -p packages/client && tsc -p tsconfig.json",

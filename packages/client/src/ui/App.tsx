@@ -4,6 +4,7 @@ import { useEffect, useRef, useState } from "react";
 import { feel } from "../feel/config.ts";
 import { GameClient } from "../game/loop.ts";
 import { gameState } from "../game/state.ts";
+import { raidHttpOrigin, resolveRaidUrl } from "../net/raidUrl.ts";
 import { Scene } from "../render/Scene.tsx";
 import { DevPanel } from "./DevPanel.tsx";
 import { FeelLab } from "./FeelLab.tsx";
@@ -13,9 +14,13 @@ import { LookHud } from "./hud/LookHud.tsx";
 import { NetHud } from "./hud/NetHud.tsx";
 import { LookLab } from "./LookLab.tsx";
 
-const RAID_URL =
-  new URLSearchParams(location.search).get("raid") ??
-  `ws://${location.hostname}:8080/ws`;
+/**
+ * Dev is two processes on two ports; a built bundle is one process on one port
+ * and therefore same-origin. `net/raidUrl.ts` carries the reasoning and the
+ * tests. `process.env.NODE_ENV` is inlined by the bundler, so this is a
+ * compile-time branch and not a runtime guess.
+ */
+const RAID_URL = resolveRaidUrl(location, process.env.NODE_ENV !== "production");
 
 /** Dev-only outgoing input loss, so packet loss is a routine case, not a surprise. */
 const INPUT_LOSS = Number(new URLSearchParams(location.search).get("loss") ?? "0.02");
@@ -77,7 +82,7 @@ const LOOK_HUD_OVERRIDE = ((v) => (v === null ? undefined : v === "1"))(
 );
 
 /** The raid server's HTTP origin, for /health and the feel-lab endpoint. */
-const RAID_HTTP = RAID_URL.replace(/^ws/, "http").replace(/\/ws$/, "");
+const RAID_HTTP = raidHttpOrigin(RAID_URL);
 
 function randomName(): string {
   const saved = localStorage.getItem("steel.name");

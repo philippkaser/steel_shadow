@@ -394,6 +394,8 @@ bun install
 bun run dev          # BOTH, in dev mode → http://localhost:3000
 bun run dev:raid     # raid server alone → ws://localhost:8080/ws  (+ /health)
 bun run dev:client   # client alone      → http://localhost:3000
+bun run build        # bundle the client → packages/client/dist
+bun run start        # the built game, ONE process, one port (see below)
 bun test             # unit + integration + end-to-end
 bun run check        # types, module boundaries, config ids, bandwidth budget
 bun run ids:sync     # append ids for new config files
@@ -408,7 +410,32 @@ restarting anything. `bun run --cwd packages/server-raid start` is the plain
 server: `m0_room`, no dev, no lab. Dev mode is **opt-in, never "on unless
 production"** — a deployment that forgets an env var has to fail closed.
 
-Raid server env: `PORT`, `STEEL_SEED`, `STEEL_PROPS` (sandbox crate count,
+**The game runs on one port, and a websocket does not need a second one.** A
+websocket is an HTTP Upgrade on an ordinary HTTP connection — `ws://` defaults
+to port 80 and `wss://` to 443 — so a listener serving `index.html` can upgrade
+`/ws` on the same port. `bun run build` produces `packages/client/dist`, and the
+raid server serves it when `STEEL_CLIENT_DIST` points at it:
+
+```bash
+bun run build
+PORT=80 STEEL_CLIENT_DIST=packages/client/dist bun run start   # http://host/
+```
+
+That is the shape to deploy behind a network that only allows port 80. **No
+reverse proxy is involved**, so none of nginx's websocket traps apply — no
+`proxy_buffering`, no `Upgrade` header forwarding, no `proxy_read_timeout`
+killing an idle socket. The raid server reads `dist` at runtime by path and
+never imports from `client/`; `check:boundaries` enforces that.
+
+**Dev stays two processes on two ports**, because one port cannot carry two and
+the client dev server owns the bundler and HMR. The client knows which shape it
+is in from `process.env.NODE_ENV`, which the bundler inlines — dev names
+`:8080`, a built bundle is same-origin. Neither is a runtime guess and
+`?raid=ws://…` overrides both. `client/src/net/raidUrl.ts`.
+
+Raid server env: `PORT`, `STEEL_CLIENT_DIST` (serve a built client from this
+directory; unset means the raid server serves only `/ws` and `/health`),
+`STEEL_SEED`, `STEEL_PROPS` (sandbox crate count,
 default 24), `STEEL_DRONES` (default 0 — see the M2 polish notes), `STEEL_SNAPSHOT_LOSS` (default 0.02
 outside production), `STEEL_DEV=1` (dev mode), `STEEL_MAP` (defaults to
 `dev_room` in dev mode and `m0_room` otherwise), `STEEL_FEEL_LAB` (follows
