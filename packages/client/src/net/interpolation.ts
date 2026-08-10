@@ -48,6 +48,15 @@ export interface RemoteRenderState {
   name: string;
   archetype: number;
   /**
+   * Spawn-time config id: which weapon, enemy, throwable or PROP KIND this is.
+   *
+   * Carried through interpolation because it is spawn data and never changes,
+   * and because the renderer needs it to answer "which mesh": a barrel and a
+   * crate are the same archetype and the same body, and this byte is the whole
+   * of the difference. It was replicated and discarded until throwables landed.
+   */
+  configId: number;
+  /**
    * Velocity of the two samples being interpolated between, m/s.
    *
    * NOT replicated — see the M0 deviation in CLAUDE.md, where sending velocity
@@ -202,6 +211,7 @@ export class Interpolator {
           team: 0,
           name: "",
           archetype: 0,
+          configId: 0,
           vx: 0,
           vy: 0,
           vz: 0,
@@ -233,6 +243,10 @@ export class Interpolator {
       out.team = sb.team;
       out.name = sb.name;
       out.archetype = sb.archetype !== 0 ? sb.archetype : sa.archetype;
+      // Spawn data, so the newest non-zero wins for the same reason the
+      // archetype does — a delta record that did not carry the spawn fields
+      // leaves them at zero, and zero is a legal config id for "a crate".
+      out.configId = sb.configId !== 0 ? sb.configId : sa.configId;
       if (sa.qOri !== 0 || sb.qOri !== 0) {
         dequantizeQuat(sa.qOri, qa);
         dequantizeQuat(sb.qOri, qb);

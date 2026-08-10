@@ -13,8 +13,10 @@
  */
 
 import { TICK_HZ } from "../sim/constants.ts";
+import { makeExplosionSpec, type ExplosionSpec } from "../sim/explosion.ts";
+import type { ProjectileMaterial } from "../sim/projectile.ts";
 import { hitboxByName, type HitboxConfig } from "../sim/hitbox.ts";
-import { RAW_ENEMIES, RAW_WEAPONS } from "./index.generated.ts";
+import { RAW_ENEMIES, RAW_THROWABLES, RAW_WEAPONS } from "./index.generated.ts";
 import { idOf } from "./registry.ts";
 
 const DEG_TO_RAD = 0.017453292519943295;
@@ -680,6 +682,197 @@ export function parseWeaponConfig(key: string, raw: unknown): WeaponConfig {
   };
 }
 
+// ---------------------------------------------------------------------------
+// Throwables
+// ---------------------------------------------------------------------------
+
+/**
+ * What a thrown device DOES when its fuse runs out.
+ *
+ * The same shape of promise §8 makes about weapons, one level up: a new
+ * throwable is a JSON file, and a genuinely new BEHAVIOUR costs one value here
+ * and one branch in `server-raid/src/throwables.ts`. Four kinds shipped
+ * together precisely so that promise was tested by more than one example —
+ * `Explosive` is the base case, `Smoke` is the one that does no damage at all,
+ * `Swarm` spawns children, and `LaserMine` waits indefinitely for someone else
+ * to decide when it goes off.
+ */
+export const ThrowableKind = {
+  Explosive: 0,
+  Swarm: 1,
+  LaserMine: 2,
+  Smoke: 3,
+} as const;
+export type ThrowableKind = (typeof ThrowableKind)[keyof typeof ThrowableKind];
+
+/** The seekers a `Swarm` fans out on impact. */
+export interface SwarmConfig {
+  readonly count: number;
+  /** Speed each seeker leaves the burst at, m/s. */
+  readonly fanSpeed: number;
+  readonly lifeTicks: number;
+  /** How close a target must come before a seeker starts hunting it. */
+  readonly acquireRadiusM: number;
+  readonly chaseSpeed: number;
+  /** Radians per second of steering authority. See `steerTowards`. */
+  readonly turnPerSec: number;
+  /** How close it gets before going off. */
+  readonly detonateRadiusM: number;
+  /** Ticks after landing before a seeker can hurt anyone, including its owner. */
+  readonly armTicks: number;
+}
+
+/** The tripwire a `LaserMine` puts up once it has stuck to something. */
+export interface MineConfig {
+  /** Ticks between landing and going live. The window to shoot it in. */
+  readonly armTicks: number;
+  readonly beamRangeM: number;
+  /** How close to the beam a body has to be to break it, metres. */
+  readonly beamRadiusM: number;
+  /** How long it sits there. A mine that outlives the raid is a mine forever. */
+  readonly lifeTicks: number;
+}
+
+/** The cloud a `Smoke` grows. */
+export interface SmokeConfig {
+  readonly radiusM: number;
+  readonly growTicks: number;
+  readonly lifeTicks: number;
+}
+
+export interface ThrowableConfig {
+  readonly id: number;
+  readonly key: string;
+  readonly name: string;
+  readonly role: string;
+  readonly kind: ThrowableKind;
+  /** How many a player spawns with. */
+  readonly carried: number;
+  /**
+   * Ticks from leaving the hand to going off. 0 means "never on its own" — the
+   * mine, which waits for someone to walk into it.
+   */
+  readonly fuseTicks: number;
+  readonly throwSpeed: number;
+  /** Fraction of the throw speed added straight up, so a throw arcs. */
+  readonly throwUpBias: number;
+  /**
+   * Whether holding the button runs the fuse down in the hand.
+   *
+   * Only the frag. Cooking is a risk/reward decision that needs a fuse long
+   * enough to be worth shortening, and it is actively wrong on the other three:
+   * a cooked smoke is a smoke that goes off in your face for no benefit.
+   */
+  readonly cookable: boolean;
+  readonly body: ProjectileMaterial;
+  readonly explosion: ExplosionSpec;
+  readonly swarm: SwarmConfig;
+  readonly mine: MineConfig;
+  readonly smoke: SmokeConfig;
+  readonly assets: Readonly<Record<string, string>>;
+  readonly audio: Readonly<Record<string, string>>;
+}
+
+function parseThrowableKind(key: string, v: unknown): ThrowableKind {
+  const s = str(key, v, "kind");
+  if (s === "explosive") return ThrowableKind.Explosive;
+  if (s === "swarm") return ThrowableKind.Swarm;
+  if (s === "laser_mine") return ThrowableKind.LaserMine;
+  if (s === "smoke") return ThrowableKind.Smoke;
+  return fail(key, `unknown kind "${s}" — adding one is a sim change, see architecture §28`);
+}
+
+/**
+ * Blocks that belong to one kind, refused on the others.
+ *
+ * Refused rather than ignored, exactly as `parseBurst` is: a `swarm` block on a
+ * smoke grenade is somebody expecting a behaviour they are not going to get,
+ * and a config that silently does nothing is the failure this file exists to
+ * prevent.
+ */
+function requireBlock(
+  key: string,
+  raw: unknown,
+  path: string,
+  kind: ThrowableKind,
+  wanted: ThrowableKind,
+): Record<string, unknown> | null {
+  if (kind !== wanted) {
+    if (raw !== undefined) fail(key, `a "${path}" block belongs to a different kind`);
+    return null;
+  }
+  return obj(key, raw, path);
+}
+
+export function parseThrowableConfig(key: string, raw: unknown): ThrowableConfig {
+  const t = obj(key, raw, "root");
+  const kind = parseThrowableKind(key, t.kind);
+  const body = obj(key, t.body, "body");
+  const boom = obj(key, t.explosion, "explosion");
+
+  const sw = requireBlock(key, t.swarm, "swarm", kind, ThrowableKind.Swarm);
+  const mine = requireBlock(key, t.mine, "mine", kind, ThrowableKind.LaserMine);
+  const smoke = requireBlock(key, t.smoke, "smoke", kind, ThrowableKind.Smoke);
+
+  const lethal = num(key, boom.lethalRadiusM, "explosion.lethalRadiusM", 0, 64);
+  const radius = num(key, boom.radiusM, "explosion.radiusM", 0, 64);
+  if (radius < lethal) fail(key, "explosion.radiusM must be at least lethalRadiusM");
+
+  return {
+    id: idOf("throwable", key),
+    key,
+    name: str(key, t.name, "name"),
+    role: str(key, t.role, "role"),
+    kind,
+    carried: num(key, t.carried, "carried", 0, 255),
+    // A u8 on the wire in the local block, like everything else that counts
+    // down there.
+    fuseTicks: num(key, t.fuseTicks, "fuseTicks", 0, 255),
+    throwSpeed: num(key, t.throwSpeed, "throwSpeed", 0, 100),
+    throwUpBias: num(key, t.throwUpBias, "throwUpBias", 0, 2),
+    cookable: t.cookable === true,
+    body: {
+      radius: num(key, body.radius, "body.radius", 0.01, 2),
+      gravity: num(key, body.gravity, "body.gravity", 0, 100),
+      restitution: num(key, body.restitution, "body.restitution", 0, 1),
+      friction: num(key, body.friction, "body.friction", 0, 1),
+      dragPerSec: num(key, body.dragPerSec, "body.dragPerSec", 0, 20),
+      restSpeed: num(key, body.restSpeed, "body.restSpeed", 0, 20),
+    },
+    explosion: makeExplosionSpec(
+      num(key, boom.damage, "explosion.damage", 0, 1000),
+      lethal,
+      radius,
+      num(key, boom.impulseNs, "explosion.impulseNs", 0, 5000),
+      num(key, boom.trauma, "explosion.trauma", 0, 1),
+    ),
+    swarm: {
+      count: sw === null ? 0 : num(key, sw.count, "swarm.count", 1, 24),
+      fanSpeed: sw === null ? 0 : num(key, sw.fanSpeed, "swarm.fanSpeed", 0, 50),
+      lifeTicks: sw === null ? 0 : num(key, sw.lifeTicks, "swarm.lifeTicks", 1, 65535),
+      acquireRadiusM: sw === null ? 0 : num(key, sw.acquireRadiusM, "swarm.acquireRadiusM", 0, 64),
+      chaseSpeed: sw === null ? 0 : num(key, sw.chaseSpeed, "swarm.chaseSpeed", 0, 50),
+      turnPerSec: sw === null ? 0 : num(key, sw.turnPerSec, "swarm.turnPerSec", 0, 50),
+      detonateRadiusM:
+        sw === null ? 0 : num(key, sw.detonateRadiusM, "swarm.detonateRadiusM", 0, 16),
+      armTicks: sw === null ? 0 : num(key, sw.armTicks, "swarm.armTicks", 0, 255),
+    },
+    mine: {
+      armTicks: mine === null ? 0 : num(key, mine.armTicks, "mine.armTicks", 0, 255),
+      beamRangeM: mine === null ? 0 : num(key, mine.beamRangeM, "mine.beamRangeM", 0, 128),
+      beamRadiusM: mine === null ? 0 : num(key, mine.beamRadiusM, "mine.beamRadiusM", 0, 8),
+      lifeTicks: mine === null ? 0 : num(key, mine.lifeTicks, "mine.lifeTicks", 1, 65535),
+    },
+    smoke: {
+      radiusM: smoke === null ? 0 : num(key, smoke.radiusM, "smoke.radiusM", 0, 64),
+      growTicks: smoke === null ? 0 : num(key, smoke.growTicks, "smoke.growTicks", 1, 65535),
+      lifeTicks: smoke === null ? 0 : num(key, smoke.lifeTicks, "smoke.lifeTicks", 1, 65535),
+    },
+    assets: strMap(key, t.assets, "assets"),
+    audio: strMap(key, t.audio, "audio"),
+  };
+}
+
 function parseEnemy(key: string, raw: unknown): EnemyConfig {
   const e = obj(key, raw, "root");
   const speed = obj(key, e.speed, "speed");
@@ -765,9 +958,22 @@ function build<T extends { id: number; key: string }>(
 
 const weapons = build(RAW_WEAPONS, parseWeaponConfig);
 const enemies = build(RAW_ENEMIES, parseEnemy);
+const throwables = build(RAW_THROWABLES, parseThrowableConfig);
 
 export const ALL_WEAPONS: readonly WeaponConfig[] = weapons.all;
 export const ALL_ENEMIES: readonly EnemyConfig[] = enemies.all;
+export const ALL_THROWABLES: readonly ThrowableConfig[] = throwables.all;
+
+export function throwableByKey(key: string): ThrowableConfig {
+  const cfg = throwables.byKey.get(key);
+  if (cfg === undefined) throw new Error(`no throwable config "${key}"`);
+  return cfg;
+}
+
+/** Undefined rather than a throw: the id came off the wire and may be garbage. */
+export function throwableById(id: number): ThrowableConfig | undefined {
+  return throwables.byId.get(id);
+}
 
 export function weaponByKey(key: string): WeaponConfig {
   const cfg = weapons.byKey.get(key);
@@ -809,6 +1015,20 @@ export const M1_DRONE = enemyByKey("sentry_drone");
  * only thing that has to stop being a constant.
  */
 export const DEFAULT_LOADOUT: readonly [string, string] = ["kr7", "vk9"];
+
+/**
+ * The throwables a player carries, in belt order, and how many slots there are.
+ *
+ * A fixed ORDER rather than a set, because `BUTTON.ThrowCycle` steps through it
+ * and the step has to be the same on the server and in the HUD. Four is the
+ * wire's limit as well as the belt's — the local block spends one byte per slot
+ * on the count, every tick, for every client.
+ */
+export const THROWABLE_BELT: readonly string[] = ["frag", "swarm", "lasermine", "smoke"];
+export const MAX_THROWABLE_SLOTS = 4;
+
+/** The belt as configs, resolved once. Index is the slot the wire carries. */
+export const THROWABLE_SLOTS: readonly ThrowableConfig[] = THROWABLE_BELT.map(throwableByKey);
 
 /** Every weapon that may be carried in a given slot. Drives the dev picker. */
 export function weaponsForSlot(kind: WeaponSlotKind): readonly WeaponConfig[] {

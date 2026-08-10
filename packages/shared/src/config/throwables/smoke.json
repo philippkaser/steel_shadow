@@ -1,0 +1,32 @@
+{
+  "name": "VL-9 CURTAIN",
+  "role": "SMOKE · leave without being seen",
+  "kind": "smoke",
+  "carried": 2,
+  "fuseTicks": 30,
+  "throwSpeed": 16,
+  "throwUpBias": 0.14,
+  "cookable": false,
+  "body": {
+    "radius": 0.09,
+    "gravity": 22,
+    "restitution": 0.25,
+    "friction": 0.45,
+    "dragPerSec": 0.2,
+    "restSpeed": 0.7
+  },
+  "explosion": {
+    "damage": 1,
+    "lethalRadiusM": 0.1,
+    "radiusM": 0.2,
+    "impulseNs": 0,
+    "trauma": 0.1
+  },
+  "smoke": {
+    "radiusM": 4.2,
+    "growTicks": 24,
+    "lifeTicks": 480
+  },
+  "assets": { "world": "grenade.glb" },
+  "audio": { "bounce": "smoke_bounce", "detonate": "smoke_pop" }
+}

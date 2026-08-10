@@ -399,6 +399,11 @@ const RING_SIZE = 64;
 /**
  * An expanding ring — a shockwave, and a charge closing in.
  *
+ * NOT CURRENTLY DRAWN. Both meshes that used it refused to rasterise (§28.5)
+ * and were removed rather than shipped invisible. Kept because the texture is
+ * right and the effect is worth having the day somebody works out why: a
+ * shockwave is the only part of an explosion that says how BIG it was.
+ *
  * One texture for two effects that are the same shape run in opposite
  * directions: an explosion's front widens and thins, and an amp's intake
  * narrows and brightens. Both want a thin bright annulus with nothing inside it

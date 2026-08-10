@@ -667,6 +667,76 @@ export function FeelLab({ raidHttpUrl }: FeelLabProps) {
       { collapsed: true },
     ),
 
+    /**
+     * Explosions and smoke.
+     *
+     * Expressed PER METRE of blast radius wherever it makes sense, so a 2.8 m
+     * seeker and a 7.5 m barrel are one effect at two sizes rather than two
+     * effects that happen to resemble each other. `blastFrontSpeed` is the one
+     * that carries that: the front takes radius ÷ speed to arrive, so a wider
+     * blast takes longer without anyone writing the duration down twice.
+     */
+    "explosions / smoke": folder(
+      {
+        blastTrauma: slider(feel.view.blastTrauma, 0, 2, 0.05, (v) => {
+          feel.view.blastTrauma = v;
+        }),
+        blastShakeReach: slider(feel.view.blastShakeReach, 0.5, 4, 0.1, (v) => {
+          feel.view.blastShakeReach = v;
+        }),
+        blastFrontSpeed: slider(feel.view.blastFrontSpeed, 4, 120, 1, (v) => {
+          feel.view.blastFrontSpeed = v;
+        }),
+        blastFrontWidth: slider(feel.view.blastFrontWidth, 0.05, 1, 0.01, (v) => {
+          feel.view.blastFrontWidth = v;
+        }),
+        blastFrontOpacity: slider(feel.view.blastFrontOpacity, 0, 1, 0.01, (v) => {
+          feel.view.blastFrontOpacity = v;
+        }),
+        blastFlashPerMetre: slider(feel.view.blastFlashPerMetre, 0.1, 3, 0.05, (v) => {
+          feel.view.blastFlashPerMetre = v;
+        }),
+        blastDebrisPerMetre: slider(feel.view.blastDebrisPerMetre, 0, 20, 1, (v) => {
+          feel.view.blastDebrisPerMetre = v;
+        }),
+        blastDebrisSpeed: slider(feel.view.blastDebrisSpeed, 1, 60, 1, (v) => {
+          feel.view.blastDebrisSpeed = v;
+        }),
+        blastDebrisSeconds: slider(feel.view.blastDebrisSeconds, 0.1, 3, 0.05, (v) => {
+          feel.view.blastDebrisSeconds = v;
+        }),
+        blastSmokePerMetre: slider(feel.view.blastSmokePerMetre, 0.1, 4, 0.05, (v) => {
+          feel.view.blastSmokePerMetre = v;
+        }),
+        blastSmokeSeconds: slider(feel.view.blastSmokeSeconds, 0.2, 8, 0.1, (v) => {
+          feel.view.blastSmokeSeconds = v;
+        }),
+        /* The smoke grenade. A cloud is drawn out of the DUST pool, so its
+           density is an emission RATE times a puff LIFETIME rather than a
+           count — which also means it thickens as it fills and thins as it
+           dies without either phase being written down. */
+        smokeSeconds: slider(feel.view.smokeSeconds, 2, 40, 0.5, (v) => {
+          feel.view.smokeSeconds = v;
+        }),
+        smokePuffHz: slider(feel.view.smokePuffHz, 1, 80, 1, (v) => {
+          feel.view.smokePuffHz = v;
+        }),
+        smokePuffSeconds: slider(feel.view.smokePuffSeconds, 0.2, 8, 0.1, (v) => {
+          feel.view.smokePuffSeconds = v;
+        }),
+        smokePuffFrac: slider(feel.view.smokePuffFrac, 0.1, 2, 0.02, (v) => {
+          feel.view.smokePuffFrac = v;
+        }),
+        smokeGrowSeconds: slider(feel.view.smokeGrowSeconds, 0.1, 4, 0.05, (v) => {
+          feel.view.smokeGrowSeconds = v;
+        }),
+        smokeRiseMps: slider(feel.view.smokeRiseMps, 0, 1, 0.01, (v) => {
+          feel.view.smokeRiseMps = v;
+        }),
+      },
+      { collapsed: true },
+    ),
+
     feedback: folder(
       {
         hitmarkerSeconds: slider(feel.view.hitmarkerSeconds, 0.02, 1, 0.01, (v) => {

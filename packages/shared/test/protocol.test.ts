@@ -105,7 +105,7 @@ describe("C_HELLO / S_WELCOME", () => {
 });
 
 describe("C_INPUT", () => {
-  test("is 35 bytes with the documented redundancy, and round trips", () => {
+  test("is 41 bytes with the documented redundancy, and round trips", () => {
     const packet: InputPacket = {
       clientTick: 900,
       lastServerTick: 880,
@@ -118,10 +118,13 @@ describe("C_INPUT", () => {
     const w = writer();
     writeInput(w, packet);
     // architecture.md §5.2 sized this at 8-byte header + 3 × 8-byte commands.
-    // M1 added the sub-tick fire stamp, so a command is 9 bytes and the packet
-    // is 35 B — still an order of magnitude under the upstream budget.
+    // M1 added the sub-tick fire stamp (9 B), and throwables widened the button
+    // field from u16 to u32 because bits 14 and 15 were the last two free ones
+    // (11 B). 41 B at 30 Hz is 1.2 KB/s upstream — still an order of magnitude
+    // under the upstream budget, and the alternative was shipping a field with
+    // no room in it and paying the bump for the next thing instead.
     expect(w.length).toBe(8 + 3 * WIRE_COMMAND_BYTES);
-    expect(w.length).toBe(35);
+    expect(w.length).toBe(41);
 
     const r = new BinaryReader(w.slice());
     expect(r.u8()).toBe(MsgId.C_INPUT);
@@ -184,7 +187,11 @@ describe("S_SNAPSHOT", () => {
     // adding a field, because the block goes out once per snapshot per client.
     // Eleven bytes is 330 B/s per client, against a 30 KB/s budget; the price
     // is in `bun run check:protocol` and it is paid knowingly.
-    expect(LOCAL_BLOCK_BYTES).toBe(43);
+    // 43 → 49: the throwable belt (a selected slot, four counts) and the cook
+    // timer. Six bytes is 180 B/s per client against 30 KB/s, and the belt has
+    // to be here rather than in an event because a count repaired only by an
+    // event is a count that is wrong forever when one is missed.
+    expect(LOCAL_BLOCK_BYTES).toBe(49);
   });
 
   test("entityRecordBytes agrees with what writeEntityRecord actually writes", () => {

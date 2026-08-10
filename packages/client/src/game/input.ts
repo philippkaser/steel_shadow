@@ -122,6 +122,16 @@ export class InputSampler {
   private wheelSwap = false;
   private tapSlot1 = false;
   private tapSlot2 = false;
+  /**
+   * `V` cycles the throwable belt. LATCHED, for the same reason the weapon
+   * selects are — one press is one step through the belt however briefly the
+   * key was held.
+   *
+   * The THROW is deliberately not latched: `G` is a level, because holding it
+   * is what cooks a frag and the server needs to see the hold as a hold. It
+   * still throws on the release edge, which the server derives.
+   */
+  private tapThrowCycle = false;
 
   constructor(private readonly canvasProvider: () => HTMLElement | null) {}
 
@@ -190,6 +200,7 @@ export class InputSampler {
       if (e.code === "Digit1") this.tapSlot1 = true;
       else if (e.code === "Digit2") this.tapSlot2 = true;
       else if (e.code === "KeyX") this.wheelSwap = true;
+      else if (e.code === "KeyV") this.tapThrowCycle = true;
     }
     this.down.add(e.code);
     if (shouldSwallowKey(e.code, this.pointerLocked)) e.preventDefault();
@@ -336,11 +347,18 @@ export class InputSampler {
     if (this.tapSlot1) buttons |= 1 << BUTTON.Slot1;
     if (this.tapSlot2) buttons |= 1 << BUTTON.Slot2;
     if (this.wheelSwap) buttons |= 1 << BUTTON.Swap;
+    // `G` throws, `V` cycles the belt. `G` is a LEVEL: holding it cooks a frag,
+    // and the server throws on the release — so the client must report the hold
+    // rather than an edge, or a cooked grenade would leave the hand on the
+    // press and cooking would not exist.
+    if (this.down.has("KeyG")) buttons |= 1 << BUTTON.Throw;
+    if (this.tapThrowCycle) buttons |= 1 << BUTTON.ThrowCycle;
     // Consumed by the command that carries them, so one press is one selection
     // however short it was. See the field comment.
     this.tapSlot1 = false;
     this.tapSlot2 = false;
     this.wheelSwap = false;
+    this.tapThrowCycle = false;
 
     let subtick = 0;
     if (this.firePressedAtMs >= 0) {

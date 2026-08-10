@@ -12,7 +12,7 @@ on its own camera layer, bloom that can only see accents, ordered dither, grain
 and a NEAREST upscale. No TAA. The palette is data with the contrast tables
 asserted, `tools/measure_reference.py` makes art-direction §10's method
 runnable, and the colour budget is **counted** — live in the look HUD and
-offline by driving a real browser through the dev room. 610 tests.
+offline by driving a real browser through the dev room. 636 tests.
 
 **M2 is not finished** for the same shape of reason M1 was not: art-direction
 §11 asks for "one image that would be accepted as the target frame" and there
@@ -50,6 +50,17 @@ near. And the discharge beam applied its catch flare to the COLUMN, which put a
 4.3 m quad 60 cm from the shooter's eye — the "seam" was that quad intersecting
 the floor. `?hud=0` also turned out to be hiding the console from the frame
 check, which had therefore been measuring six copies of the spawn view.
+
+**§28 adds throwables and explosive barrels.** Four kinds — a frag you can
+cook, a swarm that fans into seekers, a laser mine that waits for somebody to
+cross its beam, and a smoke canister — plus barrels that chain. `G` throws, `V`
+cycles the belt. The bet §8 made held again: four kinds cost four
+`ThrowableKind` values and four cases, and the flight, the fuse, the arming
+window, the replication and the blast are shared. **One thing is broken and is
+in the tree: three instanced meshes added for the shockwave ring, the intake
+ring and the smoke cloud never rasterised**, with every piece of state verified
+correct in a real browser. Two were removed; the smoke was rerouted through the
+dust pool and is still not visible. §28.5 records everything that was ruled out.
 
 Read `README.md` for how to run it.
 
@@ -341,6 +352,19 @@ These are the ones that get violated by accident. Several should be CI checks
   viewmodel muzzle to the crosshair. No roll helps, because the cross-section is
   the same however it is rolled. Narrow the column as the view aligns and let
   the emitter flare take over; a beam pointed at you is a dot, not a curtain.
+- **Blast damage takes a DISTANCE, never two points.** A function given two
+  points looks complete without the line-of-sight raycast, and blast through
+  walls is invisible in a damage log. `explosionDamage` cannot do the cast, so
+  the caller cannot forget it. Falloff is SQUARED, so backing off works.
+- **Nobody predicts a grenade.** Same argument as a crate: a thrown device stops
+  being a function of the local command stream the tick it leaves the hand. The
+  belt is server-owned and rides in the local block every tick, because a player
+  who throws while standing still never diverges in position and a count that
+  travelled only with a correction would never arrive.
+- **A projectile BOUNCES; the movement solver slides.** `moveAndSlide` removes
+  the into-surface component and keeps the rest, which is right for a person
+  walking into a wall and wrong for a grenade — one that slid down walls has no
+  arc, and the arc is the skill. `sim/projectile.ts` is the other one.
 - **A particle emitter is a CLOCK with the remainder carried,** never a
   per-frame probability and never a hook on packet arrival. A probability throws
   half as many particles at 30 fps as at 60 — the same bug as `x -= x*rate*dt`,
@@ -522,7 +546,25 @@ are in `shared/src/config/weapons/`; what they are FOR is here.
 | **VK-9** | secondary | 220 RPM, 50 dmg. A tank shell in a pistol frame. The M1 reference gun, now in the hand it always belonged in. |
 
 Controls: `1`/`2` select a slot, `X` and the mouse wheel swap to the other one,
-`F` takes a weapon off a rack.
+`F` takes a weapon off a rack. `G` throws the selected throwable — HOLD it to
+cook a frag — and `V` cycles the belt.
+
+### The throwables, and what each is for
+
+`shared/src/config/throwables/`. A player carries all four; the counts are
+server-owned and arrive in the local block, because nothing about a thrown
+device is predicted.
+
+| | what it is |
+|---|---|
+| **M-4 SPLIT** | frag · 120 damage inside 2.2 m, nothing past 6.5 m, 1.5 s fuse. The only one that COOKS: hold `G` and the fuse runs down in your hand, including all the way to zero. |
+| **HK-2 SWARM** | six seekers that fan out on impact, sit until somebody comes within 7 m, then chase at a finite turn rate and go off at 1.1 m. The grenade itself never explodes. |
+| **TW-1 PICKET** | a mine that sticks where it lands, arms after 0.8 s, and shines a tripwire along the surface normal — up off a floor, across a room off a wall. It trips for its owner too; a trap you can stand behind is cover. |
+| **VL-9 CURTAIN** | smoke. No damage worth the name; the cloud is the event. |
+
+Explosive barrels are physics props with health that explode when destroyed, and
+they chain — not as a feature, but because a blast damages props and a barrel at
+zero health is a blast.
 Each weapon's `raiseTicks` is how long it takes to come up — 0.2 s for the
 sidearm, 0.6 s for the railgun — and that cost is the whole of what makes
 "switch to the sidearm" a real answer to a dry magazine.

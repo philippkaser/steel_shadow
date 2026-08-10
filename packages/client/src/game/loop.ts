@@ -30,6 +30,9 @@ import {
   PROP,
   PROP_STATE,
   RELOAD_PHASE,
+  THROWABLE_STATE,
+  ThrowableKind,
+  throwableById,
   SLOT_COUNT,
   STATE,
   activeConfig,
@@ -50,6 +53,7 @@ import {
   weaponById,
   readDamageTaken,
   readHitConfirm,
+  readExplosion,
   readImpact,
   readShotFired,
   type BinaryReader,
@@ -116,6 +120,7 @@ const shotFiredEvent = {
 const impactEvent = { x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, material: 0, flags: 0 };
 /** Reused by `spawnImpact`; `Effects.impact` copies out of it immediately. */
 const decalPlacement = createDecalPlacement();
+const explosionEvent = { x: 0, y: 0, z: 0, radiusM: 0, kind: 0 };
 const hitConfirmEvent = { victim: 0, damage: 0, zone: 0, flags: 0 };
 const damageTakenEvent = { attacker: 0, damage: 0, dirYaw: 0 };
 
@@ -670,6 +675,27 @@ export class GameClient {
         return;
       }
 
+      case EventId.EXPLOSION: {
+        readExplosion(reader, explosionEvent);
+        const e = explosionEvent;
+        effects.explosion(e.x, e.y, e.z, e.radiusM, e.kind);
+        // Trauma by distance, so a blast across the room is a thump and one at
+        // your feet is violent. Derived here rather than sent, because the
+        // server has no idea where the camera is and the falloff is a pure
+        // function of two positions both sides already have.
+        const local = gameState.local;
+        const dx = e.x - local.x;
+        const dy = e.y - (local.y + local.eye);
+        const dz = e.z - local.z;
+        const d = Math.hypot(dx, dy, dz);
+        // The same squared falloff `explosionDamage` uses, so what you FEEL and
+        // what you TOOK agree — a blast that shook the screen without hurting
+        // reads as a bug, and one that hurt without shaking reads as a cheat.
+        const t = Math.max(0, 1 - d / Math.max(0.1, e.radiusM * feel.view.blastShakeReach));
+        if (t > 0) this.shake.add(feel.view.blastTrauma * t * t);
+        return;
+      }
+
       case EventId.HIT_CONFIRM: {
         // Shooter only. This is the one piece of combat feedback that CANNOT be
         // predicted, because only the server knows where the victim was when
@@ -747,6 +773,14 @@ export class GameClient {
       local.lastAttackerName = "";
     }
     local.health = block.health;
+    // The belt is SERVER-OWNED, so it arrives here with the rest of the
+    // authoritative state rather than from the predicted character — nothing
+    // about a thrown device is predicted, so there is nothing local to prefer.
+    local.throwSelected = block.throwSelected;
+    for (let i = 0; i < local.throwCounts.length; i++) {
+      local.throwCounts[i] = block.throwCounts[i] ?? 0;
+    }
+    local.cookTicks = block.cookTicks;
     // Ammo comes from the PREDICTED loadout rather than straight off the block,
     // for the same reason the reload bar does: the block is the state at the
     // acked tick and the player has fired since. Reading it here would make the
@@ -760,6 +794,41 @@ export class GameClient {
     gameState.net.serverTick = decoded.header.serverTick;
     gameState.net.ackedClientTick = decoded.header.ackedClientTick;
     this.statsSnapshots++;
+  }
+
+  /**
+   * A live mine's tripwire, refreshed every frame it is armed.
+   *
+   * Reuses the DISCHARGE BEAM pool, keyed on the mine's entity id. That is not
+   * a shortcut — a mine's beam and the ARC-90's are the same object: a column
+   * of the same accent from an emitter to whatever stops it, refreshed rather
+   * than spawned, with a contact glow where it lands. `Beam` is keyed on a
+   * "shooter" precisely so anything can own one.
+   *
+   * The DIRECTION comes from the mine's replicated orientation — its local +Y
+   * is the surface it stuck to (`alignYTo` on the server) — so no field was
+   * added to carry it. The LENGTH is raycast locally against the same geometry
+   * the server used, which is safe because static geometry does not move and
+   * both sides therefore get the same answer.
+   */
+  private updateMineBeams(): void {
+    for (const r of gameState.remotes.values()) {
+      if (r.archetype !== ARCHETYPE.Throwable) continue;
+      const cfg = throwableById(r.configId);
+      if (cfg === undefined || cfg.kind !== ThrowableKind.LaserMine) continue;
+      if ((r.stateFlags & THROWABLE_STATE.Armed) === 0) {
+        effects.endBeam(r.eid);
+        continue;
+      }
+      // Rotate +Y by the mine's orientation. Written out rather than through
+      // three.js because this file may not import an engine.
+      const { ox, oy, oz, ow } = r;
+      const dx = 2 * (ox * oy + ow * oz);
+      const dy = 1 - 2 * (ox * ox + oz * oz);
+      const dz = 2 * (oy * oz - ow * ox);
+      const t = raycastWorld(this.collision, r.x, r.y, r.z, dx, dy, dz, cfg.mine.beamRangeM);
+      effects.beam(r.eid, r.x, r.y, r.z, dx, dy, dz, t >= 0 ? t : cfg.mine.beamRangeM);
+    }
   }
 
   private rebuildPropBounds(absolute: ReadonlyMap<number, EntitySnapshot>): void {
@@ -829,6 +898,10 @@ export class GameClient {
 
     this.shake.update(dt);
     this.input.applyRecoil(this.cameraKick.deltaPitch, this.cameraKick.deltaYaw);
+    // BEFORE `effects.update`, which is what expires an unrefreshed beam. A
+    // mine's tripwire is a level, so it has to be restated every frame for the
+    // same reason the ARC-90's is.
+    this.updateMineBeams();
     effects.update(dt);
 
     // --- fixed-step simulation -------------------------------------------

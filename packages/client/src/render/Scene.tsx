@@ -50,8 +50,11 @@ import {
   MAX_PICKUPS,
   MAX_PROPS,
   MAX_REMOTES,
+  MAX_SEEKERS,
   MAX_TARGETS,
+  MAX_THROWABLES,
   PROP_HALF,
+  THROWABLE_HALF,
   useGameFrame,
 } from "./useGameFrame.ts";
 
@@ -73,6 +76,9 @@ function RemotesAndProps() {
   const healthPickups = useRef<InstancedMesh>(null);
   const viewmodel = useRef<Group>(null);
   const muzzleLight = useRef<PointLight>(null);
+  const throwables = useRef<InstancedMesh>(null);
+  const seekers = useRef<InstancedMesh>(null);
+  const barrels = useRef<InstancedMesh>(null);
   useGameFrame(
     capsules,
     facings,
@@ -82,6 +88,9 @@ function RemotesAndProps() {
     targets,
     ammoPickups,
     healthPickups,
+    throwables,
+    seekers,
+    barrels,
     viewmodel,
     muzzleLight,
   );
@@ -166,6 +175,55 @@ function RemotesAndProps() {
           emissive={new Color(RAMP.gunmetal)}
           roughness={0.4}
           metalness={0.1}
+        />
+      </instancedMesh>
+
+      {/* Thrown devices. A small dark canister with a bright band — legible as
+          an object on the floor without spending any of the accent budget,
+          which art-direction reserves for five things and a grenade is not one
+          of them. */}
+      <instancedMesh
+        ref={throwables}
+        args={[undefined, undefined, MAX_THROWABLES]}
+        frustumCulled={false}
+      >
+        <boxGeometry args={[THROWABLE_HALF * 2, THROWABLE_HALF * 2.6, THROWABLE_HALF * 2]} />
+        <meshStandardMaterial
+          color={RAMP.gunmetal}
+          emissive={new Color(RAMP.iron)}
+          roughness={0.45}
+          metalness={0.5}
+        />
+      </instancedMesh>
+
+      {/* Swarm seekers. Deliberately SMALLER than the thing that spawned them
+          and slightly emissive, because the one question a player has about a
+          seeker is "where is it" and the answer has to survive a 320×180
+          internal target. */}
+      <instancedMesh ref={seekers} args={[undefined, undefined, MAX_SEEKERS]} frustumCulled={false}>
+        <sphereGeometry args={[0.075, 8, 6]} />
+        <meshStandardMaterial
+          color={RAMP.steel}
+          emissive={new Color(RAMP.bone)}
+          emissiveIntensity={0.6}
+          roughness={0.3}
+          metalness={0.4}
+        />
+      </instancedMesh>
+
+      {/* Explosive barrels. The same body as a crate — same cube, same mass, so
+          the movement solver and Rapier cannot tell them apart — and a
+          different mesh, because a hazard you are meant to shoot has to be
+          legible as one before it goes off. Shape and material do that work;
+          art-direction spends no colour here. */}
+      <instancedMesh ref={barrels} args={[undefined, undefined, MAX_PROPS]} frustumCulled={false}>
+        <cylinderGeometry args={[PROP_HALF * 0.92, PROP_HALF * 0.92, PROP_HALF * 2, 12]} />
+        <meshStandardMaterial
+          color={RAMP.iron}
+          emissive={new Color(RAMP.gunmetal)}
+          emissiveIntensity={0.35}
+          roughness={0.4}
+          metalness={0.6}
         />
       </instancedMesh>
 

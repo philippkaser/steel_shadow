@@ -10,7 +10,7 @@
 
 import lock from "./ids.lock.json" with { type: "json" };
 
-export type IdNamespace = "map" | "weapon" | "enemy" | "skill" | "material";
+export type IdNamespace = "map" | "weapon" | "enemy" | "throwable" | "skill" | "material";
 
 interface LockEntry {
   id: number;

@@ -11,7 +11,7 @@
  * test or scrubbed by the feel lab.
  */
 
-import { IMPACT_MATERIAL, hash32 } from "@steel/shared";
+import { EXPLOSION_KIND, IMPACT_MATERIAL, hash32 } from "@steel/shared";
 import { feel } from "../feel/config.ts";
 import type { DecalPlacement } from "./decals.ts";
 
@@ -34,7 +34,17 @@ export const MAX_DAMAGE_MARKS = 8;
  */
 export const MAX_BURSTS = 24;
 export const MAX_DEBRIS = 192;
-export const MAX_DUST = 48;
+/**
+ * Dust, and the smoke clouds that share the pool with it.
+ *
+ * A cloud is drawn as continuously refreshed dust rather than as its own mesh,
+ * and that is a correction rather than a design: a separate instanced mesh for
+ * it did not rasterise at all — see §28.5 — while this pool has been drawing
+ * every impact since M2. It is also honest. Smoke IS dust that lasts, it wants
+ * exactly the same billboard, the same texture and the same growth curve, and
+ * routing it here means one draw call for every particulate in the frame.
+ */
+export const MAX_DUST = 220;
 /** One live beam per player in a raid, and no more — see `Beam`. */
 export const MAX_BEAMS = 8;
 /**
@@ -46,6 +56,23 @@ export const MAX_BEAMS = 8;
  * covers two people discharging at each other with the wind-up arcs on top.
  */
 export const MAX_ARCS = 48;
+/**
+ * Explosions on screen at once, and smoke clouds.
+ *
+ * An explosion is a SHOCKWAVE plus a fireball plus everything it throws, and
+ * the things it throws come out of the pools that already exist — the debris,
+ * the dust, the arcs. Only the two parts nothing else draws are pooled here.
+ *
+ * Eight is a swarm going off in sequence. Four clouds is two smokes overlapping
+ * with two more thrown before they clear, which is as many as a 12-minute raid
+ * with two of these on the belt can produce.
+ */
+export const MAX_EXPLOSIONS = 8;
+export const MAX_SMOKE = 4;
+
+/** Hoisted so the hot path is a compare against a number, not a property read. */
+const EXPLOSION_KIND_ARC = EXPLOSION_KIND.Arc;
+const EXPLOSION_KIND_SMOKE = EXPLOSION_KIND.Smoke;
 /**
  * The shooter id the local player's own beam carries.
  *
@@ -171,6 +198,60 @@ export interface Arc {
   life: number;
   decayPerSec: number;
   local: boolean;
+}
+
+/**
+ * An explosion, as the two things nothing else in this file draws.
+ *
+ * Everything ELSE an explosion produces already exists: the debris pool throws
+ * the shrapnel, the dust pool grows the smoke column, the arc pool carries the
+ * electrical ones, and the burst pool is the flash. That is the point — an
+ * explosion is not a new particle system, it is a large `impact()` with a
+ * shockwave on it, and building it that way is what keeps the draw-call count
+ * flat when one goes off.
+ *
+ * What is genuinely new is the FRONT: a ring that expands to the blast's real
+ * radius and thins as it goes. It is the only part that tells the player how
+ * big the thing was, which for a weapon that kills round corners is the
+ * difference between learning the radius and guessing it.
+ */
+export interface Explosion {
+  active: boolean;
+  x: number;
+  y: number;
+  z: number;
+  /** The blast's real radius in metres — off the wire, not invented here. */
+  radius: number;
+  /** `EXPLOSION_KIND`. Decides the colour ramp and the debris mix. */
+  kind: number;
+  /** 1 at the flash, 0 when the front has reached `radius`. */
+  life: number;
+  decayPerSec: number;
+}
+
+/**
+ * A smoke cloud: a volume, not an event.
+ *
+ * The same shape of thing as `Beam` — it is a LEVEL that exists for eight
+ * seconds, and modelling it as a stream of puffs would be a stream of puffs.
+ * It grows to its radius, sits, and thins out, and the render layer scatters a
+ * fixed set of billboards through it deterministically so the cloud does not
+ * boil.
+ */
+export interface Smoke {
+  active: boolean;
+  x: number;
+  y: number;
+  z: number;
+  radius: number;
+  /** Seconds since it popped. Drives both the growth and the dispersal. */
+  age: number;
+  /** Total seconds it lasts. */
+  duration: number;
+  /** Deterministic per-cloud seed, so its puffs are the same on every client. */
+  seed: number;
+  /** Carried remainder of the puff emission clock. See `emitSmoke`. */
+  emitCredit: number;
 }
 
 /**
@@ -409,6 +490,14 @@ function makeImpact(): Impact {
   };
 }
 
+function makeExplosion(): Explosion {
+  return { active: false, x: 0, y: 0, z: 0, radius: 1, kind: 0, life: 0, decayPerSec: 1 };
+}
+
+function makeSmoke(): Smoke {
+  return { active: false, x: 0, y: 0, z: 0, radius: 1, age: 0, duration: 1, seed: 0, emitCredit: 0 };
+}
+
 function makeArc(): Arc {
   return {
     active: false,
@@ -438,6 +527,8 @@ export class Effects {
   readonly dust: Dust[] = Array.from({ length: MAX_DUST }, makeDust);
   readonly beams: Beam[] = Array.from({ length: MAX_BEAMS }, makeBeam);
   readonly arcs: Arc[] = Array.from({ length: MAX_ARCS }, makeArc);
+  readonly explosions: Explosion[] = Array.from({ length: MAX_EXPLOSIONS }, makeExplosion);
+  readonly smoke: Smoke[] = Array.from({ length: MAX_SMOKE }, makeSmoke);
   /** The local player's amp, winding up. See `Charge`. */
   readonly charge: Charge = {
     amount: 0,
@@ -744,6 +835,115 @@ export class Effects {
   }
 
   /**
+   * Something went off.
+   *
+   * Kept deliberately thin: this spawns the shockwave and then leans on the
+   * pools that already exist for everything else. A grenade throwing debris
+   * through `this.debris` rather than through a bespoke system is what stops
+   * an explosion costing four new instanced meshes and a second integrator, and
+   * it is also why an explosion and a rifle round look like they belong to the
+   * same game.
+   *
+   * `kind` is `EXPLOSION_KIND`, which says what it LOOKS like — fire, arc or
+   * canister — and not what it did. The damage was applied on the server before
+   * this message was written.
+   */
+  explosion(x: number, y: number, z: number, radius: number, kind: number): void {
+    const v = feel.view;
+    const e = this.take(this.explosions);
+    e.active = true;
+    e.x = x;
+    e.y = y;
+    e.z = z;
+    e.radius = radius;
+    e.kind = kind;
+    e.life = 1;
+    // Bigger blasts take longer to arrive, because the front travels at a
+    // speed rather than filling a fixed time. That is one config number instead
+    // of a per-throwable duration, and it makes a barrel visibly bigger than a
+    // seeker without either of them being told how long to take.
+    e.decayPerSec = Math.max(0.2, v.blastFrontSpeed / Math.max(0.5, radius));
+
+    if (kind === EXPLOSION_KIND_SMOKE) {
+      const s = this.take(this.smoke as unknown as { active: boolean; life: number }[]) as
+        unknown as Smoke;
+      s.emitCredit = 0;
+      s.active = true;
+      s.x = x;
+      s.y = y;
+      s.z = z;
+      s.radius = radius;
+      s.age = 0;
+      s.duration = v.smokeSeconds;
+      s.seed = this.debrisSeed;
+      this.debrisSeed++;
+      return;
+    }
+
+    // The flash, at the centre and scaled to the blast.
+    const b = this.take(this.bursts);
+    b.active = true;
+    b.x = x;
+    b.y = y;
+    b.z = z;
+    // No normal to hold it off: an airburst is not attached to a surface, so it
+    // is a billboard hanging in space and the offset would push it sideways.
+    b.nx = 0;
+    b.ny = 0;
+    b.nz = 0;
+    b.size = radius * v.blastFlashPerMetre;
+    b.life = 1;
+    b.decayPerSec = 1 / Math.max(0.001, v.impactBurstSeconds * 2.2);
+
+    // Shrapnel, scaled by the radius so a barrel throws more than a seeker.
+    // Thrown into a full SPHERE rather than a hemisphere: an explosion has no
+    // surface to come off, which is exactly the difference between this and
+    // `impact`.
+    const count = Math.round(v.blastDebrisPerMetre * radius);
+    for (let k = 0; k < count; k++) {
+      const d = this.take(this.debris);
+      const h1 = hash32(this.debrisSeed, k, 0x2c19);
+      const h2 = hash32(this.debrisSeed, k, 0x9b7f);
+      const h3 = hash32(this.debrisSeed, k, 0x40a3);
+      const u1 = h1 / 4294967296;
+      const u2 = h2 / 4294967296;
+      const u3 = h3 / 4294967296;
+      const theta = u1 * 6.283185307179586;
+      const cosPhi = u2 * 2 - 1;
+      const sinPhi = Math.sqrt(Math.max(0, 1 - cosPhi * cosPhi));
+      const speed = v.blastDebrisSpeed * (0.4 + u3 * 0.9);
+      d.active = true;
+      d.x = x;
+      d.y = y;
+      d.z = z;
+      d.vx = Math.cos(theta) * sinPhi * speed;
+      d.vy = cosPhi * speed + speed * 0.25;
+      d.vz = Math.sin(theta) * sinPhi * speed;
+      d.blood = false;
+      d.size = v.impactDebrisSize * (0.8 + u3 * 1.2);
+      d.life = 1;
+      d.decayPerSec = 1 / Math.max(0.001, v.blastDebrisSeconds * (0.6 + u2 * 0.8));
+    }
+    this.debrisSeed++;
+
+    // The column of smoke it leaves. One dust puff, big and slow.
+    const p = this.take(this.dust);
+    p.active = true;
+    p.x = x;
+    p.y = y;
+    p.z = z;
+    p.nx = 0;
+    p.ny = 1;
+    p.nz = 0;
+    p.size = radius * v.blastSmokePerMetre;
+    p.life = 1;
+    p.decayPerSec = 1 / Math.max(0.001, v.blastSmokeSeconds);
+
+    // An electrical blast arcs; an incendiary one does not.
+    if (kind === EXPLOSION_KIND_ARC) this.arcBurst(x, y, z, 0, 1, 0, 5, false);
+  }
+
+  /**
    * A mark, and nothing else.
    *
    * The residue without the event. `impact()` is a burst, twelve pieces of
@@ -923,6 +1123,52 @@ export class Effects {
   }
 
   /**
+   * Keep a cloud stocked with dust.
+   *
+   * A CLOCK with the remainder carried, exactly like the beam's arcs and for
+   * exactly the same reason: a per-frame probability would make a cloud half as
+   * dense at 30 fps as at 60. Each puff is placed by `hash32` on a monotonic
+   * counter, lives about as long as the cloud has left, and grows — so the
+   * cloud thickens as it fills and thins as it dies without any of the three
+   * phases being written down separately.
+   */
+  private emitSmoke(s: Smoke, dt: number): void {
+    const v = feel.view;
+    const left = s.duration - s.age;
+    // Stop feeding it before the end, so the cloud THINS rather than vanishing:
+    // the last puffs have to be allowed to run out their own lives.
+    if (left < v.smokePuffSeconds) return;
+    const grow = Math.min(1, s.age / Math.max(0.01, v.smokeGrowSeconds));
+    s.emitCredit += v.smokePuffHz * grow * dt;
+    while (s.emitCredit >= 1) {
+      s.emitCredit -= 1;
+      const k = this.debrisSeed++;
+      const h1 = hash32(s.seed, k, 0x1a37) / 4294967296;
+      const h2 = hash32(s.seed, k, 0x7d51) / 4294967296;
+      const h3 = hash32(s.seed, k, 0x2f08) / 4294967296;
+      const theta = h1 * 6.283185307179586;
+      const cosPhi = h2 * 2 - 1;
+      const sinPhi = Math.sqrt(Math.max(0, 1 - cosPhi * cosPhi));
+      // Cube root, so the puffs fill the VOLUME evenly rather than clustering
+      // at the centre — the mistake that makes a cloud read as a ball.
+      const r = s.radius * grow * Math.cbrt(0.1 + h3 * 0.9);
+      const p = this.take(this.dust);
+      p.active = true;
+      p.x = s.x + Math.cos(theta) * sinPhi * r;
+      // Smoke RISES. Lifting the whole cloud with age is the one cue that says
+      // it is a gas rather than a sphere someone left on the floor.
+      p.y = s.y + cosPhi * r * 0.7 + s.age * v.smokeRiseMps + s.radius * 0.35;
+      p.z = s.z + Math.sin(theta) * sinPhi * r;
+      p.nx = 0;
+      p.ny = 0;
+      p.nz = 0;
+      p.size = s.radius * v.smokePuffFrac * (0.7 + h3 * 0.6);
+      p.life = 1;
+      p.decayPerSec = 1 / Math.max(0.001, v.smokePuffSeconds * (0.7 + h1 * 0.6));
+    }
+  }
+
+  /**
    * Arcs off every live beam, and off an amp that is winding up.
    *
    * Driven from `update` rather than from the arrival of a sample, because a
@@ -1086,6 +1332,25 @@ export class Effects {
       a.life -= a.decayPerSec * dt;
       if (a.life <= 0) a.active = false;
     }
+    for (let i = 0; i < this.explosions.length; i++) {
+      const e = this.explosions[i]!;
+      if (!e.active) continue;
+      e.life -= e.decayPerSec * dt;
+      if (e.life <= 0) e.active = false;
+    }
+    // Smoke counts UP, like a beam's age and unlike everything else here: its
+    // growth, its sit and its dispersal are three phases of one clock, and a
+    // countdown would need all three expressed backwards.
+    for (let i = 0; i < this.smoke.length; i++) {
+      const s = this.smoke[i]!;
+      if (!s.active) continue;
+      s.age += dt;
+      if (s.age >= s.duration) {
+        s.active = false;
+        continue;
+      }
+      this.emitSmoke(s, dt);
+    }
     // Beams count DOWN a refresh window rather than fading: `life` is "seconds
     // until we conclude this beam is over", pushed back by every arriving
     // sample. `age` only ever rises, and drives the flare at the moment it
@@ -1122,6 +1387,8 @@ export class Effects {
     for (const p of this.dust) p.active = false;
     for (const b of this.beams) b.active = false;
     for (const a of this.arcs) a.active = false;
+    for (const e of this.explosions) e.active = false;
+    for (const s of this.smoke) s.active = false;
     for (const m of this.damageMarks) m.active = false;
     this.arcClock = 0;
     this.chargeArcCredit = 0;

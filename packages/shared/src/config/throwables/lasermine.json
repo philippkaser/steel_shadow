@@ -1,0 +1,33 @@
+{
+  "name": "TW-1 PICKET",
+  "role": "MINE · a line nobody may cross",
+  "kind": "laser_mine",
+  "carried": 2,
+  "fuseTicks": 0,
+  "throwSpeed": 14,
+  "throwUpBias": 0.06,
+  "cookable": false,
+  "body": {
+    "radius": 0.08,
+    "gravity": 22,
+    "restitution": 0.0,
+    "friction": 0.1,
+    "dragPerSec": 0.1,
+    "restSpeed": 1.2
+  },
+  "explosion": {
+    "damage": 95,
+    "lethalRadiusM": 1.6,
+    "radiusM": 5,
+    "impulseNs": 130,
+    "trauma": 0.8
+  },
+  "mine": {
+    "armTicks": 24,
+    "beamRangeM": 12,
+    "beamRadiusM": 0.22,
+    "lifeTicks": 5400
+  },
+  "assets": { "world": "grenade.glb" },
+  "audio": { "bounce": "mine_stick", "detonate": "mine_boom" }
+}

@@ -1,0 +1,27 @@
+{
+  "name": "M-4 SPLIT",
+  "role": "FRAG · the answer to a room",
+  "kind": "explosive",
+  "carried": 2,
+  "fuseTicks": 45,
+  "throwSpeed": 17,
+  "throwUpBias": 0.16,
+  "cookable": true,
+  "body": {
+    "radius": 0.09,
+    "gravity": 22,
+    "restitution": 0.32,
+    "friction": 0.55,
+    "dragPerSec": 0.2,
+    "restSpeed": 0.7
+  },
+  "explosion": {
+    "damage": 120,
+    "lethalRadiusM": 2.2,
+    "radiusM": 6.5,
+    "impulseNs": 170,
+    "trauma": 0.95
+  },
+  "assets": { "world": "grenade.glb" },
+  "audio": { "bounce": "frag_bounce", "detonate": "frag_boom" }
+}

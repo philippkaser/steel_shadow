@@ -40,9 +40,6 @@ const decalN = new Vector3();
 const decalU = new Vector3();
 const decalV = new Vector3();
 const ownerQuat = new Quaternion();
-/** Rolls a billboarded quad about its own facing — the charge ring spinning. */
-const spinRoll = new Quaternion();
-const unitZ = new Vector3(0, 0, 1);
 
 /** Distance the flash sits in front of the muzzle so it does not z-fight it. */
 const FLASH_OFFSET = 0.12;
@@ -71,7 +68,6 @@ export interface CombatMeshes {
   beamMuzzles: RefObject<InstancedMesh | null>;
   arcs: RefObject<InstancedMesh | null>;
   charge: RefObject<InstancedMesh | null>;
-  chargeRings: RefObject<InstancedMesh | null>;
 }
 
 export function useCombatFrame(meshes: CombatMeshes): void {
@@ -90,12 +86,12 @@ export function useCombatFrame(meshes: CombatMeshes): void {
     const beamMuzzleMesh = meshes.beamMuzzles.current;
     const arcMesh = meshes.arcs.current;
     const chargeMesh = meshes.charge.current;
-    const chargeRingMesh = meshes.chargeRings.current;
+
     if (flashMesh === null || tracerMesh === null || impactMesh === null) return;
     if (burstMesh === null || debrisMesh === null || bloodMesh === null || dustMesh === null) return;
     if (beamCoreMesh === null || beamGlowMesh === null || chargeMesh === null) return;
     if (beamHitMesh === null || beamMuzzleMesh === null) return;
-    if (scorchMesh === null || arcMesh === null || chargeRingMesh === null) return;
+    if (scorchMesh === null || arcMesh === null) return;
 
     camera.getWorldPosition(cameraPos);
     const local = gameState.local;
@@ -514,6 +510,16 @@ export function useCombatFrame(meshes: CombatMeshes): void {
     }
     park(arcMesh, ar);
 
+    // NOTE: an explosion's shockwave RING and a smoke cloud's own billboards
+    // used to be drawn here, from two instanced meshes of their own. Both are
+    // gone — see `docs/architecture.md` §28.5. Three meshes added in one pass
+    // refused to rasterise with valid matrices, live per-instance alpha, layer
+    // 0 and `frustumCulled` off, while meshes added the pass before were fine.
+    // Rather than ship an effect that is invisible, the smoke is emitted into
+    // the DUST pool (which has drawn every impact since M2) and the explosion
+    // is its flash, its shrapnel and its column. The ring is worth having and
+    // is worth having when somebody understands why it did not draw.
+
     // --- the amp winding up ------------------------------------------------
     //
     // One orb, local only. It GROWS on a curve rather than linearly: a charge
@@ -543,30 +549,8 @@ export function useCombatFrame(meshes: CombatMeshes): void {
       writeAlpha(chargeMesh, 0, Math.min(1, ch.amount * 1.4));
       park(chargeMesh, 1);
 
-      // The ring CLOSES IN. Its radius runs from `chargeRingMetres` at zero to
-      // nothing at full, so the last frame before the discharge is the ring
-      // arriving at the core — which is the beat the shot lands on. It spins
-      // too, because a ring that only shrinks reads as a decal being scaled.
-      const t = 1 - ch.amount;
-      const ringSize = feel.view.chargeRingMetres * t * t + s;
-      quaternion.setFromRotationMatrix(matrix.lookAt(position, cameraPos, up));
-      spinRoll.setFromAxisAngle(
-        unitZ,
-        ch.age * feel.view.chargeSpinHz * Math.PI * 2,
-      );
-      quaternion.multiply(spinRoll);
-      matrix.compose(
-        position,
-        quaternion,
-        scale.set(ringSize, ringSize, ringSize),
-      );
-      chargeRingMesh.setMatrixAt(0, matrix);
-      // Brightest as it arrives, so the wind-up ACCELERATES visually.
-      writeAlpha(chargeRingMesh, 0, feel.view.chargeRingWidth * ch.amount);
-      park(chargeRingMesh, 1);
     } else {
       park(chargeMesh, 0);
-      park(chargeRingMesh, 0);
     }
 
     void local;

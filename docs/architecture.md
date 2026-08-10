@@ -2796,3 +2796,143 @@ Two fixes, and both were needed:
 
 The lesson is the one §25.3 already drew and did not generalise far enough: **a
 dev tool must not be gated on the flag that turns off the thing it measures.**
+
+---
+
+## 28. Throwables: four kinds, one fuse, and a mesh that would not draw
+
+Grenades were M5 content and arrived early, like the weapons did. The bet is
+the same one §8 made and §24 tested: a new piece of content is a JSON file, and
+a genuinely new BEHAVIOUR costs one enum value and one branch. Four kinds
+shipped at once precisely so the bet was tested by more than one example.
+
+### 28.1 What the four kinds actually cost
+
+`ThrowableKind` has four values and `Throwables.stepOne` has four cases, and
+that is the whole of the code that differs between them:
+
+- **Explosive** is the base case. The fuse runs out, `detonate` applies the
+  blast. No branch of its own at all — it is the `default`.
+- **Swarm** overrides what detonating MEANS: it fans out into children and
+  never explodes itself. The children reuse the same `Flight` record, the same
+  integrator and the same blast spec as their parent, and are separated only by
+  a `seeker` flag that turns on steering.
+- **LaserMine** has no fuse. It replaces "when does this go off" with a query —
+  is anybody standing in the beam — and everything else about it is shared.
+- **Smoke** does no damage at all. Its `detonate` broadcasts a radius and
+  returns; the cloud is a client-side effect keyed on that one message, because
+  smoke in this game blocks SIGHT, and sight is drawn rather than simulated.
+
+The flight, the bouncing, the arming window, the replication, the line-of-sight
+check, the damage falloff and the impulse into props are common to all four. A
+fifth — a flashbang, a beacon, a breach charge — is a config file and a case.
+
+Two things are worth stating as rules rather than as observations:
+
+- **A blast's damage takes a DISTANCE, not two points.** `explosionDamage` is
+  deliberately unable to do the raycast itself, so a caller cannot forget it.
+  Blast through walls is the most infuriating thing an explosive can do and it
+  is invisible in a damage log — `throwables.test.ts` has a target inside the
+  radius and behind a wall for exactly that reason.
+- **Falloff is SQUARED, not linear.** Linear spends most of the radius doing
+  meaningful damage, which makes the edge feel arbitrary; squared concentrates
+  the punishment and makes backing off work, which is the decision a grenade is
+  supposed to force.
+
+### 28.2 Nobody predicts a grenade
+
+The whole system runs on the authority. `sim/collision.ts` makes the argument
+for crates and it is the same argument: a thrown device stops being a function
+of the local command stream the tick it leaves the hand. The honest cost is one
+round trip between the button and the object appearing, and the honest
+mitigation is that the throw ANIMATION is local while the object is not.
+
+The belt — which slot is selected, how many of each remain, the cook timer —
+is therefore SERVER-OWNED and rides in the local block every tick. That is the
+rule `SERVER_OWNED_STATE` already established: a player who throws while
+standing still never diverges in position, so a count that only travelled with
+a position correction would never arrive at all.
+
+Two protocol changes paid for it. The command's button field widened from u16
+to u32, because throwables took bits 14 and 15 and those were the last two
+free; and the local block grew six bytes. Both are `PROTO_VERSION` 10.
+
+### 28.3 A projectile bounces; the movement solver slides
+
+`stepProjectile` is deliberately not `moveAndSlide`. The movement solver removes
+the velocity component going into a surface and keeps the rest, which is exactly
+right for a person walking into a wall and exactly wrong for a grenade hitting
+one — a grenade that slid down walls would have no arc, and the arc is the skill.
+
+The sweep is a RAY against boxes expanded by the body's radius, which reuses
+`rayVsAabb` rather than growing a second definition of what a hit is, and is
+exact for a sphere against an axis-aligned box. It also cannot tunnel: a test
+throws a body at 400 m/s at a 1 m wall, which is 13 m of travel in one tick.
+
+The contact normal it records is not bookkeeping — it is where a mine's beam
+points. A device that comes to rest writes an orientation aligning its local +Y
+to that normal, which is already-replicated data, so the client learns which way
+the tripwire shines without a byte being added.
+
+### 28.4 A barrel is a crate that explodes
+
+Explosive barrels are the same body as a crate — same cube, same mass, so
+Rapier and the movement solver cannot tell them apart — with a `PropKind` and
+some health. `configId` on a prop was a reserved zero until now and carries the
+kind.
+
+Chain reactions are not a feature. `applyBlast` damages props, a barrel at zero
+health is a blast, and the recursion terminates because a dead barrel is skipped.
+That falls out of `ExplosionSpec` being a shared type rather than a field on
+`ThrowableConfig`: the code that decides who a blast hurts cannot tell whether
+it came from something somebody threw.
+
+### 28.5 Three meshes that would not rasterise — UNRESOLVED
+
+This is a defect, it is in the tree, and it is written down here rather than
+quietly left out.
+
+The explosion's shockwave ring, the wind-up's intake ring and the smoke cloud's
+own billboards were each an `InstancedMesh` added to `Combat.tsx` in one pass.
+None of the three ever drew a pixel. What was verified, in a real browser, on
+frames where the effect was live:
+
+- the mesh is in the scene graph, `visible`, with `frustumCulled` off;
+- `layers.mask` is 1, and the base pass renders layer 0;
+- `count` is the full capacity and `instanceMatrix.needsUpdate` is set;
+- the written matrices are valid, orthogonal, correctly scaled, and project to
+  the middle of the frame — checked by hand against the camera;
+- `instanceAlpha` exists on the geometry and the live entries are non-zero;
+- forcing the material opaque, white, additive, and depth-test-off changes
+  nothing.
+
+Meshes added to the same component ONE PASS EARLIER — the scorch decals, the
+arcs, the emitter orb — all draw correctly. That is the shape of the clue and it
+has not been run down. `enableInstanceAlpha`'s `customProgramCacheKey` returns a
+constant for every patched material, which is the most suspicious thing in the
+neighbourhood, but no experiment has yet implicated it.
+
+What shipped instead: the smoke cloud is emitted into the DUST pool, which has
+drawn every impact since M2. That is a better design regardless — smoke IS dust
+that lasts, it wants the same billboard, the same texture and the same growth
+curve, and it costs no extra draw call. The two rings are simply gone;
+`makeRingTexture` is kept because the texture is right and a shockwave is the
+only part of an explosion that says how big it was.
+
+**The smoke cloud is still not visible on screen**, and the same investigation
+above says the dust pool did not draw it either. Whatever this is, it is one
+bug and it is upstream of all of it.
+
+### 28.6 What this left open
+
+- The shockwave ring, and the render bug behind §28.5.
+- Audio, which was already blocking and now has four more events wanting it —
+  a bounce, a fuse, a detonation and a mine arming.
+- Smoke does not yet block AI perception. It blocks a player's SIGHT because it
+  is drawn; a drone looks straight through it, which is a real gameplay hole
+  the moment M3's patrols matter.
+- No throw arc preview. `stepProjectile` is in `shared/` partly so one can be
+  drawn from the same curve the grenade will actually take, and drawing it from
+  anything else would be a lie.
+- Barrels are every fourth crate rather than map-authored placement, which is
+  right for proving the chain and wrong for a real map.

@@ -19,7 +19,7 @@
  */
 
 import { useFrame } from "@react-three/fiber";
-import { ARCHETYPE, M1_DRONE, MOVE, STATE } from "@steel/shared";
+import { ARCHETYPE, M1_DRONE, MOVE, PROP_KIND, STATE, THROWABLE_STATE } from "@steel/shared";
 import type { RefObject } from "react";
 import type { Group, InstancedMesh, PerspectiveCamera, PointLight } from "three";
 import { Euler, Matrix4, Quaternion, Vector3 } from "three";
@@ -44,6 +44,18 @@ export const MAX_TARGETS = 32;
 
 /** Hard cap on rendered pickups of each kind. */
 export const MAX_PICKUPS = 32;
+
+/**
+ * Hard caps on thrown devices and on swarm seekers.
+ *
+ * Sized off what eight players can have in the air: two frags and two mines
+ * each is 32, and one swarm each at six seekers is 48. Both are far above what
+ * a real fight produces, and both are one instanced draw however many there are.
+ */
+export const MAX_THROWABLES = 32;
+export const MAX_SEEKERS = 48;
+/** Half-extent of a thrown device, metres. Matches the configs' body radius. */
+export const THROWABLE_HALF = 0.09;
 
 /** How far a pickup bobs, metres, and how fast. A view effect — nothing replicated. */
 const PICKUP_BOB_METRES = 0.07;
@@ -88,6 +100,9 @@ export function useGameFrame(
   targets: RefObject<InstancedMesh | null>,
   ammoPickups: RefObject<InstancedMesh | null>,
   healthPickups: RefObject<InstancedMesh | null>,
+  throwables: RefObject<InstancedMesh | null>,
+  seekers: RefObject<InstancedMesh | null>,
+  barrels: RefObject<InstancedMesh | null>,
   viewmodel: RefObject<Group | null>,
   muzzleLight: RefObject<PointLight | null>,
 ): void {
@@ -128,9 +143,15 @@ export function useGameFrame(
     const targetMesh = targets.current;
     const ammoMesh = ammoPickups.current;
     const healthMesh = healthPickups.current;
+    const throwableMesh = throwables.current;
+    const seekerMesh = seekers.current;
+    const barrelMesh = barrels.current;
     if (
       ammoMesh === null ||
       healthMesh === null ||
+      throwableMesh === null ||
+      seekerMesh === null ||
+      barrelMesh === null ||
     
       capsuleMesh === null ||
       facingMesh === null ||
@@ -149,6 +170,9 @@ export function useGameFrame(
     let tg = 0;
     let pa = 0;
     let ph = 0;
+    let th = 0;
+    let sk = 0;
+    let br = 0;
     // Bob and spin are derived from the clock, not replicated: they are the
     // only thing that makes a small box on a dark floor catch the eye, and
     // sending a phase for them would be paying per tick for a sine wave.
@@ -232,15 +256,58 @@ export function useGameFrame(
         continue;
       }
 
+      // Thrown devices. One mesh for grenades, mines and canisters — they are
+      // the same body with different behaviour, and `configId` would only
+      // change the model, which there is not one of yet.
+      //
+      // An ARMED device is drawn slightly larger and is the one that gets a
+      // beam: `THROWABLE_STATE.Armed` is replicated precisely because a client
+      // cannot derive it, and a mine that looked identical armed and unarmed
+      // would make the window to shoot it invisible.
+      if (r.archetype === ARCHETYPE.Throwable) {
+        if (th >= MAX_THROWABLES) continue;
+        position.set(r.x, r.y, r.z);
+        quaternion.set(r.ox, r.oy, r.oz, r.ow);
+        const armed = (r.stateFlags & THROWABLE_STATE.Armed) !== 0;
+        matrix.compose(position, quaternion, scale.set(1, armed ? 1.15 : 1, 1));
+        throwableMesh.setMatrixAt(th, matrix);
+        th++;
+        continue;
+      }
+
+      if (r.archetype === ARCHETYPE.Seeker) {
+        if (sk >= MAX_SEEKERS) continue;
+        position.set(r.x, r.y, r.z);
+        // Spun on the clock rather than on a replicated orientation. A seeker
+        // is 9 cm across and tumbling; a quaternion a tick for it would be
+        // paying the wire for something nobody can resolve.
+        euler.set(now * 5.5, now * 3.1, 0, "YXZ");
+        quaternion.setFromEuler(euler);
+        matrix.compose(position, quaternion, scale.set(1, 1, 1));
+        seekerMesh.setMatrixAt(sk, matrix);
+        sk++;
+        continue;
+      }
+
       // Physics props: a full orientation straight from the server's Rapier
       // step, nlerped between snapshots. No prediction — nobody predicts a crate.
       if (r.archetype === ARCHETYPE.Prop) {
-        if (p >= MAX_PROPS) continue;
         position.set(r.x, r.y, r.z);
         quaternion.set(r.ox, r.oy, r.oz, r.ow);
         matrix.compose(position, quaternion, scale.set(1, 1, 1));
-        propMesh.setMatrixAt(p, matrix);
-        p++;
+        // A barrel is the same body as a crate and a different MESH, because it
+        // has to be legible as a hazard before it goes off — art-direction
+        // spends no colour on it, so the separation is shape and material.
+        // `configId` carries `PROP_KIND`, which was a reserved zero until now.
+        if (r.configId === PROP_KIND.ExplosiveBarrel) {
+          if (br >= MAX_PROPS) continue;
+          barrelMesh.setMatrixAt(br, matrix);
+          br++;
+        } else {
+          if (p >= MAX_PROPS) continue;
+          propMesh.setMatrixAt(p, matrix);
+          p++;
+        }
         continue;
       }
 
@@ -295,6 +362,18 @@ export function useGameFrame(
       matrix.compose(position.set(0, -1000, 0), quaternion.identity(), hidden);
       healthMesh.setMatrixAt(j, matrix);
     }
+    for (let j = th; j < MAX_THROWABLES; j++) {
+      matrix.compose(position.set(0, -1000, 0), quaternion.identity(), hidden);
+      throwableMesh.setMatrixAt(j, matrix);
+    }
+    for (let j = sk; j < MAX_SEEKERS; j++) {
+      matrix.compose(position.set(0, -1000, 0), quaternion.identity(), hidden);
+      seekerMesh.setMatrixAt(j, matrix);
+    }
+    for (let j = br; j < MAX_PROPS; j++) {
+      matrix.compose(position.set(0, -1000, 0), quaternion.identity(), hidden);
+      barrelMesh.setMatrixAt(j, matrix);
+    }
 
     capsuleMesh.count = MAX_REMOTES;
     facingMesh.count = MAX_REMOTES;
@@ -304,6 +383,9 @@ export function useGameFrame(
     targetMesh.count = MAX_TARGETS;
     ammoMesh.count = MAX_PICKUPS;
     healthMesh.count = MAX_PICKUPS;
+    throwableMesh.count = MAX_THROWABLES;
+    seekerMesh.count = MAX_SEEKERS;
+    barrelMesh.count = MAX_PROPS;
     capsuleMesh.instanceMatrix.needsUpdate = true;
     facingMesh.instanceMatrix.needsUpdate = true;
     propMesh.instanceMatrix.needsUpdate = true;
@@ -312,6 +394,9 @@ export function useGameFrame(
     targetMesh.instanceMatrix.needsUpdate = true;
     ammoMesh.instanceMatrix.needsUpdate = true;
     healthMesh.instanceMatrix.needsUpdate = true;
+    throwableMesh.instanceMatrix.needsUpdate = true;
+    seekerMesh.instanceMatrix.needsUpdate = true;
+    barrelMesh.instanceMatrix.needsUpdate = true;
 
     // We own the render because of the priority above. In M2 this becomes the
     // composer's render call and everything else in this function stays put.

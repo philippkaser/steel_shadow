@@ -113,6 +113,23 @@ export const MOVE = {
  * from Rapier, the client from the newest snapshot — so the two must agree on
  * how big a crate is.
  */
+/**
+ * What a physics prop IS.
+ *
+ * Replicated in the prop's `configId`, which was previously always zero. A crate
+ * and an explosive barrel are the same body to Rapier and to the movement
+ * solver — same cube, same mass — and differ only in what they do when they run
+ * out of health, so this is a kind byte rather than a second entity type.
+ */
+export const PROP_KIND = {
+  Crate: 0,
+  ExplosiveBarrel: 1,
+} as const;
+export type PROP_KIND = (typeof PROP_KIND)[keyof typeof PROP_KIND];
+
+/** Health an explosive barrel has before it goes off. */
+export const BARREL_HEALTH = 45;
+
 export const PROP = {
   /** Half-extent of a cube prop, metres. */
   half: 0.28,
@@ -205,6 +222,32 @@ export const BUTTON = {
   Swap: 11,
   Slot1: 12,
   Slot2: 13,
+  /**
+   * Throwables: one to throw the selected one, one to select the next.
+   *
+   * Two buttons rather than four absolute selects, because a throwable is not a
+   * weapon slot — you carry a handful of each and the choice is made before the
+   * fight, not during it. `ThrowCycle` is an EDGE on the server for the same
+   * reason `Slot1`/`Slot2` are: a level sampled once per tick would cycle the
+   * whole inventory in a third of a second while the key was held.
+   */
+  Throw: 14,
+  ThrowCycle: 15,
+} as const;
+
+/**
+ * A throwable's replicated `stateFlags`. Wire-visible — append only.
+ *
+ * What a client cannot derive for itself. `Armed` is the difference between a
+ * mine that is a lump on the floor and one that is a tripwire, and it is a
+ * server decision on a fuse the client never sees; `Stuck` is what stops the
+ * renderer tumbling a device that has settled.
+ */
+export const THROWABLE_STATE = {
+  /** Landed and no longer moving. The renderer stops spinning it. */
+  Stuck: 1 << 0,
+  /** Live: a mine's beam is up, a seeker is hunting. */
+  Armed: 1 << 1,
 } as const;
 
 /** Bit positions in the replicated `stateFlags` byte. Wire-visible — append only. */
@@ -280,6 +323,17 @@ export const ARCHETYPE = {
   AmmoPickup: 8,
   /** A health pack to carry, not to consume where it lies. */
   HealthPickup: 9,
+  /**
+   * A thrown device in flight or at rest — grenade, mine, smoke canister.
+   *
+   * ONE archetype for all four kinds, with `configId` naming which. The client
+   * needs to know what to draw and the four look different, but they replicate
+   * identically (a position, an orientation, a state byte) and a wire archetype
+   * per kind would be four values that never differ in what they carry.
+   */
+  Throwable: 10,
+  /** One swarm seeker. Small, fast, and there are a lot of them. */
+  Seeker: 11,
 } as const;
 
 /**

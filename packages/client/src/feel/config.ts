@@ -530,6 +530,66 @@ export interface ViewFeel {
   burnSmokeSecondsMult: number;
   /** How much bigger the scorch mark is than a bullet chip. */
   burnDecalMult: number;
+
+  // --- explosions ------------------------------------------------------------
+  //
+  // An explosion is a large impact with a shockwave on it — the shrapnel, the
+  // flash and the smoke come out of the pools a rifle round already uses. What
+  // is new is the FRONT, and its numbers are expressed PER METRE of blast
+  // radius so a 2.8 m seeker and a 7.5 m barrel are the same effect at two
+  // sizes rather than two effects that happen to look similar.
+  /**
+   * Metres per second the shockwave ring travels.
+   *
+   * A SPEED, not a duration, and that is what makes a barrel visibly bigger
+   * than a seeker for free: the front takes as long as the radius divided by
+   * this, so a wider blast takes longer to arrive without anyone writing that
+   * down twice.
+   */
+  /**
+   * Trauma an explosion adds AT ITS CENTRE, and how far past its own radius it
+   * is still felt.
+   *
+   * `blastShakeReach` above 1 on purpose: the damage stops at the radius and
+   * the noise does not. A grenade that goes off six metres away should be felt
+   * and should not hurt, which is exactly the cue that teaches the radius.
+   */
+  blastTrauma: number;
+  blastShakeReach: number;
+  blastFrontSpeed: number;
+  /** How wide the ring's own band is, as a fraction of the current radius. */
+  blastFrontWidth: number;
+  /** Peak opacity of the front. */
+  blastFrontOpacity: number;
+  /** Fireball width as a multiple of the blast radius. */
+  blastFlashPerMetre: number;
+  /** Shrapnel per metre of radius, and how fast and how long it flies. */
+  blastDebrisPerMetre: number;
+  blastDebrisSpeed: number;
+  blastDebrisSeconds: number;
+  /** The column left behind: size per metre of radius, and how long it hangs. */
+  blastSmokePerMetre: number;
+  blastSmokeSeconds: number;
+
+  // --- smoke -----------------------------------------------------------------
+  /** Seconds a smoke cloud lasts. */
+  smokeSeconds: number;
+  /**
+   * Puffs a cloud emits per second, and how long each one lives.
+   *
+   * A RATE and a LIFETIME rather than a fixed count, because a cloud is drawn
+   * out of the dust pool now (see `MAX_DUST`) and dust is an emitter. Density
+   * is the product of the two, which also means a cloud thickens as it fills
+   * and thins as it dies without either phase being written down.
+   */
+  smokePuffHz: number;
+  smokePuffSeconds: number;
+  /** Seconds the cloud takes to reach full size. */
+  smokeGrowSeconds: number;
+  /** How big each puff is, as a fraction of the cloud radius. */
+  smokePuffFrac: number;
+  /** Metres per second the cloud drifts upward. Smoke rises; a sphere does not. */
+  smokeRiseMps: number;
   /**
    * Metres across the charge orb gets at full charge.
    *
@@ -897,6 +957,25 @@ function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
     burnSmokeMult: 1.7,
     burnSmokeSecondsMult: 1.6,
     burnDecalMult: 1.9,
+
+    blastTrauma: 1.1,
+    blastShakeReach: 2.2,
+    blastFrontSpeed: 34,
+    blastFrontWidth: 0.42,
+    blastFrontOpacity: 0.8,
+    blastFlashPerMetre: 1.15,
+    blastDebrisPerMetre: 5,
+    blastDebrisSpeed: 16,
+    blastDebrisSeconds: 0.8,
+    blastSmokePerMetre: 1.5,
+    blastSmokeSeconds: 2.2,
+
+    smokeSeconds: 16,
+    smokePuffHz: 22,
+    smokePuffSeconds: 2.6,
+    smokeGrowSeconds: 0.8,
+    smokePuffFrac: 0.62,
+    smokeRiseMps: 0.12,
     chargeMetres: 0.3,
     chargeRingMetres: 1.1,
     chargeRingWidth: 0.55,
