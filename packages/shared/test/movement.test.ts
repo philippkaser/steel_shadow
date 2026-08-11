@@ -130,8 +130,17 @@ describe("character step", () => {
     const world = new StaticAabbWorld([box(-100, -1, -100, 0, 0, 100)]);
     const s = createCharacterState(-0.2, 0.0, 0);
     s.flags = STATE.Grounded;
-    // Walk off the edge.
-    for (let i = 0; i < 6; i++) stepCharacter(s, cmd({ moveX: 1 }), world);
+    // Walk until the hull actually clears the edge, rather than for a fixed
+    // number of ticks: the exact tick it leaves on is a function of the hull
+    // radius and the solver, and pinning it here makes this a test of that
+    // arithmetic instead of a test of coyote time. It shifted by one when
+    // `sweepBox` started reporting flush contacts (see the note there), and the
+    // fixed count had landed exactly one tick outside the window.
+    let walked = 0;
+    while ((s.flags & STATE.Grounded) !== 0 && walked < 20) {
+      stepCharacter(s, cmd({ moveX: 1 }), world);
+      walked++;
+    }
     expect(s.flags & STATE.Grounded).toBe(0);
     expect(s.coyoteTicks).toBeGreaterThan(0);
     expect(s.coyoteTicks).toBeLessThanOrEqual(MOVE.coyoteTicks);

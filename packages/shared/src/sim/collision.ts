@@ -54,8 +54,120 @@ export interface CollisionWorld {
   ): void;
 }
 
+/**
+ * Cell size of the static broadphase grid, metres.
+ *
+ * Sized against what actually queries this world: a player's swept hull is
+ * under a metre across and a drone's line of sight is tens of metres long, so
+ * cells want to be big enough that a walk step touches one or two of them and
+ * small enough that a raid map's floor slab does not land in every cell there
+ * is. 8 m is roughly a room.
+ */
+const GRID_CELL_M = 8;
+
+/** Cells one box may occupy before it is treated as spanning the whole map. */
+const MAX_CELLS_PER_BOX = 512;
+
+/**
+ * The static world, behind a uniform grid on X and Z.
+ *
+ * M0 queried this brute force and said in a comment that it would become a grid
+ * "when the map grows" — the raid map is that growth: 20 boxes became about two
+ * hundred, and every one of them was being tested against every sweep iteration
+ * of every player and every drone raycast, thirty times a second.
+ *
+ * ── The one property that must not change ────────────────────────────────────
+ *
+ * `query` returns boxes in a STABLE order, and stable means the same order on
+ * the client and on the server, because the order decides which surface wins a
+ * tie and a tie resolved two ways is a desync. A grid threatens that: the
+ * obvious implementation walks cells and appends whatever each holds, so a box
+ * straddling two cells comes out twice and the order follows the cell walk
+ * rather than the array.
+ *
+ * So the cells hold INDICES into the original array, each cell's list is
+ * ascending, and the walk merges them into ascending order with a stamp array
+ * rejecting duplicates. The result is exactly what brute force would have
+ * produced — asserted directly in `collision.test.ts` against a few thousand
+ * random queries — and array order stays the authority it always was.
+ *
+ * Y is not bucketed. A raid map is wide and short: bucketing the axis with the
+ * least extent costs memory and rejects almost nothing that X and Z did not.
+ */
 export class StaticAabbWorld implements CollisionWorld {
-  constructor(readonly boxes: readonly Aabb[]) {}
+  private readonly cells: Int32Array[];
+  private readonly cols: number;
+  private readonly rows: number;
+  private readonly originX: number;
+  private readonly originZ: number;
+  /**
+   * Boxes too large to bucket, tested on every query.
+   *
+   * A raid map's floor is one box a hundred metres across; putting it in every
+   * cell it touches would make the grid a slower brute force. It goes here
+   * instead, where it costs one compare per query like it used to.
+   */
+  private readonly spanning: Int32Array;
+  /** Per-index "already emitted for this query" stamp. See the order note. */
+  private readonly stamp: Int32Array;
+  private queryId = 0;
+  /** Reused merge cursor, one per cell touched. `query` allocates nothing. */
+  private readonly cursor: number[] = [];
+  private readonly lists: Int32Array[] = [];
+
+  constructor(readonly boxes: readonly Aabb[]) {
+    let minX = Infinity;
+    let minZ = Infinity;
+    let maxX = -Infinity;
+    let maxZ = -Infinity;
+    for (const b of boxes) {
+      if (b.minX < minX) minX = b.minX;
+      if (b.minZ < minZ) minZ = b.minZ;
+      if (b.maxX > maxX) maxX = b.maxX;
+      if (b.maxZ > maxZ) maxZ = b.maxZ;
+    }
+    if (boxes.length === 0) {
+      minX = 0;
+      minZ = 0;
+      maxX = 0;
+      maxZ = 0;
+    }
+    this.originX = minX;
+    this.originZ = minZ;
+    this.cols = Math.max(1, Math.ceil((maxX - minX) / GRID_CELL_M) + 1);
+    this.rows = Math.max(1, Math.ceil((maxZ - minZ) / GRID_CELL_M) + 1);
+    this.stamp = new Int32Array(boxes.length);
+
+    const buckets: number[][] = Array.from({ length: this.cols * this.rows }, () => []);
+    const spanning: number[] = [];
+    for (let i = 0; i < boxes.length; i++) {
+      const b = boxes[i]!;
+      const x0 = this.cellX(b.minX);
+      const x1 = this.cellX(b.maxX);
+      const z0 = this.cellZ(b.minZ);
+      const z1 = this.cellZ(b.maxZ);
+      if ((x1 - x0 + 1) * (z1 - z0 + 1) > MAX_CELLS_PER_BOX) {
+        spanning.push(i);
+        continue;
+      }
+      for (let cz = z0; cz <= z1; cz++) {
+        for (let cx = x0; cx <= x1; cx++) buckets[cz * this.cols + cx]!.push(i);
+      }
+    }
+    // Frozen into typed arrays: this is read every tick and never written again.
+    this.cells = buckets.map((b) => Int32Array.from(b));
+    this.spanning = Int32Array.from(spanning);
+  }
+
+  private cellX(x: number): number {
+    const c = Math.floor((x - this.originX) / GRID_CELL_M);
+    return c < 0 ? 0 : c >= this.cols ? this.cols - 1 : c;
+  }
+
+  private cellZ(z: number): number {
+    const c = Math.floor((z - this.originZ) / GRID_CELL_M);
+    return c < 0 ? 0 : c >= this.rows ? this.rows - 1 : c;
+  }
 
   query(
     minX: number,
@@ -66,10 +178,61 @@ export class StaticAabbWorld implements CollisionWorld {
     maxZ: number,
     out: Aabb[],
   ): void {
-    // Brute force in array order. The M0 room has ~20 boxes; when the map grows
-    // this becomes a grid, and array order becomes cell order — still stable.
-    for (let i = 0; i < this.boxes.length; i++) {
-      const b = this.boxes[i]!;
+    // The stamp is "emitted during query N". It only has to be unique, so it
+    // wraps by clearing rather than by growing — an i32 counter would otherwise
+    // alias after two billion queries and start dropping boxes from results,
+    // which is a collision bug with a two-billion-query reproduction.
+    if (this.queryId >= 0x7fffffff) {
+      this.stamp.fill(0);
+      this.queryId = 0;
+    }
+    const id = ++this.queryId;
+    const boxes = this.boxes;
+
+    // Gather the candidate lists, then k-way merge them so `out` comes back in
+    // ascending index order — the same order brute force produced.
+    const lists = this.lists;
+    const cursor = this.cursor;
+    lists.length = 0;
+    cursor.length = 0;
+    if (this.spanning.length > 0) {
+      lists.push(this.spanning);
+      cursor.push(0);
+    }
+    const x0 = this.cellX(minX);
+    const x1 = this.cellX(maxX);
+    const z0 = this.cellZ(minZ);
+    const z1 = this.cellZ(maxZ);
+    for (let cz = z0; cz <= z1; cz++) {
+      const row = cz * this.cols;
+      for (let cx = x0; cx <= x1; cx++) {
+        const cell = this.cells[row + cx]!;
+        if (cell.length === 0) continue;
+        lists.push(cell);
+        cursor.push(0);
+      }
+    }
+
+    for (;;) {
+      let best = -1;
+      let bestList = -1;
+      for (let l = 0; l < lists.length; l++) {
+        const c = cursor[l]!;
+        const list = lists[l]!;
+        if (c >= list.length) continue;
+        const v = list[c]!;
+        if (best === -1 || v < best) {
+          best = v;
+          bestList = l;
+        }
+      }
+      if (best === -1) break;
+      cursor[bestList] = cursor[bestList]! + 1;
+      // The same box reached through two cells. Emitted once, at its first turn.
+      if (this.stamp[best] === id) continue;
+      this.stamp[best] = id;
+
+      const b = boxes[best]!;
       if (
         b.maxX > minX &&
         b.minX < maxX &&
@@ -117,6 +280,26 @@ export interface SweepHit {
 /**
  * Ray-vs-slab against the Minkowski sum of `box` and the hull. Returns the
  * entry time in [0,1] along `d` and the surface normal, or null.
+ *
+ * ── Why the entry comparisons are `>=` and not `>` ───────────────────────────
+ *
+ * A hull resting EXACTLY on a face enters it at t = 0. With a strict `>` that
+ * tie leaves `axis` at −1, the function reports no hit, and the caller moves
+ * straight into the surface — to be shoved back out by depenetration on the
+ * next tick, forever. Nothing noticed until M3, because the outcome of the
+ * oscillation is "you stand still against the wall", which is what walking into
+ * a wall looks like anyway.
+ *
+ * It stops being invisible the moment there are stairs. Walking up to a step
+ * puts the hull flush against it — the slide loop parks it there deliberately —
+ * and a flush hull produced no CONTACT, so the step-up in `moveAndSlide` was
+ * never offered the one case it exists for. The player stopped dead at the
+ * first tread of every staircase on the map.
+ *
+ * `>=` reports the flush case as a real hit with a real normal, which it is.
+ * A hull genuinely INSIDE the box still reports nothing — every axis's entry
+ * time is negative there, so none of them beats `tMin`, `axis` stays −1, and
+ * depenetration keeps its job.
  */
 function sweepBox(
   ox: number,
@@ -156,7 +339,7 @@ function sweepBox(
       t2 = tmp;
       s = 1;
     }
-    if (t1 > tMin) {
+    if (t1 >= tMin) {
       tMin = t1;
       axis = 0;
       sign = s;
@@ -179,7 +362,7 @@ function sweepBox(
       t2 = tmp;
       s = 1;
     }
-    if (t1 > tMin) {
+    if (t1 >= tMin) {
       tMin = t1;
       axis = 1;
       sign = s;
@@ -202,7 +385,7 @@ function sweepBox(
       t2 = tmp;
       s = 1;
     }
-    if (t1 > tMin) {
+    if (t1 >= tMin) {
       tMin = t1;
       axis = 2;
       sign = s;
@@ -259,27 +442,56 @@ export interface MoveResult {
   contactCount: number;
 }
 
-/** Reused output so `moveAndSlide` allocates nothing. Copy it if you keep it. */
-const moveResult: MoveResult = {
-  x: 0,
-  y: 0,
-  z: 0,
-  vx: 0,
-  vy: 0,
-  vz: 0,
-  grounded: false,
-  contacts: Array.from({ length: MAX_CONTACTS }, () => ({
-    id: 0,
-    nx: 0,
-    ny: 0,
-    nz: 0,
-    impactSpeed: 0,
+function createMoveResult(): MoveResult {
+  return {
     x: 0,
     y: 0,
     z: 0,
-  })),
-  contactCount: 0,
-};
+    vx: 0,
+    vy: 0,
+    vz: 0,
+    grounded: false,
+    contacts: Array.from({ length: MAX_CONTACTS }, () => ({
+      id: 0,
+      nx: 0,
+      ny: 0,
+      nz: 0,
+      impactSpeed: 0,
+      x: 0,
+      y: 0,
+      z: 0,
+    })),
+    contactCount: 0,
+  };
+}
+
+/** Reused output so `moveAndSlide` allocates nothing. Copy it if you keep it. */
+const moveResult = createMoveResult();
+/** The second candidate path, when a step-up is attempted. See `moveAndSlide`. */
+const steppedResult = createMoveResult();
+
+function copyMoveResult(src: MoveResult, dst: MoveResult): void {
+  dst.x = src.x;
+  dst.y = src.y;
+  dst.z = src.z;
+  dst.vx = src.vx;
+  dst.vy = src.vy;
+  dst.vz = src.vz;
+  dst.grounded = src.grounded;
+  dst.contactCount = src.contactCount;
+  for (let i = 0; i < src.contactCount; i++) {
+    const a = src.contacts[i]!;
+    const b = dst.contacts[i]!;
+    b.id = a.id;
+    b.nx = a.nx;
+    b.ny = a.ny;
+    b.nz = a.nz;
+    b.impactSpeed = a.impactSpeed;
+    b.x = a.x;
+    b.y = a.y;
+    b.z = a.z;
+  }
+}
 
 /**
  * Push the hull out of anything it is already inside, along the axis of least
@@ -381,11 +593,15 @@ function depenetrate(
 const depenOut = { x: 0, y: 0, z: 0 };
 
 /**
- * Integrate one step of motion against static geometry, sliding along contacts.
- * Pure arithmetic and comparisons over a stable box order — reproducible on any
- * engine, which is what prediction depends on.
+ * The collide-and-slide loop, from an already-depenetrated start.
+ *
+ * Split out of `moveAndSlide` so a step-up attempt can run the IDENTICAL solver
+ * from a raised position rather than an approximation of it. Two slightly
+ * different notions of "how far can I get" would be two definitions of where a
+ * wall is, and the step would disagree with the walk.
  */
-export function moveAndSlide(
+function slideInto(
+  out: MoveResult,
   px: number,
   py: number,
   pz: number,
@@ -395,13 +611,11 @@ export function moveAndSlide(
   dt: number,
   hull: Hull,
   world: CollisionWorld,
-  /** Dynamic body to pass through this step. See PROP.yieldTicks. */
-  ignoreId = 0,
+  ignoreId: number,
 ): MoveResult {
-  depenetrate(px, py, pz, hull, world, depenOut, ignoreId);
-  let x = depenOut.x;
-  let y = depenOut.y;
-  let z = depenOut.z;
+  let x = px;
+  let y = py;
+  let z = pz;
   let grounded = false;
   let remaining = dt;
   let contactCount = 0;
@@ -462,7 +676,7 @@ export function moveAndSlide(
     const into = vx * scratchBest.nx + vy * scratchBest.ny + vz * scratchBest.nz;
 
     if (contactCount < MAX_CONTACTS) {
-      const c = moveResult.contacts[contactCount]!;
+      const c = out.contacts[contactCount]!;
       c.id = scratchBest.id;
       c.nx = scratchBest.nx;
       c.ny = scratchBest.ny;
@@ -482,14 +696,168 @@ export function moveAndSlide(
     remaining = remaining * (1 - travel);
   }
 
-  moveResult.x = x;
-  moveResult.y = y;
-  moveResult.z = z;
-  moveResult.vx = vx;
-  moveResult.vy = vy;
-  moveResult.vz = vz;
-  moveResult.grounded = grounded;
-  moveResult.contactCount = contactCount;
+  out.x = x;
+  out.y = y;
+  out.z = z;
+  out.vx = vx;
+  out.vy = vy;
+  out.vz = vz;
+  out.grounded = grounded;
+  out.contactCount = contactCount;
+  return out;
+}
+
+/**
+ * How far a pure translation gets before something stops it, as a fraction.
+ *
+ * One sweep, no sliding: this is used for the two vertical probes of a step-up,
+ * and a step-up that slid sideways on the way up would be a player climbing a
+ * wall diagonally.
+ */
+function sweepTranslate(
+  x: number,
+  y: number,
+  z: number,
+  dx: number,
+  dy: number,
+  dz: number,
+  hull: Hull,
+  world: CollisionWorld,
+  ignoreId: number,
+): number {
+  scratchBoxes.length = 0;
+  world.query(
+    Math.min(x, x + dx) - hull.radius,
+    Math.min(y, y + dy),
+    Math.min(z, z + dz) - hull.radius,
+    Math.max(x, x + dx) + hull.radius,
+    Math.max(y, y + dy) + hull.height,
+    Math.max(z, z + dz) + hull.radius,
+    scratchBoxes,
+  );
+  let t = 1;
+  for (let i = 0; i < scratchBoxes.length; i++) {
+    if (ignoreId !== 0 && scratchBoxes[i]!.id === ignoreId) continue;
+    if (sweepBox(x, y, z, dx, dy, dz, hull, scratchBoxes[i]!, scratchHit)) {
+      if (scratchHit.t < t) t = scratchHit.t;
+    }
+  }
+  return t;
+}
+
+/** Horizontal distance between two points. The step-up's tie-breaker. */
+function flatDist(ax: number, az: number, bx: number, bz: number): number {
+  const dx = bx - ax;
+  const dz = bz - az;
+  return Math.sqrt(dx * dx + dz * dz);
+}
+
+/** Below this much extra travel, a step-up is not worth taking. Metres. */
+const STEP_UP_GAIN_EPS = 1e-4;
+
+/**
+ * Integrate one step of motion against static geometry, sliding along contacts.
+ * Pure arithmetic and comparisons over a stable box order — reproducible on any
+ * engine, which is what prediction depends on.
+ *
+ * ── Step-up, and why M3 needed it ────────────────────────────────────────────
+ *
+ * Until M3 this solver had none, and nothing noticed: the greybox's "steps" are
+ * 0.8 m boxes, a jump clears 0.93 m, and a shooting range is one storey tall. A
+ * DENSE VERTICAL map is the brief's own words for M3's map, and without step-up
+ * the only way up fifteen metres is nineteen jumps — every vertical face,
+ * however low, stops a walking player dead, because sliding removes the whole
+ * component going into the surface and a 12 cm kerb has the same normal a wall
+ * does.
+ *
+ * The implementation is deliberately "run the solver twice and keep the better
+ * answer" rather than a special case inside the slide loop:
+ *
+ *   1. Slide normally.
+ *   2. Sweep up by `stepHeight`, slide again from there with the vertical
+ *      velocity removed, then sweep back down.
+ *   3. Take whichever went FURTHER along the floor plane.
+ *
+ * That has three properties worth the extra sweeps. It cannot climb anything
+ * the raised hull would not fit through, because step two is the same collision
+ * code and not a relaxation of it. It costs nothing on an unobstructed step —
+ * the fast path is a single `flatDist` compare against a move that was not
+ * blocked. And a step-up that ends in mid-air is REJECTED at step three, so
+ * walking off a ledge is still walking off a ledge rather than a hop.
+ *
+ * `stepHeight` is 0 for everything that is not a person. A drone that could
+ * step up would climb the air.
+ */
+export function moveAndSlide(
+  px: number,
+  py: number,
+  pz: number,
+  vx: number,
+  vy: number,
+  vz: number,
+  dt: number,
+  hull: Hull,
+  world: CollisionWorld,
+  /** Dynamic body to pass through this step. See PROP.yieldTicks. */
+  ignoreId = 0,
+  /** Tallest ledge this mover can walk up, metres. 0 disables step-up. */
+  stepHeight = 0,
+): MoveResult {
+  depenetrate(px, py, pz, hull, world, depenOut, ignoreId);
+  const sx = depenOut.x;
+  const sy = depenOut.y;
+  const sz = depenOut.z;
+
+  slideInto(moveResult, sx, sy, sz, vx, vy, vz, dt, hull, world, ignoreId);
+
+  if (stepHeight <= 0) return moveResult;
+  // Nothing was in the way, so there is nothing to step over. This is the
+  // common case and it costs one comparison.
+  if (moveResult.contactCount === 0) return moveResult;
+  // Rising: you cannot step up while you are already going up. Without this a
+  // jump into a wall converts into a climb.
+  if (vy > 0) return moveResult;
+
+  const flat = Math.sqrt(vx * vx + vz * vz);
+  if (flat <= 0) return moveResult;
+
+  const up = sweepTranslate(sx, sy, sz, 0, stepHeight, 0, hull, world, ignoreId);
+  const lift = stepHeight * up - (up < 1 ? SKIN : 0);
+  if (lift <= SKIN) return moveResult;
+
+  // Horizontal only from the raised position: re-applying gravity here would
+  // pull the hull back into the face it is trying to clear.
+  slideInto(steppedResult, sx, sy + lift, sz, vx, 0, vz, dt, hull, world, ignoreId);
+
+  const gained =
+    flatDist(sx, sz, steppedResult.x, steppedResult.z) -
+    flatDist(sx, sz, moveResult.x, moveResult.z);
+  if (gained <= STEP_UP_GAIN_EPS) return moveResult;
+
+  // Back down onto whatever is under the new position. A little further than we
+  // rose, so a step DOWN of the same size lands rather than floats.
+  const drop = lift + stepHeight;
+  const down = sweepTranslate(
+    steppedResult.x,
+    steppedResult.y,
+    steppedResult.z,
+    0,
+    -drop,
+    0,
+    hull,
+    world,
+    ignoreId,
+  );
+  // Nothing underneath: the "step" walked out over a gap. Keep the blocked move
+  // — falling off a ledge must not be turned into a hop over it.
+  if (down >= 1) return moveResult;
+
+  steppedResult.y = steppedResult.y - drop * down + SKIN;
+  // Standing on the tread: no residual vertical motion, and grounded, or the
+  // next tick starts by falling off the step just climbed.
+  steppedResult.vy = 0;
+  steppedResult.grounded = true;
+  copyMoveResult(steppedResult, moveResult);
   return moveResult;
 }
 

@@ -105,6 +105,20 @@ export const MOVE = {
   coyoteTicks: 4,
   /** Downward probe distance used for the grounded test. */
   groundProbe: 0.06,
+  /**
+   * Tallest ledge a walking player climbs without jumping, metres.
+   *
+   * Zero until M3, and nothing noticed: a shooting range is one storey tall and
+   * the greybox's 0.8 m "steps" are just under a jump. A dense vertical map
+   * cannot be traversed that way — see the step-up note in `sim/collision.ts`.
+   *
+   * 0.45 m is a generous stair riser and well under the crouch hull's 1.2 m, so
+   * it can never be used to climb into a gap the player would not fit in. The
+   * raid map's flights use `rise: 0.4`, deliberately inside it: a staircase that
+   * needs the last centimetre of the step height is a staircase that stops
+   * working the day someone tunes this number down.
+   */
+  stepHeight: 0.45,
 } as const;
 
 /**

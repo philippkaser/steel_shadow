@@ -23,6 +23,7 @@ export * from "./ecs/weapon.ts";
 export * from "./map/types.ts";
 export * from "./map/greybox.ts";
 export * from "./map/devroom.ts";
+export * from "./map/spire.ts";
 export * from "./map/registry.ts";
 export * from "./config/registry.ts";
 export * from "./config/content.ts";

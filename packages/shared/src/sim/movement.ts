@@ -481,7 +481,23 @@ export function stepCharacter(
   // server has already shoved the crate — felt as a stick, then a lurch.
   const ignoreId = s.yieldTicks > 0 ? s.yieldPropEid : 0;
 
-  const r = moveAndSlide(s.x, s.y, s.z, s.vx, s.vy, s.vz, dt, hull, world, ignoreId);
+  // Step-up is only offered while the player has something under them. Allowing
+  // it mid-air turns a jump that clips a ledge into a climb, and a fall past a
+  // balcony into a landing on it.
+  const canStep = (s.flags & STATE.Grounded) !== 0 || s.coyoteTicks < MOVE.coyoteTicks;
+  const r = moveAndSlide(
+    s.x,
+    s.y,
+    s.z,
+    s.vx,
+    s.vy,
+    s.vz,
+    dt,
+    hull,
+    world,
+    ignoreId,
+    canStep ? MOVE.stepHeight : 0,
+  );
   s.x = r.x;
   s.y = r.y;
   s.z = r.z;

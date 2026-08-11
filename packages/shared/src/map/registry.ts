@@ -18,6 +18,7 @@
 import type { CollisionWorld } from "../sim/collision.ts";
 import { DEV_ROOM, DEV_ROOM_WORLD } from "./devroom.ts";
 import { GREYBOX_M0, GREYBOX_M0_WORLD } from "./greybox.ts";
+import { SPIRE, SPIRE_WORLD } from "./spire.ts";
 import type { GameMap } from "./types.ts";
 
 interface Entry {
@@ -28,6 +29,7 @@ interface Entry {
 const ENTRIES: Entry[] = [
   { map: GREYBOX_M0, world: GREYBOX_M0_WORLD },
   { map: DEV_ROOM, world: DEV_ROOM_WORLD },
+  { map: SPIRE, world: SPIRE_WORLD },
 ];
 
 const BY_ID = new Map<number, Entry>(ENTRIES.map((e) => [e.map.id, e]));
