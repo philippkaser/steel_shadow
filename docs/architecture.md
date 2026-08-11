@@ -2887,7 +2887,18 @@ That falls out of `ExplosionSpec` being a shared type rather than a field on
 `ThrowableConfig`: the code that decides who a blast hurts cannot tell whether
 it came from something somebody threw.
 
-### 28.5 Three meshes that would not rasterise — UNRESOLVED
+### 28.5 Three meshes that would not rasterise — SOLVED in §29.1
+
+**The record below is what was known at the time and it was wrong about the
+scope.** The cause was `Matrix4.lookAt`'s argument order, the meshes were never
+the problem, and it had been eating the muzzle flash since M1. §29.1 has it.
+Kept as written because the shape of the investigation is the lesson: every
+piece of state was verified correct, in a real browser, and every one of those
+checks passed — because the bug was in a value none of them looked at.
+
+<details>
+<summary>What was believed at the time</summary>
+
 
 This is a defect, it is in the tree, and it is written down here rather than
 quietly left out.
@@ -2923,9 +2934,13 @@ only part of an explosion that says how big it was.
 above says the dust pool did not draw it either. Whatever this is, it is one
 bug and it is upstream of all of it.
 
+</details>
+
+The last paragraph was the only fully correct sentence in the section: it was
+one bug, and it was upstream of all of it.
+
 ### 28.6 What this left open
 
-- The shockwave ring, and the render bug behind §28.5.
 - Audio, which was already blocking and now has four more events wanting it —
   a bounce, a fuse, a detonation and a mine arming.
 - Smoke does not yet block AI perception. It blocks a player's SIGHT because it
@@ -2936,3 +2951,236 @@ bug and it is upstream of all of it.
   anything else would be a lie.
 - Barrels are every fourth crate rather than map-authored placement, which is
   right for proving the chain and wrong for a real map.
+
+---
+
+## 29. The throwables polish pass, and the billboard that faced backwards
+
+Five complaints from a play session — "they don't fly far", "the effects are
+weak", "the seekers don't form a dome and the tracing looks boring", "the laser
+mine doesn't stick to walls and uses the death laser from the weapon instead of
+its own thin red one", "the smoke doesn't spawn smoke". Four of the five were
+throwable problems. The fifth was not a throwable problem at all, and finding
+that out is most of this section.
+
+### 29.1 Every full billboard in the game faced away from the camera
+
+`§28.5` recorded three meshes that would not rasterise, with every piece of
+state verified correct in a real browser and no explanation. The explanation is
+one line, it was present since M1, and it was never about those meshes.
+
+Seven call sites in `useCombatFrame.ts` built a camera-facing quad like this:
+
+```ts
+quaternion.setFromRotationMatrix(matrix.lookAt(position, cameraPos, up));
+```
+
+`Matrix4.lookAt(eye, target, up)` builds its +z as `eye − target`. With the
+PARTICLE as the eye that is `position − cameraPos`, which points **away** from
+the viewer. A `planeGeometry`'s front face is +z, so every one of those quads
+presented its back face and `FrontSide` culling deleted it before rasterisation.
+
+The trap is that `Object3D.lookAt` — the thing everyone reaches for, and the
+thing this was written from memory of — passes its arguments the OTHER WAY
+ROUND internally (`_m1.lookAt(_target, _position, up)`). Same method name, same
+three vectors, opposite convention, and no error either way.
+
+What was invisible, for two milestones: the muzzle flash, the impact burst, the
+impact dust, the beam's contact orb, the beam's emitter flare, the charge orb
+and the arcs. The frame check has been reporting `firing 0` at 0.55% accent
+since the fix and reported essentially nothing before it, which is the muzzle
+flash arriving.
+
+Two things are worth extracting from how long this survived:
+
+- **Every check that was run passed, because none of them looked at the
+  rotation.** Mesh in the graph, `visible`, not frustum-culled, `count` right,
+  matrices "valid, orthogonal, correctly scaled, and project to the middle of
+  the frame" — all true. An orthogonal matrix that is rotated 180° about the
+  wrong axis is still orthogonal, still correctly scaled, and still in the right
+  place. The one question nobody asked was which way it FACED.
+- **It hid behind the things that did work.** The beams use
+  `cylindricalBillboard`, which is a different function and is correct; the
+  decals use `Matrix4.makeBasis`. So the frame always had *something* on it when
+  a weapon fired, and "the muzzle flash is a bit weak" is not a bug report
+  anyone files.
+
+`faceCamera` now lives beside `cylindricalBillboard` in `render/billboard.ts`,
+for the reason that file already existed: the other billboard was wrong in
+exactly this shape of way, and a test of one dot product would have caught
+either. `billboard.test.ts` asserts the front face points **at** the camera —
+not merely on the correct side — across five camera positions including both
++y poles.
+
+### 29.2 A thrown body is not a jumping player
+
+Every throwable carried `body.gravity: 22`. That is `MOVE.gravity`, tuned so a
+jump peaks at the right height and feels right coming down, and it has nothing
+to do with a grenade. With `dragPerSec: 0.2` on top, a level throw travelled
+about eight metres — a lob, not a throw, and no amount of arm animation fixes a
+number.
+
+Gravity is 15 now, drag is 0.05, and the speeds went up. A level frag throw
+covers 28 m measured in a browser and 18–45 m asserted in a test. The test is a
+band rather than a value, because the exact distance is a feel decision and the
+test's job is to stop the next silent regression; there is also a test that
+simply reads the configs and fails any throwable whose gravity is above 18,
+which names the regression rather than its symptom.
+
+### 29.3 `sticky` — and why `restitution: 0` was not already it
+
+The mine had `restitution: 0, friction: 0.1`, which cancels the velocity the
+body has **at the moment of contact**. Gravity is then applied at the top of the
+next step, so a mine against a wall immediately starts falling down it, and
+`restSpeed` only catches it once it has slid. Where a mine IS is the trap, so
+this is not a cosmetic difference: a mine that slid to the floor put its wire
+straight up out of the corner instead of across the doorway.
+
+`ProjectileMaterial.sticky` ends the flight on first contact, before the
+reflection, and fixes the contact normal — which is what `alignYTo` turns into
+the wire's direction. One flag, one branch, one config field.
+
+### 29.4 The client rotated by the conjugate
+
+Found by the test written for §29.3. `updateMineBeams` derived the wire's
+direction by rotating +Y by the mine's replicated orientation, using
+
+```ts
+const dx = 2 * (ox * oy + ow * oz);   // should be 2(xy − wz)
+const dz = 2 * (oy * oz - ow * ox);   // should be 2(yz + wx)
+```
+
+which is the second column of the **transpose** — the conjugate rotation. On a
+floor mine the quaternion is the identity and the two agree exactly, so it was
+correct in every case anybody had looked at, and mirrored on every wall and
+ceiling. "The mine doesn't stick to walls" was partly this: it stuck, and then
+pointed the one thing that proves it into the masonry.
+
+### 29.5 The dome
+
+Seekers fanned out on a jittered cone and then fell. Six grenades scattered on
+the floor is not area denial — there is nothing to walk around, because there is
+nothing to see.
+
+Each seeker now gets a **station**: a point on a hemisphere of `domeRadiusM`
+around the burst, placed by a golden-angle spiral so seven of them spread over
+the shell instead of forming a ring. The launch velocity points at the station,
+so the fan and the dome are one motion. `steerTowards` was already the
+mechanism and the approach speed is proportional to the remaining distance, so
+a seeker settles rather than orbiting and there is no "arrived" state to be in.
+Gravity is cancelled while stationing, exactly as it already was while chasing.
+
+It gives up. `stationPatienceTicks` of no improvement in closest approach and
+the seeker adopts wherever it is — CLAUDE.md's rule about bounding an attempt on
+progress rather than on arrival, and necessary here because a dome thrown at a
+corner puts half its stations inside the wall. A test with a 1.5 m ceiling
+asserts every seeker has stopped moving rather than grinding upward.
+
+### 29.6 The tracing, and what a 15 cm object looks like at 20 m
+
+A seeker is a 15 cm sphere at 9 m/s against a 320×180 internal target: one
+pixel, sometimes two. Seven of them holding a dome is seven pixels of the most
+interesting thing on screen, which is the same discovery §27.3 made about a
+0.38 m beam.
+
+`Effects.seekerTrail` is a per-seeker pair of clocks — motor sparks into the
+debris pool, exhaust into the dust pool — fed from the replicated position once
+a frame, with the velocity derived from the previous frame rather than
+replicated. Both are clocks with the remainder carried, never per-frame
+probabilities. Per-seeker state is a `Map` keyed on entity id rather than a
+pool, because recycling the oldest slot would hand a seeker somebody else's
+previous position and spray a frame of exhaust across the room; it is swept
+every frame against a stamp, the same way anything else that tracks named
+entities has to be.
+
+The result draws the dome in the air, which is the point. The first tuning was
+too dense — it closed into a solid bowl, and blocking sight is the VL-9's job —
+so the exhaust is six puffs a second at 13 cm rather than nine at 22.
+
+### 29.7 The tripwire is not the ARC-90
+
+`Beam` is the right machine for a standing line refreshed every frame, and the
+mine reused it. The reuse went one step too far and took the ARC-90's
+*appearance* with it: a 1.35 m amber column out of a 16 cm canister, in the
+accent of the weapon that kills six people through a wall.
+
+`BEAM_STYLE` forks the look at one field. The tripwire is one thin quad, a lamp
+on the mine and a dot where it lands — two meshes against the discharge's four,
+because the whole point of it is that it is one line. Arcs are gated on
+`Discharge`, or a mine sat there throwing 68 filaments a second forever.
+
+The hue is `ACCENT.bloodFresh`, which is **not** a sixth colour — it is entry 2
+on art-direction §4's list of five — but it is a reuse worth stating: "danger"
+and "someone is bleeding" are now the same stop. Both are the same warning and
+the contexts never overlap, so it is defensible, but it is an art-direction call
+and it should be made by the art director rather than inherited from a render
+decision. The alternatives were a red of its own (the sixth colour the budget
+forbids) or the team hues, which is where §4 actually files gear accents and
+which is not red.
+
+It is drawn ADDITIVE, and that is what makes it work at all. §4 measures
+`bloodFresh` at 1.13:1 against mid-grey — as a surface it is nearly invisible —
+but a tripwire is not a surface. It adds its own luminance to a dark room, so
+the contrast ratio that governs blood on a wall does not apply to it.
+
+**Width is a resolution number, and it was measured.** Counting the wire's own
+pixels in a captured frame at the range station: 3.5 cm gave 64, 9 cm gave 64,
+15 cm gave 2192, 24 cm gave 2432. That is not a curve, it is a cliff — below
+about 12 cm the wire is sub-pixel for its whole length and renders as nothing,
+with the emitter lamp the only tell that a mine is there. 18 cm is above it with
+margin. §27.3 found the same cliff on the ARC-90 and drew the same conclusion:
+narrower is not subtler, it is absent.
+
+### 29.8 A grace period spent in render seconds
+
+Found while chasing the tripwire. `beamHoldSeconds` is 0.12 — "three ticks
+without a sample" — and it was decremented by the render `dt`. On any machine
+below about 25 fps a whole grace period elapses inside one frame, so every beam
+in the game switches off between refreshes. The tripwire made it obvious because
+it is refreshed from local state every single frame and still strobed; the
+ARC-90 has exactly the same bug and hides it behind a high frame rate.
+
+Same family as the decay rules CLAUDE.md already lists: a duration consumed at
+frame rate is a feature that quietly stops existing when the machine is having a
+bad time. The decrement is clamped to half the grace, so a beam always survives
+at least two frames whatever the frame rate; what actually ENDS a beam is the
+explicit `endBeam` on the tick its amp runs dry, which was always there.
+
+### 29.9 The blast
+
+Everything an explosion throws still comes out of the pools a rifle round
+already uses — that part of §28 was right and is unchanged. What changed is the
+population:
+
+- The fireball is **two** quads, a wide soft one and a small hard core that dies
+  first, for the reason the muzzle flash is a three-stop ramp. One value reads
+  as a lamp switching on.
+- Debris is two populations out of one pool — slow heavy shrapnel and fast light
+  sparks. One population reads as gravel however many of it there are.
+- The smoke column is a STACK of puffs up the vertical, each higher, wider,
+  slower and later than the one below, scattered off the axis so it has a width.
+  One puff at the centre is a disc.
+- The shockwave front is back, on the base layer. It is the only part that says
+  how BIG the thing was. Luminance rather than accent, and that is a budget
+  decision as much as an art one: it reaches the blast's real radius, and a
+  6.5 m annulus filling the near field on the accent layer would spend the whole
+  3% on one grenade. A pressure front is not fire. `makeRingTexture` was built
+  out of the muzzle ramp and is built out of `RAMP` stops now.
+- `blastFrontSpeed` is 24 m/s rather than 34, so a frag's front takes 0.27 s to
+  arrive instead of 0.19 — eleven frames at 60 fps reads as a flash, not a wave.
+
+`MAX_DEBRIS` is sized off the explosion now (320) rather than off the rifle
+round, because the biggest blast in the game throws 188 pieces and a barrel
+chaining into a second barrel should not eat the rounds being fired at it.
+
+### 29.10 What this left open
+
+- The blast's smoke column and the seeker exhaust both draw from `MAX_DUST`,
+  which is 220. Two smoke grenades plus a barrel chain plus a swarm would
+  contend. Nothing has been measured under that load.
+- The whole of §28.6 still stands, minus the shockwave ring.
+- The tripwire's hue is a reuse of the blood stop and wants an art-direction
+  decision — see §29.7.
+- Nothing here is signed off by eye. Every number is a `leva` value, the
+  measured ones say what they were measured against, and the rest are still a
+  live slider waiting for a person to sit with them.

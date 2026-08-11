@@ -696,7 +696,13 @@ export function FeelLab({ raidHttpUrl }: FeelLabProps) {
         blastFlashPerMetre: slider(feel.view.blastFlashPerMetre, 0.1, 3, 0.05, (v) => {
           feel.view.blastFlashPerMetre = v;
         }),
-        blastDebrisPerMetre: slider(feel.view.blastDebrisPerMetre, 0, 20, 1, (v) => {
+        blastCoreFrac: slider(feel.view.blastCoreFrac, 0.05, 1, 0.01, (v) => {
+          feel.view.blastCoreFrac = v;
+        }),
+        blastCoreSecondsFrac: slider(feel.view.blastCoreSecondsFrac, 0.1, 1, 0.05, (v) => {
+          feel.view.blastCoreSecondsFrac = v;
+        }),
+        blastDebrisPerMetre: slider(feel.view.blastDebrisPerMetre, 0, 30, 1, (v) => {
           feel.view.blastDebrisPerMetre = v;
         }),
         blastDebrisSpeed: slider(feel.view.blastDebrisSpeed, 1, 60, 1, (v) => {
@@ -705,11 +711,28 @@ export function FeelLab({ raidHttpUrl }: FeelLabProps) {
         blastDebrisSeconds: slider(feel.view.blastDebrisSeconds, 0.1, 3, 0.05, (v) => {
           feel.view.blastDebrisSeconds = v;
         }),
+        /* Sparks are the same pool as the shrapnel and a different population:
+           more, faster, gone sooner. One population reads as gravel. */
+        blastSparkPerMetre: slider(feel.view.blastSparkPerMetre, 0, 40, 1, (v) => {
+          feel.view.blastSparkPerMetre = v;
+        }),
+        blastSparkSpeed: slider(feel.view.blastSparkSpeed, 1, 120, 1, (v) => {
+          feel.view.blastSparkSpeed = v;
+        }),
+        blastSparkSeconds: slider(feel.view.blastSparkSeconds, 0.05, 2, 0.01, (v) => {
+          feel.view.blastSparkSeconds = v;
+        }),
         blastSmokePerMetre: slider(feel.view.blastSmokePerMetre, 0.1, 4, 0.05, (v) => {
           feel.view.blastSmokePerMetre = v;
         }),
         blastSmokeSeconds: slider(feel.view.blastSmokeSeconds, 0.2, 8, 0.1, (v) => {
           feel.view.blastSmokeSeconds = v;
+        }),
+        blastSmokePuffs: slider(feel.view.blastSmokePuffs, 1, 12, 1, (v) => {
+          feel.view.blastSmokePuffs = v;
+        }),
+        blastSmokeRisePerMetre: slider(feel.view.blastSmokeRisePerMetre, 0, 2, 0.05, (v) => {
+          feel.view.blastSmokeRisePerMetre = v;
         }),
         /* The smoke grenade. A cloud is drawn out of the DUST pool, so its
            density is an emission RATE times a puff LIFETIME rather than a
@@ -732,6 +755,59 @@ export function FeelLab({ raidHttpUrl }: FeelLabProps) {
         }),
         smokeRiseMps: slider(feel.view.smokeRiseMps, 0, 1, 0.01, (v) => {
           feel.view.smokeRiseMps = v;
+        }),
+      },
+      { collapsed: true },
+    ),
+
+    /**
+     * The mine's tripwire and the swarm's seekers.
+     *
+     * Both are answers to the same problem: a 16 cm device that has to be
+     * legible across a room at a 320×180 internal resolution. The wire is the
+     * mine's silhouette and the trail is the seeker's, and neither weapon is
+     * readable without them.
+     */
+    "throwable tells": folder(
+      {
+        wireWidthMetres: slider(feel.view.wireWidthMetres, 0.005, 0.3, 0.005, (v) => {
+          feel.view.wireWidthMetres = v;
+        }),
+        wireOpacity: slider(feel.view.wireOpacity, 0, 1, 0.01, (v) => {
+          feel.view.wireOpacity = v;
+        }),
+        wireEmitterMetres: slider(feel.view.wireEmitterMetres, 0.02, 1, 0.01, (v) => {
+          feel.view.wireEmitterMetres = v;
+        }),
+        wireEndMetres: slider(feel.view.wireEndMetres, 0.02, 1, 0.01, (v) => {
+          feel.view.wireEndMetres = v;
+        }),
+        wirePulse: slider(feel.view.wirePulse, 0, 1, 0.01, (v) => {
+          feel.view.wirePulse = v;
+        }),
+        wirePulseHz: slider(feel.view.wirePulseHz, 0.1, 12, 0.1, (v) => {
+          feel.view.wirePulseHz = v;
+        }),
+        seekerTrailHz: slider(feel.view.seekerTrailHz, 0, 120, 1, (v) => {
+          feel.view.seekerTrailHz = v;
+        }),
+        seekerTrailSeconds: slider(feel.view.seekerTrailSeconds, 0.05, 2, 0.01, (v) => {
+          feel.view.seekerTrailSeconds = v;
+        }),
+        seekerTrailSize: slider(feel.view.seekerTrailSize, 0.01, 0.4, 0.005, (v) => {
+          feel.view.seekerTrailSize = v;
+        }),
+        seekerTrailSpeed: slider(feel.view.seekerTrailSpeed, 0, 12, 0.1, (v) => {
+          feel.view.seekerTrailSpeed = v;
+        }),
+        seekerPuffHz: slider(feel.view.seekerPuffHz, 0, 40, 1, (v) => {
+          feel.view.seekerPuffHz = v;
+        }),
+        seekerPuffSeconds: slider(feel.view.seekerPuffSeconds, 0.1, 4, 0.05, (v) => {
+          feel.view.seekerPuffSeconds = v;
+        }),
+        seekerPuffSize: slider(feel.view.seekerPuffSize, 0.02, 1, 0.01, (v) => {
+          feel.view.seekerPuffSize = v;
         }),
       },
       { collapsed: true },

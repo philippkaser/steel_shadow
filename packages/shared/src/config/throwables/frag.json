@@ -4,23 +4,24 @@
   "kind": "explosive",
   "carried": 2,
   "fuseTicks": 45,
-  "throwSpeed": 17,
-  "throwUpBias": 0.16,
+  "throwSpeed": 26,
+  "throwUpBias": 0.2,
   "cookable": true,
   "body": {
     "radius": 0.09,
-    "gravity": 22,
-    "restitution": 0.32,
-    "friction": 0.55,
-    "dragPerSec": 0.2,
-    "restSpeed": 0.7
+    "gravity": 15,
+    "restitution": 0.34,
+    "friction": 0.6,
+    "dragPerSec": 0.05,
+    "restSpeed": 0.7,
+    "sticky": false
   },
   "explosion": {
     "damage": 120,
     "lethalRadiusM": 2.2,
     "radiusM": 6.5,
-    "impulseNs": 170,
-    "trauma": 0.95
+    "impulseNs": 260,
+    "trauma": 1
   },
   "assets": { "world": "grenade.glb" },
   "audio": { "bounce": "frag_bounce", "detonate": "frag_boom" }

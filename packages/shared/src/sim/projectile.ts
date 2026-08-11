@@ -52,6 +52,23 @@ export interface ProjectileMaterial {
   readonly dragPerSec: number;
   /** Below this speed after a bounce, the body is considered at rest. */
   readonly restSpeed: number;
+  /**
+   * Stops DEAD on its first contact, wherever that is.
+   *
+   * Not the same thing as `restitution: 0, friction: 0`, and the difference is
+   * the whole of "the mine does not stick to walls". Those two numbers cancel
+   * the velocity the body had at the moment of contact — but gravity is applied
+   * at the top of the NEXT step, so a body resting against a vertical surface
+   * immediately starts falling down it, and `restSpeed` only catches it once it
+   * has already slid. A mine has to stay on the wall it hit, at the height it
+   * hit it, because where it is IS the trap.
+   *
+   * It also fixes the normal at the moment of contact, which is what
+   * `alignYTo` turns into the tripwire's direction. A mine that slid to the
+   * floor first would shine straight up out of the corner instead of across
+   * the room.
+   */
+  readonly sticky: boolean;
 }
 
 export interface ProjectileState {
@@ -199,6 +216,16 @@ export function stepProjectile(
     s.nz = bnz;
     s.hitId = bid;
     s.hits++;
+
+    // A sticky body's flight ends here, on the surface it touched, with the
+    // normal of that surface. Before the reflection, not after — see `sticky`.
+    if (m.sticky) {
+      s.vx = 0;
+      s.vy = 0;
+      s.vz = 0;
+      s.resting = true;
+      return;
+    }
 
     // Reflect. `into` is negative when approaching, so the bounce ADDS
     // `-(1 + e) * into` along the normal: at e = 0 that cancels the approach

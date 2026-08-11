@@ -85,7 +85,7 @@ import {
   fitDecalToCube,
   fitDecalToWorld,
 } from "./decals.ts";
-import { LOCAL_BEAM_SHOOTER, effects } from "./effects.ts";
+import { BEAM_STYLE, LOCAL_BEAM_SHOOTER, effects } from "./effects.ts";
 import { InputSampler } from "./input.ts";
 import { gameState } from "./state.ts";
 
@@ -799,11 +799,14 @@ export class GameClient {
   /**
    * A live mine's tripwire, refreshed every frame it is armed.
    *
-   * Reuses the DISCHARGE BEAM pool, keyed on the mine's entity id. That is not
-   * a shortcut — a mine's beam and the ARC-90's are the same object: a column
-   * of the same accent from an emitter to whatever stops it, refreshed rather
-   * than spawned, with a contact glow where it lands. `Beam` is keyed on a
-   * "shooter" precisely so anything can own one.
+   * Reuses the beam MACHINERY, keyed on the mine's entity id — a standing line
+   * from an emitter to whatever stops it, refreshed rather than spawned.
+   * `Beam` is keyed on a "shooter" precisely so anything can own one.
+   *
+   * It does NOT reuse the ARC-90's appearance, which is what it did when it
+   * shipped: a 1.35 m amber column out of a 16 cm canister, in the accent of
+   * the weapon that kills six people through a wall. `BEAM_STYLE.Tripwire` is
+   * the fork — one thin red line, a lamp on the mine, a dot where it lands.
    *
    * The DIRECTION comes from the mine's replicated orientation — its local +Y
    * is the surface it stuck to (`alignYTo` on the server) — so no field was
@@ -820,14 +823,44 @@ export class GameClient {
         effects.endBeam(r.eid);
         continue;
       }
-      // Rotate +Y by the mine's orientation. Written out rather than through
-      // three.js because this file may not import an engine.
+      // Rotate +Y by the mine's orientation — the second column of the rotation
+      // matrix. Written out rather than through three.js because this file may
+      // not import an engine.
+      //
+      // The signs are the whole of it, and they were BACKWARDS: `2(xy + wz)`
+      // and `2(yz − wx)` is the second column of the TRANSPOSE, which is the
+      // conjugate rotation. On a floor mine the quaternion is the identity and
+      // the two agree exactly, so it looked correct in every test anyone did —
+      // and on a WALL mine it shone the wire into the wall instead of across
+      // the room. "The mine doesn't stick to walls" was partly this: it did
+      // stick, and then pointed the one thing that proves it at the masonry.
       const { ox, oy, oz, ow } = r;
-      const dx = 2 * (ox * oy + ow * oz);
+      const dx = 2 * (ox * oy - ow * oz);
       const dy = 1 - 2 * (ox * ox + oz * oz);
-      const dz = 2 * (oy * oz - ow * ox);
+      const dz = 2 * (oy * oz + ow * ox);
       const t = raycastWorld(this.collision, r.x, r.y, r.z, dx, dy, dz, cfg.mine.beamRangeM);
-      effects.beam(r.eid, r.x, r.y, r.z, dx, dy, dz, t >= 0 ? t : cfg.mine.beamRangeM);
+      effects.beam(
+        r.eid,
+        r.x, r.y, r.z,
+        dx, dy, dz,
+        t >= 0 ? t : cfg.mine.beamRangeM,
+        BEAM_STYLE.Tripwire,
+      );
+    }
+  }
+
+  /**
+   * Every live seeker's motor trail.
+   *
+   * Beside `updateMineBeams` and for the same structural reason: both are
+   * per-frame reads of replicated state that feed the effect layer, and
+   * neither is an event. The seeker's velocity is derived inside `effects`
+   * from the position it was given last frame — see `seekerTrail`.
+   */
+  private updateSeekerTrails(dt: number): void {
+    for (const r of gameState.remotes.values()) {
+      if (r.archetype !== ARCHETYPE.Seeker) continue;
+      effects.seekerTrail(r.eid, r.x, r.y, r.z, dt);
     }
   }
 
@@ -902,6 +935,7 @@ export class GameClient {
     // mine's tripwire is a level, so it has to be restated every frame for the
     // same reason the ARC-90's is.
     this.updateMineBeams();
+    this.updateSeekerTrails(dt);
     effects.update(dt);
 
     // --- fixed-step simulation -------------------------------------------

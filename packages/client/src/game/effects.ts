@@ -31,9 +31,16 @@ export const MAX_DAMAGE_MARKS = 8;
  *
  * 24 debris per pool at up to 12 pieces per impact is two overlapping impacts
  * before recycling starts, which at 250 RPM is 0.5 s of fire.
+ *
+ * The debris pool is sized off the EXPLOSION rather than off the rifle round,
+ * because a blast throws two populations out of it — slow shrapnel and fast
+ * sparks — and the biggest one in the game is a 7.5 m barrel at 9 + 16 pieces
+ * per metre, which is 188. 320 leaves a barrel chaining into a second barrel
+ * without eating the rounds being fired at it. Bursts likewise: an explosion is
+ * two of them now (fireball plus core), so a chain of four is eight.
  */
-export const MAX_BURSTS = 24;
-export const MAX_DEBRIS = 192;
+export const MAX_BURSTS = 32;
+export const MAX_DEBRIS = 320;
 /**
  * Dust, and the smoke clouds that share the pool with it.
  *
@@ -345,8 +352,31 @@ export interface Dust {
  * full brightness for the whole of its existence — an energy weapon that dims
  * between ticks is an energy weapon with a frame-rate problem.
  */
+/**
+ * What a beam LOOKS like. Not what it does — the sim does not have beams.
+ *
+ * `Beam` is the right machine for anything that is a standing line refreshed
+ * every frame rather than an event: an emitter, a direction, a distance and a
+ * grace period. That machine was reused for the mine's tripwire and the reuse
+ * went one step too far, because it took the ARC-90's *appearance* with it — a
+ * 1.35 m amber column coming out of a 16 cm canister, drawn in the same accent
+ * as the weapon that kills six people through a wall.
+ *
+ * So the geometry stays shared and the look forks here, at one field. A third
+ * style is a third case in `useCombatFrame` and a pair of constants.
+ */
+export const BEAM_STYLE = {
+  /** The ARC-90. A hot core in a wide sheath, with flares at both ends. */
+  Discharge: 0,
+  /** The TW-1's tripwire. One thin line, a lamp at the mine, a dot where it
+   *  lands. Nearly missable on purpose — a trap you cannot miss is a wall. */
+  Tripwire: 1,
+} as const;
+
 export interface Beam {
   active: boolean;
+  /** `BEAM_STYLE`. Decides the meshes, the width and the accent. */
+  style: number;
   /** Entity id of the shooter. 0 is the local player's own beam. */
   shooter: number;
   x: number;
@@ -448,6 +478,7 @@ function makeDust(): Dust {
 function makeBeam(): Beam {
   return {
     active: false,
+    style: BEAM_STYLE.Discharge,
     shooter: -1,
     x: 0,
     y: 0,
@@ -591,6 +622,21 @@ export class Effects {
   private arcClock = 0;
   /** The same, for the wind-up, whose rate rises with the charge. */
   private chargeArcCredit = 0;
+
+  /**
+   * Per-seeker trail state, keyed on entity id. See `seekerTrail`.
+   *
+   * A `Map` rather than a pool because seekers are named by the server and a
+   * trail belongs to one of them: recycling the oldest slot — which is what
+   * `take` does — would hand a seeker somebody else's previous position and
+   * spray a frame of exhaust across the room between the two.
+   */
+  private readonly seekerTrails = new Map<
+    number,
+    { x: number; y: number; z: number; sparkCredit: number; puffCredit: number; seen: number }
+  >();
+  /** Bumped once per `update`. The seeker sweep's liveness test. */
+  private frameStamp = 0;
 
   private take<T extends { active: boolean; life: number }>(pool: T[]): T {
     let oldest = pool[0]!;
@@ -880,67 +926,125 @@ export class Effects {
       return;
     }
 
-    // The flash, at the centre and scaled to the blast.
-    const b = this.take(this.bursts);
-    b.active = true;
-    b.x = x;
-    b.y = y;
-    b.z = z;
-    // No normal to hold it off: an airburst is not attached to a surface, so it
-    // is a billboard hanging in space and the offset would push it sideways.
-    b.nx = 0;
-    b.ny = 0;
-    b.nz = 0;
-    b.size = radius * v.blastFlashPerMetre;
-    b.life = 1;
-    b.decayPerSec = 1 / Math.max(0.001, v.impactBurstSeconds * 2.2);
+    // The fireball, and the white-hot core inside it. Two quads, for the same
+    // reason the muzzle flash is a three-stop ramp: a single-value flash reads
+    // as a lamp switching on, and a small hard centre inside a wide soft one
+    // reads as something detonating. The core dies first, which is the part the
+    // eye actually reads as "that was violent".
+    //
+    // No normal to hold either off: an airburst is not attached to a surface,
+    // so it is a billboard hanging in space and the offset would push it
+    // sideways.
+    const fire = radius * v.blastFlashPerMetre;
+    const fireSeconds = v.impactBurstSeconds * 2.2;
+    for (const [size, seconds] of [
+      [fire, fireSeconds],
+      [fire * v.blastCoreFrac, fireSeconds * v.blastCoreSecondsFrac],
+    ] as const) {
+      const b = this.take(this.bursts);
+      b.active = true;
+      b.x = x;
+      b.y = y;
+      b.z = z;
+      b.nx = 0;
+      b.ny = 0;
+      b.nz = 0;
+      b.size = size;
+      b.life = 1;
+      b.decayPerSec = 1 / Math.max(0.001, seconds);
+    }
 
-    // Shrapnel, scaled by the radius so a barrel throws more than a seeker.
+    // Shrapnel and sparks, scaled by the radius so a barrel throws more than a
+    // seeker. Two populations out of one pool: the slow heavy one is what the
+    // blast threw, the fast light one is the blast coming apart. One population
+    // reads as gravel however many of it there are.
+    //
     // Thrown into a full SPHERE rather than a hemisphere: an explosion has no
     // surface to come off, which is exactly the difference between this and
     // `impact`.
-    const count = Math.round(v.blastDebrisPerMetre * radius);
+    this.blastDebris(
+      x, y, z,
+      Math.round(v.blastDebrisPerMetre * radius),
+      v.blastDebrisSpeed,
+      v.blastDebrisSeconds,
+      v.impactDebrisSize,
+    );
+    this.blastDebris(
+      x, y, z,
+      Math.round(v.blastSparkPerMetre * radius),
+      v.blastSparkSpeed,
+      v.blastSparkSeconds,
+      v.impactDebrisSize * 0.55,
+    );
+
+    // The column of smoke it leaves. A STACK of puffs, each one higher, bigger,
+    // slower and later than the one below — which is what a column is, and what
+    // one disc at the centre never was. Still the dust pool, still no new mesh.
+    const puffs = Math.max(1, Math.round(v.blastSmokePuffs));
+    for (let k = 0; k < puffs; k++) {
+      const t = puffs === 1 ? 0 : k / (puffs - 1);
+      const u = hash32(this.debrisSeed, k, 0x6ad1) / 4294967296;
+      const p = this.take(this.dust);
+      p.active = true;
+      // Scattered off the axis by a fraction of the radius, so the column has a
+      // width rather than being a totem pole of concentric discs.
+      const theta = (hash32(this.debrisSeed, k, 0x1b93) / 4294967296) * 6.283185307179586;
+      const off = radius * 0.22 * t;
+      p.x = x + Math.cos(theta) * off;
+      p.y = y + radius * v.blastSmokeRisePerMetre * t;
+      p.z = z + Math.sin(theta) * off;
+      p.nx = 0;
+      p.ny = 1;
+      p.nz = 0;
+      p.size = radius * v.blastSmokePerMetre * (0.55 + t * 0.75);
+      p.life = 1;
+      p.decayPerSec =
+        1 / Math.max(0.001, v.blastSmokeSeconds * (0.6 + t * 0.7) * (0.8 + u * 0.4));
+    }
+    this.debrisSeed++;
+
+    // An electrical blast arcs; an incendiary one does not.
+    if (kind === EXPLOSION_KIND_ARC) this.arcBurst(x, y, z, 0, 1, 0, 5, false);
+  }
+
+  /**
+   * One population of blast debris. Shared by the shrapnel and the sparks.
+   *
+   * Split out because the two differ only in count, speed, lifetime and size —
+   * which is the definition of the same effect twice, and writing it twice is
+   * how the two silently drift into being two effects.
+   */
+  private blastDebris(
+    x: number,
+    y: number,
+    z: number,
+    count: number,
+    speed: number,
+    seconds: number,
+    size: number,
+  ): void {
     for (let k = 0; k < count; k++) {
       const d = this.take(this.debris);
-      const h1 = hash32(this.debrisSeed, k, 0x2c19);
-      const h2 = hash32(this.debrisSeed, k, 0x9b7f);
-      const h3 = hash32(this.debrisSeed, k, 0x40a3);
-      const u1 = h1 / 4294967296;
-      const u2 = h2 / 4294967296;
-      const u3 = h3 / 4294967296;
+      const u1 = hash32(this.debrisSeed, k, 0x2c19) / 4294967296;
+      const u2 = hash32(this.debrisSeed, k, 0x9b7f) / 4294967296;
+      const u3 = hash32(this.debrisSeed, k, 0x40a3) / 4294967296;
       const theta = u1 * 6.283185307179586;
       const cosPhi = u2 * 2 - 1;
       const sinPhi = Math.sqrt(Math.max(0, 1 - cosPhi * cosPhi));
-      const speed = v.blastDebrisSpeed * (0.4 + u3 * 0.9);
+      const s = speed * (0.4 + u3 * 0.9);
       d.active = true;
       d.x = x;
       d.y = y;
       d.z = z;
-      d.vx = Math.cos(theta) * sinPhi * speed;
-      d.vy = cosPhi * speed + speed * 0.25;
-      d.vz = Math.sin(theta) * sinPhi * speed;
+      d.vx = Math.cos(theta) * sinPhi * s;
+      d.vy = cosPhi * s + s * 0.25;
+      d.vz = Math.sin(theta) * sinPhi * s;
       d.blood = false;
-      d.size = v.impactDebrisSize * (0.8 + u3 * 1.2);
+      d.size = size * (0.8 + u3 * 1.2);
       d.life = 1;
-      d.decayPerSec = 1 / Math.max(0.001, v.blastDebrisSeconds * (0.6 + u2 * 0.8));
+      d.decayPerSec = 1 / Math.max(0.001, seconds * (0.6 + u2 * 0.8));
     }
     this.debrisSeed++;
-
-    // The column of smoke it leaves. One dust puff, big and slow.
-    const p = this.take(this.dust);
-    p.active = true;
-    p.x = x;
-    p.y = y;
-    p.z = z;
-    p.nx = 0;
-    p.ny = 1;
-    p.nz = 0;
-    p.size = radius * v.blastSmokePerMetre;
-    p.life = 1;
-    p.decayPerSec = 1 / Math.max(0.001, v.blastSmokeSeconds);
-
-    // An electrical blast arcs; an incendiary one does not.
-    if (kind === EXPLOSION_KIND_ARC) this.arcBurst(x, y, z, 0, 1, 0, 5, false);
   }
 
   /**
@@ -1086,6 +1190,7 @@ export class Effects {
     dirY: number,
     dirZ: number,
     distance: number,
+    style: number = BEAM_STYLE.Discharge,
   ): void {
     let b: Beam | null = null;
     for (let i = 0; i < this.beams.length; i++) {
@@ -1100,6 +1205,7 @@ export class Effects {
       b.shooter = shooter;
       b.age = 0;
     }
+    b.style = style;
     b.active = true;
     b.x = x;
     b.y = y;
@@ -1119,6 +1225,124 @@ export class Effects {
     for (let i = 0; i < this.beams.length; i++) {
       const b = this.beams[i]!;
       if (b.active && b.shooter === shooter) b.active = false;
+    }
+  }
+
+  /**
+   * One seeker's motor trail. Called once per frame per live seeker.
+   *
+   * ── Why a seeker needs one at all ────────────────────────────────────────
+   *
+   * A seeker is a 15 cm sphere moving at 9 m/s against a 320×180 internal
+   * target. Across a room that is one pixel, sometimes two, and seven of them
+   * holding a dome is seven pixels of the most interesting thing on screen.
+   * The trail is not decoration — it is the entire reason the weapon has a
+   * shape you can see, and it is what draws the dome in the air while the
+   * seekers are climbing to it.
+   *
+   * ── Why the velocity is derived here ─────────────────────────────────────
+   *
+   * A seeker's velocity is not replicated and should not be: it is a byte
+   * budget spent on something the position already implies a frame later.
+   * `last` is the previous frame's interpolated position, so the direction
+   * costs one subtraction and no wire.
+   *
+   * ── Why two clocks ───────────────────────────────────────────────────────
+   *
+   * Sparks and exhaust are the same argument the blast makes about shrapnel
+   * versus sparks: one population reads as a dotted line. Both are CLOCKS with
+   * the remainder carried, never per-frame probabilities — a probability
+   * throws half as many particles at 30 fps as at 60 and the trail silently
+   * thins out on the machine having the worst time.
+   */
+  seekerTrail(eid: number, x: number, y: number, z: number, dt: number): void {
+    const v = feel.view;
+    let t = this.seekerTrails.get(eid);
+    if (t === undefined) {
+      t = { x, y, z, sparkCredit: 0, puffCredit: 0, seen: this.frameStamp };
+      this.seekerTrails.set(eid, t);
+      return;
+    }
+    t.seen = this.frameStamp;
+
+    // Backward along its own travel. A seeker that has just arrived at its
+    // station is barely moving, and a trail sprayed in an arbitrary direction
+    // then would read as the thing exploding — so below a threshold the
+    // exhaust simply falls, which is what a hovering motor does.
+    let bx = t.x - x;
+    let by = t.y - y;
+    let bz = t.z - z;
+    const moved = Math.hypot(bx, by, bz);
+    if (moved > 1e-4) {
+      bx /= moved;
+      by /= moved;
+      bz /= moved;
+    } else {
+      bx = 0;
+      by = -1;
+      bz = 0;
+    }
+    t.x = x;
+    t.y = y;
+    t.z = z;
+
+    t.sparkCredit += v.seekerTrailHz * dt;
+    while (t.sparkCredit >= 1) {
+      t.sparkCredit -= 1;
+      const k = this.debrisSeed++;
+      const u1 = hash32(k, eid, 0x77c3) / 4294967296;
+      const u2 = hash32(k, eid, 0x2ae9) / 4294967296;
+      const u3 = hash32(k, eid, 0x5d41) / 4294967296;
+      const d = this.take(this.debris);
+      d.active = true;
+      d.x = x;
+      d.y = y;
+      d.z = z;
+      const s = v.seekerTrailSpeed * (0.5 + u3);
+      // Scattered off the axis, or the trail is a line of dots on one ray.
+      d.vx = bx * s + (u1 - 0.5) * s * 0.5;
+      d.vy = by * s + (u2 - 0.5) * s * 0.5;
+      d.vz = bz * s + (u3 - 0.5) * s * 0.5;
+      d.blood = false;
+      d.size = v.seekerTrailSize * (0.7 + u1 * 0.7);
+      d.life = 1;
+      d.decayPerSec = 1 / Math.max(0.001, v.seekerTrailSeconds * (0.6 + u2 * 0.8));
+    }
+
+    t.puffCredit += v.seekerPuffHz * dt;
+    while (t.puffCredit >= 1) {
+      t.puffCredit -= 1;
+      const k = this.debrisSeed++;
+      const u = hash32(k, eid, 0x9f17) / 4294967296;
+      const p = this.take(this.dust);
+      p.active = true;
+      p.x = x;
+      p.y = y;
+      p.z = z;
+      // The normal is the direction the render layer holds it CLEAR along, so
+      // pointing it backward is what keeps the wisp behind the seeker instead
+      // of inside it.
+      p.nx = bx;
+      p.ny = by;
+      p.nz = bz;
+      p.size = v.seekerPuffSize * (0.7 + u * 0.6);
+      p.life = 1;
+      p.decayPerSec = 1 / Math.max(0.001, v.seekerPuffSeconds * (0.7 + u * 0.6));
+    }
+  }
+
+  /**
+   * Forget seekers that are no longer being reported.
+   *
+   * A seeker that went off, timed out or left the area of interest simply
+   * stops arriving, and without this the map grows one entry per seeker for
+   * the length of the raid. `frameStamp` rather than a timestamp because the
+   * only question is "was this touched during the pass that just ran".
+   */
+  private sweepSeekerTrails(): void {
+    if (this.seekerTrails.size === 0) return;
+    for (const [eid, t] of this.seekerTrails) {
+      if (t.seen !== this.frameStamp) this.seekerTrails.delete(eid);
     }
   }
 
@@ -1193,7 +1417,12 @@ export class Effects {
     const charging = this.charge.amount > 0.05;
     let any = false;
     for (let i = 0; i < this.beams.length; i++) {
-      if (this.beams[i]!.active) {
+      const b = this.beams[i]!;
+      // DISCHARGE beams only. Arcs are the ARC-90's own particle — current
+      // finding a path out of an amp — and a mine's tripwire spitting 68 of
+      // them a second, forever, is the same over-reuse that gave it the
+      // discharge's colour. It is a line, not a plasma.
+      if (b.active && b.style === BEAM_STYLE.Discharge) {
         any = true;
         break;
       }
@@ -1207,7 +1436,7 @@ export class Effects {
       this.arcClock -= period;
       for (let i = 0; i < this.beams.length; i++) {
         const b = this.beams[i]!;
-        if (!b.active) continue;
+        if (!b.active || b.style !== BEAM_STYLE.Discharge) continue;
         const local = b.shooter === LOCAL_BEAM_SHOOTER;
         // At the muzzle, thrown BACKWARD along the beam — the current is
         // spilling out of the emitter, not travelling with the shot.
@@ -1271,6 +1500,12 @@ export class Effects {
 
   /** Advance every pool by `dt` seconds. Called once per rendered frame. */
   update(dt: number): void {
+    // The seeker sweep closes the frame that the `seekerTrail` calls above it
+    // opened: anything not touched during this pass is gone, and the stamp then
+    // moves on so the next pass has a fresh mark. See `sweepSeekerTrails`.
+    this.sweepSeekerTrails();
+    this.frameStamp++;
+
     const speed = feel.view.tracerSpeed;
     for (let i = 0; i < this.flashes.length; i++) {
       const f = this.flashes[i]!;
@@ -1355,10 +1590,25 @@ export class Effects {
     // until we conclude this beam is over", pushed back by every arriving
     // sample. `age` only ever rises, and drives the flare at the moment it
     // catches.
+    //
+    // The decrement is CLAMPED to half the grace, and that is not a tweak.
+    // `beamHoldSeconds` is 0.12 s — "three ticks without a sample" — but it is
+    // spent in RENDER seconds, so on any machine below about 25 fps a whole
+    // grace period elapses inside a single frame and every beam in the game
+    // switches off between refreshes. The tripwire made it obvious because it
+    // is refreshed from local state every frame and still strobed; the ARC-90
+    // has the same bug and hides it behind a high frame rate.
+    //
+    // Same family as the decay rules in CLAUDE.md: a duration consumed at
+    // frame rate is a feature that quietly stops existing when the machine is
+    // having a bad time. Clamping means a beam always survives at least two
+    // frames whatever the frame rate, and what actually ENDS a beam is the
+    // explicit `endBeam` on the tick its amp runs dry.
+    const bite = Math.min(dt, feel.view.beamHoldSeconds * 0.5);
     for (let i = 0; i < this.beams.length; i++) {
       const b = this.beams[i]!;
       if (!b.active) continue;
-      b.life -= dt;
+      b.life -= bite;
       b.age += dt;
       if (b.life <= 0) b.active = false;
     }
@@ -1392,6 +1642,9 @@ export class Effects {
     for (const m of this.damageMarks) m.active = false;
     this.arcClock = 0;
     this.chargeArcCredit = 0;
+    // Entity ids are reissued after a map change, so a surviving trail would
+    // hand a brand-new seeker the previous map's last position.
+    this.seekerTrails.clear();
     this.charge.amount = 0;
     this.charge.age = 0;
     this.hitmarker = 0;

@@ -720,6 +720,32 @@ export interface SwarmConfig {
   readonly detonateRadiusM: number;
   /** Ticks after landing before a seeker can hurt anyone, including its owner. */
   readonly armTicks: number;
+  /**
+   * Radius of the hemisphere the seekers hold, metres.
+   *
+   * The DOME is the whole read of this weapon. Seekers that fan out and then
+   * fall are six grenades scattered on the floor — you cannot see what area
+   * they deny, so there is nothing to walk around. Seekers that climb to a
+   * shell and hang there draw the radius in the air, and the enemy gets to
+   * make a decision about it. `steerTowards` was already the mechanism; what
+   * was missing was somewhere to steer to.
+   */
+  readonly domeRadiusM: number;
+  /** How fast a seeker travels to its station on the dome, m/s. */
+  readonly stationSpeed: number;
+  /** Steering authority while stationing. Higher than `turnPerSec`: taking up
+   * position is not a fight, and a seeker that took four seconds to arrive
+   * would be a dome that formed after the fight was over. */
+  readonly stationTurnPerSec: number;
+  /**
+   * Ticks of no progress toward a station before the seeker settles where it is.
+   *
+   * CLAUDE.md: "An AI pursuing a goal it cannot reach needs a way to give up.
+   * Bound the attempt on progress, not on arrival." A dome thrown against a
+   * wall puts half its stations inside that wall, and without this those
+   * seekers press into it at zero speed for the rest of their lives.
+   */
+  readonly stationPatienceTicks: number;
 }
 
 /** The tripwire a `LaserMine` puts up once it has stuck to something. */
@@ -838,6 +864,7 @@ export function parseThrowableConfig(key: string, raw: unknown): ThrowableConfig
       friction: num(key, body.friction, "body.friction", 0, 1),
       dragPerSec: num(key, body.dragPerSec, "body.dragPerSec", 0, 20),
       restSpeed: num(key, body.restSpeed, "body.restSpeed", 0, 20),
+      sticky: body.sticky === true,
     },
     explosion: makeExplosionSpec(
       num(key, boom.damage, "explosion.damage", 0, 1000),
@@ -856,6 +883,12 @@ export function parseThrowableConfig(key: string, raw: unknown): ThrowableConfig
       detonateRadiusM:
         sw === null ? 0 : num(key, sw.detonateRadiusM, "swarm.detonateRadiusM", 0, 16),
       armTicks: sw === null ? 0 : num(key, sw.armTicks, "swarm.armTicks", 0, 255),
+      domeRadiusM: sw === null ? 0 : num(key, sw.domeRadiusM, "swarm.domeRadiusM", 0.1, 32),
+      stationSpeed: sw === null ? 0 : num(key, sw.stationSpeed, "swarm.stationSpeed", 0, 50),
+      stationTurnPerSec:
+        sw === null ? 0 : num(key, sw.stationTurnPerSec, "swarm.stationTurnPerSec", 0, 50),
+      stationPatienceTicks:
+        sw === null ? 0 : num(key, sw.stationPatienceTicks, "swarm.stationPatienceTicks", 1, 600),
     },
     mine: {
       armTicks: mine === null ? 0 : num(key, mine.armTicks, "mine.armTicks", 0, 255),

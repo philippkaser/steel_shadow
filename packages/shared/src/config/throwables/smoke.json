@@ -4,16 +4,17 @@
   "kind": "smoke",
   "carried": 2,
   "fuseTicks": 30,
-  "throwSpeed": 16,
-  "throwUpBias": 0.14,
+  "throwSpeed": 24,
+  "throwUpBias": 0.18,
   "cookable": false,
   "body": {
     "radius": 0.09,
-    "gravity": 22,
+    "gravity": 15,
     "restitution": 0.25,
     "friction": 0.45,
-    "dragPerSec": 0.2,
-    "restSpeed": 0.7
+    "dragPerSec": 0.05,
+    "restSpeed": 0.7,
+    "sticky": false
   },
   "explosion": {
     "damage": 1,

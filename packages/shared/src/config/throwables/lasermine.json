@@ -4,23 +4,24 @@
   "kind": "laser_mine",
   "carried": 2,
   "fuseTicks": 0,
-  "throwSpeed": 14,
-  "throwUpBias": 0.06,
+  "throwSpeed": 24,
+  "throwUpBias": 0.05,
   "cookable": false,
   "body": {
     "radius": 0.08,
-    "gravity": 22,
-    "restitution": 0.0,
-    "friction": 0.1,
-    "dragPerSec": 0.1,
-    "restSpeed": 1.2
+    "gravity": 15,
+    "restitution": 0,
+    "friction": 0,
+    "dragPerSec": 0.05,
+    "restSpeed": 1.2,
+    "sticky": true
   },
   "explosion": {
     "damage": 95,
     "lethalRadiusM": 1.6,
     "radiusM": 5,
-    "impulseNs": 130,
-    "trauma": 0.8
+    "impulseNs": 200,
+    "trauma": 0.85
   },
   "mine": {
     "armTicks": 24,

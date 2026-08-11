@@ -129,7 +129,28 @@ interface Flight {
   cfg: ThrowableConfig;
   /** True for a swarm seeker: it steers, and it never spawns children. */
   seeker: boolean;
+  /**
+   * Where on the dome this seeker is meant to hang. Server-only: the client
+   * sees the seeker's POSITION, which is the same information a tick later and
+   * costs nothing extra on the wire.
+   */
+  stX: number;
+  stY: number;
+  stZ: number;
+  /** Closest this seeker has ever got to its station, squared metres. */
+  stBestSq: number;
+  /** Ticks since that best improved. The give-up clock. */
+  stStalled: number;
 }
+
+/**
+ * The golden angle, in radians.
+ *
+ * Successive multiples of it never repeat and never line up, which is what
+ * turns "put seven points on a hemisphere" into a spread rather than a ring.
+ * A ring reads as a firework; a spread reads as a cordon.
+ */
+const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
 
 const blastScratch: BlastTarget[] = [];
 
@@ -246,7 +267,17 @@ export class Throwables {
     state.x = x;
     state.y = y;
     state.z = z;
-    this.flights.push({ eid, state, cfg, seeker });
+    this.flights.push({
+      eid,
+      state,
+      cfg,
+      seeker,
+      stX: x,
+      stY: y,
+      stZ: z,
+      stBestSq: Infinity,
+      stStalled: 0,
+    });
     return eid;
   }
 
@@ -331,16 +362,24 @@ export class Throwables {
   // --- swarm ---------------------------------------------------------------
 
   /**
-   * Fan the seekers out of the parent.
+   * Fan the seekers out of the parent and give each one a place on the dome.
    *
    * Deterministic directions from `hash32` rather than `Math.random`: this runs
    * in the sim and CLAUDE.md bans the latter there, and it also means a
    * recorded swarm replays identically, which is the only way to argue about
-   * whether six is the right number.
+   * whether seven is the right number.
+   *
+   * The stations are a golden-angle spiral over a HEMISPHERE — `t` walks the
+   * height from just above the ground to near the top, and the horizontal
+   * radius is `sqrt(1 - t²)`, which is what makes the points evenly spread
+   * over the shell rather than bunched at the pole. The launch velocity points
+   * at the station, so the fan and the dome are the same motion rather than a
+   * scatter followed by a regroup.
    */
   private fanOut(f: Flight, tick: number): void {
     const { cfg } = f;
     const n = cfg.swarm.count;
+    const r = cfg.swarm.domeRadiusM;
     for (let k = 0; k < n; k++) {
       const child = this.make(
         cfg,
@@ -352,20 +391,76 @@ export class Throwables {
         true,
       );
       const cf = this.flights[this.flights.length - 1]!;
-      // An even fan in azimuth with a jittered elevation. Even, because six
-      // seekers that all went the same way would be one seeker with a bigger
-      // blast; jittered, because a perfect ring reads as a firework.
-      const theta = (k / n) * Math.PI * 2;
-      const j = hash32(f.eid, k, 0x51f3) / 4294967296;
-      const up = 0.35 + j * 0.5;
+      // `(k + 0.5)/n` rather than `k/n`, so no seeker is ever at the pole or on
+      // the floor — both of which are degenerate azimuths.
+      const t = (k + 0.5) / n;
+      const up = 0.12 + t * 0.82;
       const flat = Math.sqrt(Math.max(0, 1 - up * up));
+      // One turn of jitter per swarm, so two grenades thrown at the same wall
+      // do not produce the identical dome.
+      const spin = (hash32(f.eid, 0, 0x51f3) / 4294967296) * Math.PI * 2;
+      const theta = spin + k * GOLDEN_ANGLE;
+      cf.stX = f.state.x + Math.cos(theta) * flat * r;
+      cf.stY = f.state.y + up * r;
+      cf.stZ = f.state.z + Math.sin(theta) * flat * r;
+
+      const dx = cf.stX - cf.state.x;
+      const dy = cf.stY - cf.state.y;
+      const dz = cf.stZ - cf.state.z;
+      const d = Math.max(1e-4, Math.hypot(dx, dy, dz));
       const s = cfg.swarm.fanSpeed;
-      cf.state.vx = Math.cos(theta) * flat * s;
-      cf.state.vy = up * s;
-      cf.state.vz = Math.sin(theta) * flat * s;
+      cf.state.vx = (dx / d) * s;
+      cf.state.vy = (dy / d) * s;
+      cf.state.vz = (dz / d) * s;
       Throwable.expiryTick[child] = tick + cfg.swarm.lifeTicks;
       Throwable.armTick[child] = tick + cfg.swarm.armTicks;
     }
+  }
+
+  /**
+   * Hold station on the dome.
+   *
+   * Called every tick a seeker has nobody to chase. Two things make this more
+   * than a `steerTowards` call:
+   *
+   * - Gravity is cancelled, exactly as it is while chasing. A seeker is a
+   *   powered munition and the dome is the shape it is holding; one that sagged
+   *   between acquisitions would be a dome for half a second and a pile after.
+   * - It GIVES UP. A station inside a wall is unreachable, and CLAUDE.md is
+   *   explicit that the answer is to bound the attempt on progress rather than
+   *   on arrival: if the closest approach has not improved in
+   *   `stationPatienceTicks`, the seeker adopts wherever it is. That turns a
+   *   dome thrown at a corner into a half-dome pressed against it, which is
+   *   still a cordon, instead of four seekers grinding into masonry.
+   */
+  private holdStation(f: Flight): void {
+    const { cfg, state } = f;
+    const dx = f.stX - state.x;
+    const dy = f.stY - state.y;
+    const dz = f.stZ - state.z;
+    const sq = dx * dx + dy * dy + dz * dz;
+
+    if (sq < f.stBestSq - 0.01) {
+      f.stBestSq = sq;
+      f.stStalled = 0;
+    } else if (++f.stStalled >= cfg.swarm.stationPatienceTicks) {
+      f.stX = state.x;
+      f.stY = state.y;
+      f.stZ = state.z;
+      f.stBestSq = 0;
+      f.stStalled = 0;
+      return;
+    }
+
+    // Slows as it arrives, so the seeker settles instead of orbiting its own
+    // station. The approach speed is the distance in metres times a fixed rate,
+    // capped — the standard proportional stop, and the reason there is no
+    // separate "arrived" state to be in.
+    const d = Math.sqrt(sq);
+    const speed = Math.min(cfg.swarm.stationSpeed, d * 3);
+    state.resting = false;
+    steerTowards(state, f.stX, f.stY, f.stZ, speed, cfg.swarm.stationTurnPerSec, TICK_DT);
+    state.vy += cfg.body.gravity * TICK_DT;
   }
 
   /** A seeker looks for somebody, then chases them. */
@@ -390,7 +485,10 @@ export class Throwables {
       }
     }
     Throwable.targetEid[eid] = bestEid;
-    if (bestEid === 0) return;
+    if (bestEid === 0) {
+      this.holdStation(f);
+      return;
+    }
 
     for (let i = 0; i < blastScratch.length; i++) {
       const t = blastScratch[i]!;

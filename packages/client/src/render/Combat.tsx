@@ -48,6 +48,7 @@ import {
   MAX_BURSTS,
   MAX_DEBRIS,
   MAX_DUST,
+  MAX_EXPLOSIONS,
   MAX_FLASHES,
   MAX_IMPACTS,
   MAX_TRACERS,
@@ -57,6 +58,7 @@ import {
   makeArcTexture,
   makeChipTexture,
   makePuffTexture,
+  makeRingTexture,
   makeScorchTexture,
   makeSparkTexture,
   makeDischargeTexture,
@@ -91,6 +93,9 @@ export function Combat() {
   const beamMuzzles = useRef<InstancedMesh>(null);
   const arcs = useRef<InstancedMesh>(null);
   const charge = useRef<InstancedMesh>(null);
+  const wires = useRef<InstancedMesh>(null);
+  const wireDots = useRef<InstancedMesh>(null);
+  const fronts = useRef<InstancedMesh>(null);
   useCombatFrame({
     flashes,
     tracers,
@@ -106,6 +111,9 @@ export function Combat() {
     beamMuzzles,
     arcs,
     charge,
+    wires,
+    wireDots,
+    fronts,
   });
 
   // One upload each, disposed with the component. Not module constants: a
@@ -121,6 +129,7 @@ export function Combat() {
       discharge: makeDischargeTexture(),
       spark: makeSparkTexture(),
       arc: makeArcTexture(),
+      ring: makeRingTexture(),
     }),
     [],
   );
@@ -168,6 +177,23 @@ export function Combat() {
     // which is what makes it affordable to throw 52 of them a second.
     arcs.current?.layers.set(ACCENT_LAYER);
     charge.current?.layers.set(ACCENT_LAYER);
+    // The tripwire and its lamp. Accent, and NOT a sixth colour: the hue is
+    // `ACCENT.bloodFresh`, which is entry 2 on art-direction §4's list of five.
+    //
+    // That is a reuse worth stating out loud rather than a free ride. It means
+    // "danger" and "someone is bleeding" are now the same stop, which is
+    // defensible — both are the same warning and the contexts never overlap —
+    // but it is an art-direction call and not a rendering one. The alternative
+    // was a red of its own, which is exactly the sixth colour the budget
+    // forbids, or the muzzle ramp, which is what this looked like before and is
+    // how a 16 cm canister came to draw the ARC-90's beam.
+    //
+    // ADDITIVE, which is what makes it work at all. §4 measures `bloodFresh` at
+    // 1.13:1 against mid-grey — as a surface it is nearly invisible — but a
+    // tripwire is not a surface. It adds its own luminance to a dark room, so
+    // the contrast ratio that governs blood on a wall does not apply.
+    wires.current?.layers.set(ACCENT_LAYER);
+    wireDots.current?.layers.set(ACCENT_LAYER);
 
     // Per-instance opacity, so `life` can drive the fade directly. Without it
     // the only per-instance channel is the matrix, and "fading" has to be
@@ -187,6 +213,9 @@ export function Combat() {
       beamMuzzles,
       arcs,
       charge,
+      wires,
+      wireDots,
+      fronts,
     ]) {
       if (ref.current !== null) enableInstanceAlpha(ref.current);
     }
@@ -430,6 +459,76 @@ export function Combat() {
         <meshBasicMaterial
           map={textures.flash}
           color={new Color(ACCENT.muzzleMid)}
+          transparent
+          blending={AdditiveBlending}
+          depthWrite={false}
+          toneMapped={false}
+        />
+      </instancedMesh>
+
+      {/* The mine's tripwire, and the dot where it lands.
+
+          Two meshes rather than the four the discharge needs, because the whole
+          point of it is that it is ONE LINE. A tripwire with a sheath, a flare
+          and a contact glow is the ARC-90, and the ARC-90 coming out of a
+          canister on the floor is the bug this replaces.
+
+          `wireDots` doubles as the lamp ON the mine — the same quad at the same
+          size at the other end of the line — so an armed mine reads as armed
+          even when you are standing outside the wire's own plane and cannot see
+          the line at all. That is the case a player is in most of the time. */}
+      <instancedMesh ref={wires} args={[undefined, undefined, MAX_BEAMS]} frustumCulled={false}>
+        <planeGeometry args={[1, 1]} />
+        {/* The DISCHARGE ramp, not the tracer's. A tracer's gradient is hot at
+            the head and fades to nothing down its tail, which is right for a
+            round in flight and wrong for a wire — most of the length would be
+            transparent. This one is even along its axis and falls off across
+            it, which is what a beam looks like. Same texture as the ARC-90 and
+            nothing else in common with it. */}
+        <meshBasicMaterial
+          map={textures.discharge}
+          color={new Color(ACCENT.bloodFresh)}
+          transparent
+          blending={AdditiveBlending}
+          depthWrite={false}
+          toneMapped={false}
+        />
+      </instancedMesh>
+      <instancedMesh
+        ref={wireDots}
+        args={[undefined, undefined, MAX_BEAMS * 2]}
+        frustumCulled={false}
+      >
+        <planeGeometry args={[1, 1]} />
+        <meshBasicMaterial
+          map={textures.flash}
+          color={new Color(ACCENT.bloodFresh)}
+          transparent
+          blending={AdditiveBlending}
+          depthWrite={false}
+          toneMapped={false}
+        />
+      </instancedMesh>
+
+      {/* The shockwave front: the one part of an explosion nothing else draws.
+
+          It is what says how BIG the thing was, which for a weapon that kills
+          round corners is the difference between learning the radius and
+          guessing it. Everything else a blast produces comes out of the pools a
+          rifle round already uses.
+
+          LUMINANCE, on the base layer, and that is a budget decision as much as
+          an art one: this reaches the blast's real radius, and a 6.5 m annulus
+          filling the near field on the accent layer would spend the whole 3%
+          on one grenade. A pressure front is not fire. */}
+      <instancedMesh
+        ref={fronts}
+        args={[undefined, undefined, MAX_EXPLOSIONS]}
+        frustumCulled={false}
+      >
+        <planeGeometry args={[1, 1]} />
+        <meshBasicMaterial
+          map={textures.ring}
           transparent
           blending={AdditiveBlending}
           depthWrite={false}

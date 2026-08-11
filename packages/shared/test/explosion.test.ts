@@ -70,6 +70,7 @@ function material(over: Partial<ProjectileMaterial> = {}): ProjectileMaterial {
     friction: 0.55,
     dragPerSec: 0.2,
     restSpeed: 0.7,
+    sticky: false,
     ...over,
   };
 }
@@ -124,6 +125,50 @@ describe("a thrown body", () => {
     expect(s.resting).toBe(true);
     // And it never left the ground again after the first contact.
     expect(s.y).toBeLessThan(m.radius + 0.05);
+  });
+
+  /**
+   * `sticky`, and why `restitution: 0` was not already it.
+   *
+   * Those two numbers cancel the velocity the body had AT the contact. Gravity
+   * is then applied at the top of the next step, so a body against a vertical
+   * surface immediately starts falling down it and `restSpeed` only catches it
+   * once it has slid. For a mine that is the difference between a tripwire
+   * across a doorway and one shining up out of the corner.
+   */
+  test("a sticky body stops dead on a WALL and stays at the height it hit", () => {
+    const s = createProjectileState();
+    s.x = 0;
+    s.y = 3;
+    s.z = 0;
+    s.vx = 22;
+    const m = material({ restitution: 0, friction: 0, restSpeed: 1.2, sticky: true });
+    // Long enough that a sliding body would be on the floor several times over.
+    for (let i = 0; i < 200; i++) stepProjectile(s, m, world, 1 / 30);
+    expect(s.resting).toBe(true);
+    expect(s.x).toBeGreaterThan(WALL.minX - m.radius - 0.05);
+    // The assertion. A non-sticky body ends near y = radius; this one is still
+    // up the wall, within a body's width of where it arrived.
+    expect(s.y).toBeGreaterThan(2.5);
+    expect(s.nx).toBe(-1);
+  });
+
+  test("a sticky body that hits the same wall without gravity is identical", () => {
+    // The point of the previous test is the GRAVITY, so here is the control:
+    // with gravity off, sticky and non-sticky agree. If they ever disagreed
+    // here, `sticky` would be doing something beyond stopping the body.
+    const make = (sticky: boolean) => {
+      const s = createProjectileState();
+      s.y = 3;
+      s.vx = 22;
+      const m = material({ restitution: 0, friction: 0, restSpeed: 1.2, gravity: 0, sticky });
+      for (let i = 0; i < 60; i++) stepProjectile(s, m, world, 1 / 30);
+      return s;
+    };
+    const a = make(true);
+    const b = make(false);
+    expect(a.y).toBeCloseTo(b.y, 6);
+    expect(a.x).toBeCloseTo(b.x, 6);
   });
 
   test("records the normal of what it stuck to, which is where a beam points", () => {

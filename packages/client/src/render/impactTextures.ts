@@ -30,7 +30,7 @@
  * hit someone. The hitmarker still carries that.
  */
 
-import { ACCENT, hexToRgb } from "@steel/shared";
+import { ACCENT, RAMP, hexToRgb } from "@steel/shared";
 import { ClampToEdgeWrapping, DataTexture, LinearFilter, RGBAFormat, SRGBColorSpace } from "three";
 
 function makeTexture(data: Uint8Array, width: number, height: number): DataTexture {
@@ -414,11 +414,18 @@ const RING_SIZE = 64;
  * flash, and the frame already has a flash — the ring's whole job is to give
  * the eye an edge to track outward, which is what makes an explosion read as
  * having a size rather than as a bright moment.
+ *
+ * LUMINANCE, like everything else in this file. It used to be built out of the
+ * muzzle ramp, which was wrong twice over: an explosion's fireball is drawn out
+ * of the burst pool and that pool is luminance, so an accent ring around a
+ * luminance flash is one effect in two colour spaces — and a 6.5 m annulus at
+ * close range is a large fraction of the frame, against a budget of 3%. A
+ * pressure front is not fire.
  */
 export function makeRingTexture(): DataTexture {
   const data = new Uint8Array(RING_SIZE * RING_SIZE * 4);
-  const core = hexToRgb(ACCENT.muzzleCore);
-  const body = hexToRgb(ACCENT.tracer);
+  const core = hexToRgb(RAMP.bone);
+  const body = hexToRgb(RAMP.ash);
   for (let y = 0; y < RING_SIZE; y++) {
     for (let x = 0; x < RING_SIZE; x++) {
       const dx = (x + 0.5) / RING_SIZE - 0.5;

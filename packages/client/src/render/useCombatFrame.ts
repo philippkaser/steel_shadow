@@ -15,8 +15,8 @@ import { useFrame } from "@react-three/fiber";
 import type { RefObject } from "react";
 import type { InstancedMesh } from "three";
 import { Matrix4, Quaternion, Vector3 } from "three";
-import { LOCAL_BEAM_SHOOTER, effects } from "../game/effects.ts";
-import { cylindricalBillboard } from "./billboard.ts";
+import { BEAM_STYLE, LOCAL_BEAM_SHOOTER, effects } from "../game/effects.ts";
+import { cylindricalBillboard, faceCamera } from "./billboard.ts";
 import { localMuzzle, localShotLine } from "./localMuzzle.ts";
 import { alphaArray, commitAlpha } from "./instanceAlpha.ts";
 import { feel } from "../feel/config.ts";
@@ -27,7 +27,6 @@ const position = new Vector3();
 const quaternion = new Quaternion();
 const scale = new Vector3(1, 1, 1);
 const forward = new Vector3();
-const up = new Vector3(0, 1, 0);
 const hidden = new Vector3(0, 0, 0);
 const cameraPos = new Vector3();
 const toCamera = new Vector3();
@@ -68,6 +67,9 @@ export interface CombatMeshes {
   beamMuzzles: RefObject<InstancedMesh | null>;
   arcs: RefObject<InstancedMesh | null>;
   charge: RefObject<InstancedMesh | null>;
+  wires: RefObject<InstancedMesh | null>;
+  wireDots: RefObject<InstancedMesh | null>;
+  fronts: RefObject<InstancedMesh | null>;
 }
 
 export function useCombatFrame(meshes: CombatMeshes): void {
@@ -86,12 +88,16 @@ export function useCombatFrame(meshes: CombatMeshes): void {
     const beamMuzzleMesh = meshes.beamMuzzles.current;
     const arcMesh = meshes.arcs.current;
     const chargeMesh = meshes.charge.current;
+    const wireMesh = meshes.wires.current;
+    const wireDotMesh = meshes.wireDots.current;
+    const frontMesh = meshes.fronts.current;
 
     if (flashMesh === null || tracerMesh === null || impactMesh === null) return;
     if (burstMesh === null || debrisMesh === null || bloodMesh === null || dustMesh === null) return;
     if (beamCoreMesh === null || beamGlowMesh === null || chargeMesh === null) return;
     if (beamHitMesh === null || beamMuzzleMesh === null) return;
     if (scorchMesh === null || arcMesh === null) return;
+    if (wireMesh === null || wireDotMesh === null || frontMesh === null) return;
 
     camera.getWorldPosition(cameraPos);
     const local = gameState.local;
@@ -115,9 +121,7 @@ export function useCombatFrame(meshes: CombatMeshes): void {
       else position.set(f.x + f.dirX * FLASH_OFFSET, f.y + f.dirY * FLASH_OFFSET, f.z + f.dirZ * FLASH_OFFSET);
       // Billboard: the flash always faces the viewer, so it never turns into a
       // zero-width sliver when someone shoots along your view axis.
-      quaternion.setFromRotationMatrix(
-        matrix.lookAt(position, cameraPos, up),
-      );
+      faceCamera(position, cameraPos, quaternion);
       // Ease out, and a random-ish per-flash size so a burst does not pulse in
       // perfect lockstep.
       // `life²`, so it collapses rather than fading evenly — a flash that
@@ -275,7 +279,7 @@ export function useCombatFrame(meshes: CombatMeshes): void {
       // effect is invisible while its pool insists it is live — which is
       // exactly what the first browser capture showed.
       position.set(bu.x + bu.nx * s * 0.5, bu.y + bu.ny * s * 0.5, bu.z + bu.nz * s * 0.5);
-      quaternion.setFromRotationMatrix(matrix.lookAt(position, cameraPos, up));
+      faceCamera(position, cameraPos, quaternion);
       matrix.compose(position, quaternion, scale.set(s, s, s));
       burstMesh.setMatrixAt(b, matrix);
       writeAlpha(burstMesh, b, bu.life);
@@ -311,7 +315,7 @@ export function useCombatFrame(meshes: CombatMeshes): void {
         toCamera.subVectors(cameraPos, position);
         cylindricalBillboard(forward, toCamera, quaternion);
       } else {
-        quaternion.setFromRotationMatrix(matrix.lookAt(position, cameraPos, up));
+        faceCamera(position, cameraPos, quaternion);
       }
       // Fades out rather than shrinking: a piece of debris that gets smaller as
       // it flies is a piece of debris receding, which it is not.
@@ -340,7 +344,7 @@ export function useCombatFrame(meshes: CombatMeshes): void {
       // fixed offset that clears the surface at spawn is buried by the time it
       // has quadrupled.
       position.set(pu.x + pu.nx * s * 0.5, pu.y + pu.ny * s * 0.5, pu.z + pu.nz * s * 0.5);
-      quaternion.setFromRotationMatrix(matrix.lookAt(position, cameraPos, up));
+      faceCamera(position, cameraPos, quaternion);
       matrix.compose(position, quaternion, scale.set(s, s, s));
       dustMesh.setMatrixAt(du, matrix);
       // Dust fades on a CURVE, not linearly: it puffs to full almost at once
@@ -364,9 +368,63 @@ export function useCombatFrame(meshes: CombatMeshes): void {
     // plane, so a column anchored there fills the screen with its own first
     // half-metre and hides everything it is doing at the far end.
     let bm = 0;
+    let wi = 0;
+    let wd = 0;
     for (let i = 0; i < effects.beams.length; i++) {
       const be = effects.beams[i]!;
       if (!be.active) continue;
+
+      // The tripwire is the same geometry with a different look — one thin
+      // line, a lamp at the emitter, a dot where it lands. It shares the pool
+      // and the cylindrical billboard and nothing else. See `BEAM_STYLE`.
+      if (be.style === BEAM_STYLE.Tripwire) {
+        if (wi >= wireMesh.count || wd + 1 >= wireDotMesh.count) continue;
+        origin.set(be.x, be.y, be.z);
+        forward.set(be.dirX, be.dirY, be.dirZ);
+        const span = be.distance;
+        if (span <= 0.02) continue;
+
+        // A slow blink, phased on the beam's own age — the same clock the
+        // discharge's contact glow uses, and the same reason: it is identical
+        // on every client with nothing to synchronise. A mine that sat
+        // perfectly still would be a decal; one that breathes is a device.
+        const pulse =
+          1 +
+          feel.view.wirePulse * Math.sin(be.age * feel.view.wirePulseHz * Math.PI * 2);
+
+        position.copy(origin).addScaledVector(forward, span * 0.5);
+        toCamera.subVectors(cameraPos, position);
+        cylindricalBillboard(forward, toCamera, quaternion);
+        matrix.compose(
+          position,
+          quaternion,
+          scale.set(span, feel.view.wireWidthMetres * pulse, 1),
+        );
+        wireMesh.setMatrixAt(wi, matrix);
+        writeAlpha(wireMesh, wi, feel.view.wireOpacity);
+        wi++;
+
+        // The lamp on the mine, then the dot where the wire lands. Both
+        // billboards, because either can be viewed along the wire's own axis —
+        // which is the case a player walking into the trap is in.
+        position.copy(origin);
+        faceCamera(position, cameraPos, quaternion);
+        const lamp = feel.view.wireEmitterMetres * pulse;
+        matrix.compose(position, quaternion, scale.set(lamp, lamp, lamp));
+        wireDotMesh.setMatrixAt(wd, matrix);
+        writeAlpha(wireDotMesh, wd, 1);
+        wd++;
+
+        position.copy(origin).addScaledVector(forward, span);
+        faceCamera(position, cameraPos, quaternion);
+        const dot = feel.view.wireEndMetres * pulse;
+        matrix.compose(position, quaternion, scale.set(dot, dot, dot));
+        wireDotMesh.setMatrixAt(wd, matrix);
+        writeAlpha(wireDotMesh, wd, 0.8);
+        wd++;
+        continue;
+      }
+
       if (bm >= beamCoreMesh.count) break;
 
       let length: number;
@@ -437,7 +495,7 @@ export function useCombatFrame(meshes: CombatMeshes): void {
       // glow but out of phase with it, so the two ends of the beam are visibly
       // one live thing rather than two decals at the ends of a bar.
       position.copy(origin);
-      quaternion.setFromRotationMatrix(matrix.lookAt(position, cameraPos, up));
+      faceCamera(position, cameraPos, quaternion);
       const emit =
         feel.view.beamMuzzleMetres *
         flare *
@@ -460,7 +518,7 @@ export function useCombatFrame(meshes: CombatMeshes): void {
       // to add. A perfectly steady blob at the end of a perfectly steady column
       // is the one part of this weapon that would look like a decal.
       position.copy(origin).addScaledVector(forward, length);
-      quaternion.setFromRotationMatrix(matrix.lookAt(position, cameraPos, up));
+      faceCamera(position, cameraPos, quaternion);
       const pulse =
         1 +
         feel.view.beamContactPulse *
@@ -475,6 +533,41 @@ export function useCombatFrame(meshes: CombatMeshes): void {
     park(beamGlowMesh, bm);
     park(beamHitMesh, bm);
     park(beamMuzzleMesh, bm);
+    park(wireMesh, wi);
+    park(wireDotMesh, wd);
+
+    // --- shockwave fronts ---------------------------------------------------
+    //
+    // A ring that expands from nothing to the blast's REAL radius — the number
+    // off the wire, not one invented here — and thins as it goes. It is the
+    // only part of an explosion that says how big the thing was.
+    //
+    // `life` runs 1 → 0 as the front travels, so the drawn radius is
+    // `(1 - life)`, and the front's SPEED is what sets the decay rate (see
+    // `explosion`). That is what makes a 7.5 m barrel visibly bigger than a
+    // 2.8 m seeker without either being given a duration.
+    let fr = 0;
+    for (let i = 0; i < effects.explosions.length; i++) {
+      const ex = effects.explosions[i]!;
+      if (!ex.active) continue;
+      if (fr >= frontMesh.count) break;
+      const t = 1 - ex.life;
+      const r = ex.radius * t;
+      if (r <= 0.02) continue;
+      position.set(ex.x, ex.y, ex.z);
+      faceCamera(position, cameraPos, quaternion);
+      // The quad is twice the ring's radius, because the texture's annulus sits
+      // at 82% of its own half-width — see `makeRingTexture`.
+      const s = r * 2 / 0.82;
+      matrix.compose(position, quaternion, scale.set(s, s, s));
+      frontMesh.setMatrixAt(fr, matrix);
+      // Fades as it goes, and faster than linearly: a front that was still
+      // fully bright when it reached its radius would read as a bubble
+      // stopping rather than as a wave passing.
+      writeAlpha(frontMesh, fr, feel.view.blastFrontOpacity * ex.life * ex.life);
+      fr++;
+    }
+    park(frontMesh, fr);
 
     // --- arcs ---------------------------------------------------------------
     //
@@ -532,7 +625,7 @@ export function useCombatFrame(meshes: CombatMeshes): void {
       // `chargeOffsetMetres` in front of the eye, which put the ARC-90's charge
       // half a metre BEHIND its own barrel.
       position.copy(muzzle);
-      quaternion.setFromRotationMatrix(matrix.lookAt(position, cameraPos, up));
+      faceCamera(position, cameraPos, quaternion);
       // Small and very bright, flickering harder as it fills. A big soft blob
       // scaled by `amount²` was what this used to be, and a big soft blob
       // getting bigger reads as a lamp being turned up — which is the opposite

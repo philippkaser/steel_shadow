@@ -12,7 +12,7 @@ on its own camera layer, bloom that can only see accents, ordered dither, grain
 and a NEAREST upscale. No TAA. The palette is data with the contrast tables
 asserted, `tools/measure_reference.py` makes art-direction §10's method
 runnable, and the colour budget is **counted** — live in the look HUD and
-offline by driving a real browser through the dev room. 636 tests.
+offline by driving a real browser through the dev room. 650 tests.
 
 **M2 is not finished** for the same shape of reason M1 was not: art-direction
 §11 asks for "one image that would be accepted as the target frame" and there
@@ -39,7 +39,10 @@ path was dark while the suite stayed green. §21 covers M2's four, which no test
 could have caught because none of the GLSL had ever been compiled — the frame
 was two stops too dark, the accent buffer was cleared to `void` and added to
 every pixel, the greybox was lit brightly enough that accents clamped to white
-and stopped being colour, and the draw-call readout said 1.
+and stopped being colour, and the draw-call readout said 1. **§29.1 is the
+fourth and the worst**: one swapped argument pair meant no full billboard in the
+game was ever rasterised, from M1 until it was found — and it survived an
+investigation that checked everything except which way the quad faced.
 
 **§27 is a polish pass on the weapons, and it is the fourth.** Six complaints
 from a play session; three were numbers and three were the same structural
@@ -56,11 +59,24 @@ cook, a swarm that fans into seekers, a laser mine that waits for somebody to
 cross its beam, and a smoke canister — plus barrels that chain. `G` throws, `V`
 cycles the belt. The bet §8 made held again: four kinds cost four
 `ThrowableKind` values and four cases, and the flight, the fuse, the arming
-window, the replication and the blast are shared. **One thing is broken and is
-in the tree: three instanced meshes added for the shockwave ring, the intake
-ring and the smoke cloud never rasterised**, with every piece of state verified
-correct in a real browser. Two were removed; the smoke was rerouted through the
-dust pool and is still not visible. §28.5 records everything that was ruled out.
+window, the replication and the blast are shared.
+
+**§29 is the polish pass on those, and it found something much older.** The five
+throwable complaints were real and are fixed — a level throw covers 28 m instead
+of 8 because the bodies were using the player's jump gravity; the mine is
+`sticky` and stays at the height it hit; the seekers take station on a
+golden-angle hemisphere and their exhaust draws the dome in the air; the
+tripwire is its own thin red line rather than the ARC-90's amber column; the
+blast is a two-stage fireball, two debris populations, a stacked smoke column
+and the shockwave front. But **§28.5's "three meshes that would not rasterise"
+was never about those meshes.** Seven call sites built a camera-facing quad as
+`matrix.lookAt(position, cameraPos, up)`, which points +z AWAY from the viewer —
+so `FrontSide` culled every full billboard in the game. The muzzle flash, the
+impact burst, the impact dust, the beam's contact and emitter orbs, the charge
+orb and the arcs had been invisible since M1. §29.1. Two more bugs fell out of
+the same pass: the client derived the mine's beam direction by the CONJUGATE
+rotation (correct on floors, mirrored on walls), and `beamHoldSeconds` was spent
+in render seconds, so every beam strobed below 25 fps.
 
 Read `README.md` for how to run it.
 
@@ -388,11 +404,41 @@ These are the ones that get violated by accident. Several should be CI checks
   render as bars across the whole frame. One implementation,
   `client/src/render/billboard.ts`, asserted orthonormal across four orders of
   magnitude of distance.
+- **`Matrix4.lookAt(eye, target, up)` puts the CAMERA at `eye`.** Its +z is
+  `eye − target`, and a `planeGeometry`'s front face is +z — so
+  `lookAt(position, cameraPos, up)` points every billboard away from the viewer
+  and `FrontSide` culls it before rasterisation. `Object3D.lookAt` passes its
+  arguments the other way round internally, which is why the wrong order is the
+  one you remember. This ate the muzzle flash, the impact burst, the impact
+  dust, the beam orbs, the charge orb and the arcs from M1 to §29, through an
+  investigation that verified the scene graph, the layers, the counts, the
+  matrices and the alphas and passed every check — because none of them asked
+  which way the quad FACED. `faceCamera` in `client/src/render/billboard.ts` is
+  the one implementation, asserted to point AT the camera and not merely on the
+  correct side.
 - **Texel centres never reach a texture's edge**, so `1 - v²` across `(y+0.5)/H`
   leaves the outer rows at 23–41% alpha. Anything additive that does not fall to
   zero at its own boundary is drawing its own geometry — a hard-edged rectangle
   around every spark. And clamp before casting: a negative alpha rounds into a
   `Uint8Array` as 255, which is the same square at full opacity.
+- **A width below one pixel of the internal target is a width of ZERO.** The
+  mine's tripwire measured 64 lit pixels at 3.5 cm, 64 at 9 cm and 2192 at
+  15 cm: a cliff, not a curve. §27.3 found the same on the ARC-90 at 0.38 m.
+  Narrower is not subtler, it is absent — measure the pixels before choosing.
+- **A grace period must not be spent in RENDER seconds.** `beamHoldSeconds` is
+  "three ticks without a sample" and was decremented by frame `dt`, so below
+  ~25 fps a whole grace elapsed inside one frame and every beam strobed. Same
+  family as `x -= x*rate*dt`: a duration consumed at frame rate stops existing
+  on a machine having a bad time. Clamp the bite, and let an explicit end be
+  what ends the thing.
+- **A thrown body does not use the player's gravity.** `MOVE.gravity` is tuned
+  so a jump peaks at the right height; borrowing it for a grenade cut a level
+  throw to eight metres. Throwables carry their own, and a test reads the
+  configs and fails any that drifts back.
+- **Rotating a vector by a quaternion has a sign, and the identity hides it.**
+  The mine's wire direction used `2(xy + wz)` / `2(yz − wx)` — the transpose,
+  i.e. the conjugate rotation. A floor mine's orientation is the identity, so
+  it was right in every case anyone checked and mirrored on every wall.
 
 ### Netcode
 
@@ -558,8 +604,8 @@ device is predicted.
 | | what it is |
 |---|---|
 | **M-4 SPLIT** | frag · 120 damage inside 2.2 m, nothing past 6.5 m, 1.5 s fuse. The only one that COOKS: hold `G` and the fuse runs down in your hand, including all the way to zero. |
-| **HK-2 SWARM** | six seekers that fan out on impact, sit until somebody comes within 7 m, then chase at a finite turn rate and go off at 1.1 m. The grenade itself never explodes. |
-| **TW-1 PICKET** | a mine that sticks where it lands, arms after 0.8 s, and shines a tripwire along the surface normal — up off a floor, across a room off a wall. It trips for its owner too; a trap you can stand behind is cover. |
+| **HK-2 SWARM** | seven seekers that fan out on impact and climb to a 3.4 m DOME around it, held on a golden-angle hemisphere. They hang there until somebody comes within 7 m, then chase at a finite turn rate and go off at 1.1 m. The grenade itself never explodes, and the exhaust trails are what draw the dome — the area denial has to be a thing you can see and decide about. |
+| **TW-1 PICKET** | a mine that STICKS where it lands — `body.sticky`, so a wall hit stops it dead at the height it hit rather than letting it slide to the floor. Arms after 0.8 s and shines a thin red tripwire along the surface normal: up off a floor, across a room off a wall. Its own line, not the ARC-90's column (§29.7). It trips for its owner too; a trap you can stand behind is cover. |
 | **VL-9 CURTAIN** | smoke. No damage worth the name; the cloud is the event. |
 
 Explosive barrels are physics props with health that explode when destroyed, and

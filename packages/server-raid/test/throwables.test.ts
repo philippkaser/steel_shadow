@@ -17,8 +17,12 @@
 
 import { describe, expect, test } from "bun:test";
 import {
+  Orientation,
+  Position,
   StaticAabbWorld,
+  THROWABLE_STATE,
   TICK_HZ,
+  Throwable,
   ThrowableKind,
   createGameWorld,
   throwableByKey,
@@ -64,6 +68,19 @@ function run(t: Throwables, ticks: number, from = 1): number {
   let tick = from;
   for (let i = 0; i < ticks; i++) t.step(++tick);
   return tick;
+}
+
+const eidScratch: number[] = [];
+
+/** Every live device's position, for the flight and dome assertions. */
+function positions(t: Throwables): { eid: number; x: number; y: number; z: number }[] {
+  t.eids(eidScratch);
+  return eidScratch.map((eid) => ({
+    eid,
+    x: Position.x[eid]!,
+    y: Position.y[eid]!,
+    z: Position.z[eid]!,
+  }));
 }
 
 describe("the frag", () => {
@@ -227,5 +244,206 @@ describe("the promise §8 made", () => {
     const frag = throwableByKey("frag");
     expect(frag.fuseTicks / TICK_HZ).toBeGreaterThan(1);
     expect(frag.fuseTicks / TICK_HZ).toBeLessThan(3);
+  });
+});
+
+/**
+ * How far a throw actually goes.
+ *
+ * "They don't fly far" was a play-session complaint and it was a measurable
+ * one: the bodies carried `gravity: 22`, which is the PLAYER's jump-tuned
+ * number rather than anything to do with a thrown object, plus drag, and the
+ * combination cut a flat throw to about eight metres. That is a lob, not a
+ * throw, and no amount of arm animation fixes it.
+ *
+ * Asserted as a RANGE rather than a value, because the exact number is a feel
+ * decision and this test's job is to stop the next silent regression, not to
+ * freeze the tuning. The floor is what makes a grenade a way to reach a room
+ * you are not standing in.
+ */
+describe("throw range", () => {
+  /** A big empty floor, so the range measured is the throw's and not a wall's. */
+  const OPEN: Aabb[] = [{ minX: -200, minY: -1, minZ: -200, maxX: 200, maxY: 0, maxZ: 200 }];
+
+  /** Metres downrange a level throw from eye height ends up. */
+  function flatThrow(key: string): number {
+    const cfg = throwableByKey(key);
+    const { throwables } = harness([], OPEN);
+    // Level, straight down −Z, from 1.6 m. A fuse of 255 so nothing goes off
+    // mid-flight — this is measuring the arc, not the timer.
+    throwables.spawn(cfg, 1, 0, 1.6, 0, 0, 0, -1, 1, 255);
+    run(throwables, 200);
+    const p = positions(throwables)[0];
+    return p === undefined ? 0 : Math.hypot(p.x, p.z);
+  }
+
+  test("a flat frag throw crosses a room and then some", () => {
+    const range = flatThrow("frag");
+    expect(range).toBeGreaterThan(18);
+    expect(range).toBeLessThan(45);
+  });
+
+  test("every throwable reaches at least a room's width", () => {
+    const short: string[] = [];
+    for (const key of ["frag", "swarm", "lasermine", "smoke"]) {
+      const range = flatThrow(key);
+      // 12 rather than 18: the mine is deliberately the flattest of the four —
+      // `throwUpBias` 0.05 — because you AIM a mine at the surface you want it
+      // on, and an arc you have to lead is the wrong tool for that. It still
+      // has to cross a room.
+      if (range < 12) short.push(`${key} ${range.toFixed(1)}m`);
+    }
+    expect(short).toEqual([]);
+  });
+
+  test("gravity on a thrown body is not the player's jump gravity", () => {
+    // The regression itself, named. `MOVE.gravity` is tuned so a jump feels
+    // right at 1.1 m; borrowing it for a grenade is borrowing a number that
+    // was never about grenades.
+    const bad: string[] = [];
+    for (const key of ["frag", "swarm", "lasermine", "smoke"]) {
+      const g = throwableByKey(key).body.gravity;
+      if (g > 18) bad.push(`${key} ${g}`);
+    }
+    expect(bad).toEqual([]);
+  });
+});
+
+/**
+ * The mine sticks where it lands.
+ *
+ * `restitution: 0` plus `friction: 0` is NOT the same thing and that is the
+ * bug: those cancel the velocity at the moment of contact, and then gravity is
+ * applied at the top of the next step, so the mine slides down the wall and
+ * ends up on the floor shining at the ceiling. Where a mine IS is the trap.
+ */
+describe("a mine sticks", () => {
+  const cfg = throwableByKey("lasermine");
+  const WALL_ONLY: Aabb[] = [
+    { minX: -50, minY: -1, minZ: -50, maxX: 50, maxY: 0, maxZ: 50 },
+    { minX: 6, minY: 0, minZ: -50, maxX: 7, maxY: 6, maxZ: 50 },
+  ];
+
+  test("thrown at a wall it stays on the wall, off the ground", () => {
+    const { throwables } = harness([], WALL_ONLY);
+    // Level, straight at the wall six metres away, from eye height.
+    throwables.spawn(cfg, 1, 0, 1.6, 0, 1, 0, 0, 1, 255);
+    run(throwables, 90);
+    const p = positions(throwables)[0]!;
+    expect(p.x).toBeGreaterThan(5.5);
+    // The whole assertion: it is still UP the wall, not at its foot.
+    expect(p.y).toBeGreaterThan(1);
+  });
+
+  test("its beam points off the surface it stuck to", () => {
+    const { throwables } = harness([], WALL_ONLY);
+    throwables.spawn(cfg, 1, 0, 1.6, 0, 1, 0, 0, 1, 255);
+    run(throwables, 90);
+    const eid = positions(throwables)[0]!.eid;
+    expect((Throwable.flags[eid]! & THROWABLE_STATE.Stuck) !== 0).toBe(true);
+    // `alignYTo` put the body's local +Y on the surface normal, which for the
+    // wall's near face is −X. Rotating +Y by the stored quaternion is exactly
+    // what `updateMineBeams` does on the client to find which way the wire
+    // shines — so this asserts the client's derivation, not a private field.
+    const ox = Orientation.x[eid]!;
+    const oy = Orientation.y[eid]!;
+    const oz = Orientation.z[eid]!;
+    const ow = Orientation.w[eid]!;
+    const dirX = 2 * (ox * oy - ow * oz);
+    const dirY = 1 - 2 * (ox * ox + oz * oz);
+    const dirZ = 2 * (oy * oz + ow * ox);
+    expect(dirX).toBeLessThan(-0.9);
+    expect(Math.abs(dirY)).toBeLessThan(0.2);
+    expect(Math.abs(dirZ)).toBeLessThan(0.2);
+  });
+});
+
+/**
+ * The dome.
+ *
+ * "The seekers don't form a dome" — they did not: they fanned out on a jittered
+ * cone and then fell, so a swarm was six grenades scattered on the floor. There
+ * is nothing to walk around in that, and the weapon's whole proposition is an
+ * area you can see and choose not to enter.
+ */
+describe("the swarm's dome", () => {
+  const cfg = throwableByKey("swarm");
+
+  test("seekers climb to a shell around where the grenade landed", () => {
+    const { throwables } = harness([], [
+      { minX: -50, minY: -1, minZ: -50, maxX: 50, maxY: 0, maxZ: 50 },
+    ]);
+    // Dropped straight down, so the burst point is the origin's floor.
+    throwables.spawn(cfg, 1, 0, 1.2, 0, 0, -1, 0, 1, cfg.fuseTicks);
+    let tick = run(throwables, cfg.fuseTicks + 2);
+    const burst = positions(throwables);
+    expect(burst.length).toBe(cfg.swarm.count);
+    // Centre is where the parent was — every seeker starts there.
+    const cx = burst[0]!.x;
+    const cz = burst[0]!.z;
+
+    // Long enough to travel `domeRadiusM` at `stationSpeed` several times over.
+    tick = run(throwables, 90, tick);
+    const held = positions(throwables);
+    expect(held.length).toBe(cfg.swarm.count);
+
+    const off: string[] = [];
+    let above = 0;
+    for (const p of held) {
+      const d = Math.hypot(p.x - cx, p.y - burst[0]!.y, p.z - cz);
+      // Within a fifth of the radius of the shell. A tolerance rather than an
+      // equality because they are steering, not being placed.
+      if (Math.abs(d - cfg.swarm.domeRadiusM) > cfg.swarm.domeRadiusM * 0.25) {
+        off.push(`${p.eid} at ${d.toFixed(2)}m`);
+      }
+      if (p.y > burst[0]!.y + 0.3) above++;
+    }
+    expect(off).toEqual([]);
+    // A HEMISPHERE: every station is above the burst point, which is what
+    // separates a dome from a ring on the floor.
+    expect(above).toBe(cfg.swarm.count);
+  });
+
+  test("they hold it rather than falling out of it", () => {
+    const { throwables } = harness([], [
+      { minX: -50, minY: -1, minZ: -50, maxX: 50, maxY: 0, maxZ: 50 },
+    ]);
+    throwables.spawn(cfg, 1, 0, 1.2, 0, 0, -1, 0, 1, cfg.fuseTicks);
+    let tick = run(throwables, cfg.fuseTicks + 2);
+    tick = run(throwables, 90, tick);
+    const settled = positions(throwables).map((p) => p.y);
+    // Two more seconds. If gravity were still acting on them these would be on
+    // the floor; the dome is a held formation, not a moment.
+    run(throwables, 60, tick);
+    const later = positions(throwables).map((p) => p.y);
+    for (let i = 0; i < settled.length; i++) {
+      expect(Math.abs(later[i]! - settled[i]!)).toBeLessThan(0.35);
+    }
+  });
+
+  test("a seeker whose station is unreachable gives up instead of grinding", () => {
+    // A ceiling 1.5 m up, so most of the dome is inside solid geometry.
+    const { throwables } = harness([], [
+      { minX: -50, minY: -1, minZ: -50, maxX: 50, maxY: 0, maxZ: 50 },
+      { minX: -50, minY: 1.5, minZ: -50, maxX: 50, maxY: 3, maxZ: 50 },
+    ]);
+    throwables.spawn(cfg, 1, 0, 1.2, 0, 0, -1, 0, 1, cfg.fuseTicks);
+    let tick = run(throwables, cfg.fuseTicks + 2);
+    // Well past `stationPatienceTicks`, so anything that was going to stall
+    // has stalled and given up.
+    tick = run(throwables, cfg.swarm.stationPatienceTicks * 3, tick);
+    const before = positions(throwables);
+    run(throwables, 30, tick);
+    const after = positions(throwables);
+    // Nothing is still trying: every seeker has essentially stopped moving,
+    // which is what "gave up" looks like from outside.
+    for (let i = 0; i < before.length; i++) {
+      const a = before[i]!;
+      const b = after.find((p) => p.eid === a.eid);
+      if (b === undefined) continue;
+      expect(Math.hypot(b.x - a.x, b.y - a.y, b.z - a.z)).toBeLessThan(1.5);
+    }
+    // And they are all still alive and inside the room.
+    for (const p of after) expect(p.y).toBeLessThan(1.6);
   });
 });

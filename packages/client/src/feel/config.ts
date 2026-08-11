@@ -563,13 +563,44 @@ export interface ViewFeel {
   blastFrontOpacity: number;
   /** Fireball width as a multiple of the blast radius. */
   blastFlashPerMetre: number;
+  /**
+   * The white-hot CORE of the flash, as a fraction of the fireball.
+   *
+   * Two quads, not one, for the reason the muzzle flash is a three-stop ramp
+   * (art-direction §4): a single-value flash reads as a lamp switching on. A
+   * small hard core inside a wide soft fireball reads as something detonating,
+   * and it costs one instance out of a pool that is already there.
+   */
+  blastCoreFrac: number;
+  /** Seconds the core lasts, as a fraction of the fireball's own life. */
+  blastCoreSecondsFrac: number;
   /** Shrapnel per metre of radius, and how fast and how long it flies. */
   blastDebrisPerMetre: number;
   blastDebrisSpeed: number;
   blastDebrisSeconds: number;
+  /**
+   * SPARKS, on top of the shrapnel: more of them, faster, gone sooner.
+   *
+   * The same pool and a different population. Shrapnel is what the blast threw;
+   * sparks are the blast itself coming apart, and the difference between the
+   * two is entirely speed and lifetime. One population reads as gravel.
+   */
+  blastSparkPerMetre: number;
+  blastSparkSpeed: number;
+  blastSparkSeconds: number;
   /** The column left behind: size per metre of radius, and how long it hangs. */
   blastSmokePerMetre: number;
   blastSmokeSeconds: number;
+  /**
+   * How many puffs the column is made of, and how far up it reaches.
+   *
+   * One puff is a disc. A blast leaves a COLUMN — the fireball's own smoke
+   * rising off it — and the cheapest honest version of that is a handful of
+   * puffs stacked up the vertical, each one bigger, slower and later than the
+   * one below. Still the dust pool, still no new mesh.
+   */
+  blastSmokePuffs: number;
+  blastSmokeRisePerMetre: number;
 
   // --- smoke -----------------------------------------------------------------
   /** Seconds a smoke cloud lasts. */
@@ -590,6 +621,47 @@ export interface ViewFeel {
   smokePuffFrac: number;
   /** Metres per second the cloud drifts upward. Smoke rises; a sphere does not. */
   smokeRiseMps: number;
+
+  // --- the mine's tripwire ---------------------------------------------------
+  //
+  // Its own numbers, and its own two meshes, because it is NOT the ARC-90's
+  // beam. Reusing the discharge pool put a 1.35 m amber column across the room
+  // out of a 16 cm canister — the same object that kills six people through a
+  // wall, drawn by a trap. A tripwire is a thin bright line you have to be
+  // looking for, and the whole of its job is to be *nearly* missable.
+  //
+  // The hue is `ACCENT.bloodFresh`. It is not a sixth colour — see the note in
+  // `Combat.tsx` — but it is a REUSE of the blood stop, which is a call worth
+  // knowing about.
+  /** How thick the wire is drawn, metres. Not `mine.beamRadiusM`: that number
+   *  is how thick the wire IS, in the sim, and a trap you can see the exact
+   *  hitbox of is a trap with no tension in it. */
+  wireWidthMetres: number;
+  wireOpacity: number;
+  /** The lamp on the mine itself, and the dot where the wire lands. */
+  wireEmitterMetres: number;
+  wireEndMetres: number;
+  /** The emitter's blink: depth of the pulse and how fast it runs. */
+  wirePulse: number;
+  wirePulseHz: number;
+
+  // --- swarm seekers ---------------------------------------------------------
+  //
+  // A seeker is 15 cm across at 9 m/s against a 320×180 internal target, which
+  // is between one and two pixels. The TRAIL is what makes it a thing you can
+  // track, and the dome it draws in the air is what makes the weapon readable
+  // at all — six invisible dots is not a cordon, it is a surprise.
+  /** Motor sparks per second per seeker. A clock, with the remainder carried. */
+  seekerTrailHz: number;
+  seekerTrailSeconds: number;
+  seekerTrailSize: number;
+  /** How fast the sparks are thrown BACKWARD, m/s, relative to the seeker. */
+  seekerTrailSpeed: number;
+  /** Exhaust puffs per second, and how long each hangs. Thinner than the
+   *  sparks on purpose: a seeker leaves a wisp, not a smoke screen. */
+  seekerPuffHz: number;
+  seekerPuffSeconds: number;
+  seekerPuffSize: number;
   /**
    * Metres across the charge orb gets at full charge.
    *
@@ -960,15 +1032,57 @@ function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
 
     blastTrauma: 1.1,
     blastShakeReach: 2.2,
-    blastFrontSpeed: 34,
+    // 24 m/s, so a 6.5 m frag's front takes 0.27 s to arrive and a 7.5 m
+    // barrel's 0.31 s. At the 34 it started at, the whole travel was 0.19 s —
+    // which is eleven frames at 60 fps and reads as a flash rather than as a
+    // wave, and the wave is the only part that says how big the thing was.
+    blastFrontSpeed: 24,
     blastFrontWidth: 0.42,
     blastFrontOpacity: 0.8,
-    blastFlashPerMetre: 1.15,
-    blastDebrisPerMetre: 5,
-    blastDebrisSpeed: 16,
-    blastDebrisSeconds: 0.8,
+    blastFlashPerMetre: 1.6,
+    blastCoreFrac: 0.42,
+    blastCoreSecondsFrac: 0.45,
+    blastDebrisPerMetre: 9,
+    blastDebrisSpeed: 19,
+    blastDebrisSeconds: 1,
+    blastSparkPerMetre: 16,
+    blastSparkSpeed: 42,
+    blastSparkSeconds: 0.34,
     blastSmokePerMetre: 1.5,
-    blastSmokeSeconds: 2.2,
+    blastSmokeSeconds: 3.2,
+    blastSmokePuffs: 5,
+    blastSmokeRisePerMetre: 0.55,
+
+    // 18 cm, and it is a RESOLUTION number rather than a taste one. MEASURED in
+    // a browser at the range station, counting the wire's own pixels in the
+    // frame: 3.5 cm gave 64, 9 cm gave 64, 15 cm gave 2192 and 24 cm gave 2432.
+    // That is not a curve, it is a THRESHOLD — below about 12 cm the wire is
+    // sub-pixel against the internal target for its whole length and renders as
+    // nothing at all, with the emitter lamp the only tell that a mine is there.
+    // §27.3 found the same cliff on the ARC-90 at 0.38 m and drew the same
+    // conclusion: narrower is not subtler, it is absent. 18 is above the
+    // threshold with margin and still thin enough to read as a wire rather than
+    // as the beam it is deliberately not.
+    wireWidthMetres: 0.18,
+    wireOpacity: 1,
+    wireEmitterMetres: 0.2,
+    wireEndMetres: 0.13,
+    wirePulse: 0.35,
+    wirePulseHz: 1.6,
+
+    seekerTrailHz: 42,
+    seekerTrailSeconds: 0.3,
+    seekerTrailSize: 0.055,
+    seekerTrailSpeed: 2.2,
+    // Thin, and MEASURED against what it does to the frame rather than chosen.
+    // At 9 Hz × 0.9 s × 0.22 m across seven seekers the exhaust closed up into
+    // a solid bowl — it drew the dome, which is the point, but it drew it as a
+    // smoke SCREEN, and blocking sight is the VL-9's job and not this weapon's.
+    // Six puffs a second at 13 cm still traces the shell and leaves it as a
+    // thing you can see through and decide about.
+    seekerPuffHz: 6,
+    seekerPuffSeconds: 0.55,
+    seekerPuffSize: 0.13,
 
     smokeSeconds: 16,
     smokePuffHz: 22,
