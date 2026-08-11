@@ -7,6 +7,7 @@ import {
   Throwable,
   ARCHETYPE,
   CHANGE,
+  CHANNEL,
   M1_DRONE,
   Health,
   Orientation,
@@ -88,6 +89,12 @@ export function buildAndSendSnapshots(room: Room): void {
   currentStates.clear();
   for (const client of room.clients.values()) {
     if (!client.authed) continue;
+    // An extracted player is OUT OF THE WORLD. Leaving them in would leave a
+    // body standing on the pad for the rest of the raid — and, worse, one that
+    // moves, because they are still sending commands while they watch the
+    // result. Dropping them here removes them from every other client's view
+    // through the ordinary removal path, which is exactly what happened.
+    if (client.extracted) continue;
     const eid = client.eid;
     const s = takeState();
     s.eid = eid;
@@ -142,7 +149,7 @@ export function buildAndSendSnapshots(room: Room): void {
     s2.stateFlags = 0;
     s2.health = Math.min(255, Health.current[eid]!);
     s2.archetype = ARCHETYPE.Drone;
-    s2.configId = M1_DRONE.id;
+    s2.configId = room.droneConfigOf(eid).id;
     s2.team = 255;
     s2.name = "";
     currentStates.set(eid, s2);
@@ -198,6 +205,36 @@ export function buildAndSendSnapshots(room: Room): void {
     s4.team = 255;
     s4.name = "";
     currentStates.set(eid, s4);
+  }
+
+  // Vaults and bodies. Position, facing, and one bit of "is there anything in
+  // it" carried by `health`, exactly as a pickup carries availability.
+  //
+  // How MUCH is in one is deliberately not replicated: a player three floors
+  // away is not entitled to know whether a vault is worth the walk, and the
+  // whole shape of the map is built around making them go and find out.
+  for (let i = 0; i < room.raid.containerEids.length; i++) {
+    const eid = room.raid.containerEids[i]!;
+    const s5 = takeState();
+    s5.eid = eid;
+    s5.qx = quantizePosXZ(Position.x[eid]!);
+    s5.qy = quantizePosY(Position.y[eid]!);
+    s5.qz = quantizePosXZ(Position.z[eid]!);
+    s5.qYaw = quantizeYaw(Rotation.yaw[eid]!);
+    s5.qPitch = 0;
+    s5.qvx = 0;
+    s5.qvy = 0;
+    s5.qvz = 0;
+    s5.qOri = 0;
+    s5.stateFlags = 0;
+    s5.health = Math.min(255, Health.current[eid]!);
+    s5.archetype = room.archetypeOf(eid);
+    s5.configId = 0;
+    s5.team = 255;
+    // The name is what the interact prompt says: a vault's name, or whose kit
+    // this was. Sent once in the spawn descriptor and never again.
+    s5.name = room.raid.containerOf(eid)?.name ?? "";
+    currentStates.set(eid, s5);
   }
 
   // Physics props. Position and orientation only — they have no health, no
@@ -330,6 +367,14 @@ export function buildAndSendSnapshots(room: Room): void {
     localBlock.cookTicks = client.cookTicks;
     localBlock.healthPacks = client.healthPacks;
     localBlock.healTicks = client.healTicks;
+    localBlock.channelKind = client.channelKind;
+    // The zone id for an extraction, the low byte of the container's id
+    // otherwise. See the field's note in `protocol/messages.ts` for why one
+    // byte is enough for something the client only uses to label a bar.
+    localBlock.channelTarget =
+      client.channelKind === CHANNEL.Extract ? client.channelZoneId : client.channelTargetEid & 0xff;
+    localBlock.channelTicks = client.channelTicks;
+    localBlock.cores = Math.min(255, client.cores);
     writeLocalBlock(w, localBlock);
 
     // The state this client will hold once it applies this packet — which is

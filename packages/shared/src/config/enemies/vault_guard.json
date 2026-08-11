@@ -1,0 +1,37 @@
+{
+  "name": "Vault Guard",
+  "behaviour": "patrol_engage",
+  "health": 160,
+  "hitbox": "drone_std",
+  "hoverHeight": 1.6,
+  "speed": { "patrol": 1.2, "engage": 2.6, "accel": 4.2 },
+  "perception": { "fovDeg": 220, "rangeM": 22, "loseTargetTicks": 120 },
+  "flight": {
+    "turnRateDeg": 150,
+    "pitchRateDeg": 120,
+    "hoverStiffness": 26,
+    "hoverDamping": 6.2,
+    "bobAmplitude": 0.025,
+    "bobPerSec": 0.8
+  },
+  "stability": {
+    "aimToleranceDeg": 4.5,
+    "knockPerDamage": 0.022,
+    "knockUpFrac": 0.25,
+    "instabilityPerDamage": 0.024,
+    "recoverPerSec": 1.1,
+    "fireThreshold": 0.45,
+    "wobbleDeg": 14,
+    "spreadAddDeg": 3.5,
+    "breakOffAbove": 0.9
+  },
+  "weapon": {
+    "damage": 11,
+    "intervalTicks": 30,
+    "burst": 4,
+    "burstGapTicks": 5,
+    "spreadDeg": 1.2,
+    "rangeM": 26,
+    "windUpTicks": 26
+  }
+}

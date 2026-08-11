@@ -37,10 +37,13 @@
       }
     },
     "enemy": {
-      "next": 2,
+      "next": 3,
       "entries": {
         "sentry_drone": {
           "id": 1
+        },
+        "vault_guard": {
+          "id": 2
         }
       }
     },

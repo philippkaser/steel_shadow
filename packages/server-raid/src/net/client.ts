@@ -149,6 +149,34 @@ export class ClientConn {
     this.lastThrowButtons = 0;
   }
 
+  // --- the raid (M3) --------------------------------------------------------
+  //
+  // All of it server-owned, all of it on the connection for the reason the heal
+  // channel and the belt are: nothing outside this player's own step asks how
+  // many cores they are holding, and there is no predicted copy to reconcile
+  // against because not one of these is a function of the command stream.
+
+  /** Data cores carried. Lost on death, banked on extraction. */
+  cores = 0;
+  /** Players killed this raid. For the result screen. */
+  kills = 0;
+  /**
+   * Out of the raid, alive, with what they were carrying.
+   *
+   * A flag rather than "remove the entity and zero the eid", because an eid of
+   * zero already means "unassigned" in half a dozen places and recycling it for
+   * "left successfully" would have a live connection treated as a joining one.
+   * The room skips extracted players in the loops that matter and the snapshot
+   * builder drops them from everyone's view, so they are out of the world
+   * without being out of the process.
+   */
+  extracted = false;
+  /** `CHANNEL` — extracting, cracking, looting, or none. See `raid.ts`. */
+  channelKind = 0;
+  channelTargetEid = 0;
+  channelZoneId = 0;
+  channelTicks = 0;
+
   /**
    * Previous tick's `Interact` bit, for the edge that takes a weapon.
    *
@@ -319,6 +347,18 @@ export class ClientConn {
     this.healLastUse = 0;
     this.lastInteract = false;
     this.resetThrowables();
+    this.resetRaid();
+  }
+
+  /** Everything the raid gave you, taken back. Insertion and re-insertion. */
+  resetRaid(): void {
+    this.cores = 0;
+    this.kills = 0;
+    this.extracted = false;
+    this.channelKind = 0;
+    this.channelTargetEid = 0;
+    this.channelZoneId = 0;
+    this.channelTicks = 0;
   }
 
   recordSnapshot(tick: number, state: Map<number, EntitySnapshot>): void {

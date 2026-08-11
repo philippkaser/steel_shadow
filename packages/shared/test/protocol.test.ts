@@ -191,7 +191,11 @@ describe("S_SNAPSHOT", () => {
     // timer. Six bytes is 180 B/s per client against 30 KB/s, and the belt has
     // to be here rather than in an event because a count repaired only by an
     // event is a count that is wrong forever when one is missed.
-    expect(LOCAL_BLOCK_BYTES).toBe(49);
+    // 49 → 54: M3's channel (kind, target, a u16 of progress) and the core
+    // count. All four are server-owned — extraction, cracking and looting each
+    // depend on something the command stream does not imply — so there is no
+    // predicted copy to reconcile and the block is the only place they can go.
+    expect(LOCAL_BLOCK_BYTES).toBe(54);
   });
 
   test("entityRecordBytes agrees with what writeEntityRecord actually writes", () => {

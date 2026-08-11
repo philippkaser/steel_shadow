@@ -18,6 +18,25 @@ import type { BinaryReader } from "./reader.ts";
 import type { BinaryWriter } from "./writer.ts";
 
 /**
+ * Bumped to 11: M3. The local block carries a CHANNEL and a core count, and
+ * `S_RAID_STATE` starts being sent.
+ *
+ * The channel is three bytes — what you are doing, what to, and how far
+ * through. It is server-owned for the reason the throwable belt is: extraction
+ * depends on a zone being open, cracking on a vault still having something in
+ * it, and looting on a body existing, and not one of those is a function of the
+ * local command stream. The client draws the bar; authority decides whether it
+ * fills.
+ *
+ * The core count rides here rather than in `S_INVENTORY` for the reason the
+ * belt does — it is a number the player is looking at, and one that arrives
+ * only when it changes is one that is wrong forever if a single message is
+ * missed. One byte.
+ *
+ * `S_RAID_STATE` is a NEW ID and would not on its own need a version bump (see
+ * the `S_DEV_REPLY` note). The local block growing five bytes does: a stale tab
+ * would misparse every snapshot after the first.
+ *
  * Bumped to 9: the local block describes a LOADOUT, not a weapon.
  *
  * A player carries two. Which is up, how long until it is usable, and both
@@ -75,7 +94,7 @@ import type { BinaryWriter } from "./writer.ts";
  * v3: sub-tick fire stamps, the cone seed in S_WELCOME, S_EVENT_BATCH.
  * v2: `inputBacklog` in the snapshot header (client tick steering).
  */
-export const PROTO_VERSION = 10;
+export const PROTO_VERSION = 11;
 
 export const MsgId = {
   // client → server
@@ -399,6 +418,34 @@ export interface LocalBlock {
   healthPacks: number;
   /** Ticks left in the heal channel, 0 when idle. */
   healTicks: number;
+  /**
+   * `CHANNEL` — extracting, cracking a vault, or stripping a body.
+   *
+   * SERVER-OWNED, and not predicted at all. Every one of the three depends on
+   * something the command stream does not imply: whether the zone is open,
+   * whether the vault still holds anything, whether the body is still there.
+   * A client that predicted the bar would fill it and then be told it had not.
+   */
+  channelKind: number;
+  /**
+   * What the channel is against: a zone id, or the low byte of a container's
+   * entity id.
+   *
+   * A byte, not a `u16`, and that is a real constraint rather than a saving:
+   * the client uses it only to LABEL the bar, and it re-resolves the target
+   * itself through `interactionAt` every frame anyway. Ambiguity between two
+   * containers 256 ids apart costs a wrong word on a prompt for the duration of
+   * a channel, and never costs the wrong thing being looted, because the server
+   * holds the real id.
+   */
+  channelTarget: number;
+  /**
+   * Ticks accumulated. `u16`, because extraction is 240 and a `u8` would be
+   * one refactor away from silently wrapping at eight and a half seconds.
+   */
+  channelTicks: number;
+  /** Data cores carried. The score, and what you lose by dying. */
+  cores: number;
 }
 
 /**
@@ -413,7 +460,7 @@ export const WEAPON_PHASE = {
   BeamActive: 1 << 4,
 } as const;
 
-export const LOCAL_BLOCK_BYTES = 49;
+export const LOCAL_BLOCK_BYTES = 54;
 export const SNAPSHOT_HEADER_BYTES = 13;
 
 export function createLocalBlock(): LocalBlock {
@@ -444,6 +491,10 @@ export function createLocalBlock(): LocalBlock {
     cookTicks: 0,
     healthPacks: 0,
     healTicks: 0,
+    channelKind: 0,
+    channelTarget: 0,
+    channelTicks: 0,
+    cores: 0,
   };
 }
 
@@ -602,7 +653,11 @@ export function writeLocalBlock(w: BinaryWriter, b: LocalBlock): void {
     .u8(b.throwCounts[3] ?? 0)
     .u8(b.cookTicks)
     .u8(b.healthPacks)
-    .u8(b.healTicks);
+    .u8(b.healTicks)
+    .u8(b.channelKind)
+    .u8(b.channelTarget)
+    .u16(b.channelTicks)
+    .u8(b.cores);
 }
 
 export function writeEntityRecord(w: BinaryWriter, e: EntitySnapshot, mask: number): void {
@@ -697,6 +752,10 @@ export function readSnapshot(r: BinaryReader, out: DecodedSnapshot): DecodedSnap
   b.cookTicks = r.u8();
   b.healthPacks = r.u8();
   b.healTicks = r.u8();
+  b.channelKind = r.u8();
+  b.channelTarget = r.u8();
+  b.channelTicks = r.u16();
+  b.cores = r.u8();
 
   out.removed.length = 0;
   const removedCount = r.u8();
@@ -788,6 +847,71 @@ export function applySnapshot(
     }
     if (rec.mask & CHANGE.Orientation) target.qOri = s.qOri;
   }
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// S_RAID_STATE — 0x86
+// ---------------------------------------------------------------------------
+
+/**
+ * The raid clock and the doors, at 1 Hz.
+ *
+ * Declared in `MsgId` since M0 and never sent until now, with the note "timer,
+ * zone states — 1 Hz, it changes slowly". It does, and that is the whole
+ * argument for it being its own message rather than fields in the snapshot:
+ * eleven bytes thirty times a second, per client, to carry a number that
+ * changes once a second and a mask that changes twice a raid, would be 2.6 KB/s
+ * of the 30 KB/s budget spent on nothing.
+ *
+ * It is not delta-compressed and not acked. A dropped one costs a second of
+ * stale clock and is replaced by the next; there is nothing in it that a later
+ * message cannot repair, which is exactly the property that separates state
+ * from an event. The ANNOUNCEMENT that the fourth door opened is an event
+ * (`ZONE_OPEN`), because a missed announcement is a missed announcement.
+ */
+export interface RaidState {
+  /** `RAID_PHASE`. */
+  phase: number;
+  /** Ticks left on the clock. Zero once the raid is over. */
+  ticksRemaining: number;
+  /** Bit N is extraction zone N. See `sim/raid.ts`. */
+  openZones: number;
+  /** Players still in the raid, alive and not yet extracted. */
+  alive: number;
+  /** Players who got out with what they were carrying. */
+  extracted: number;
+  /**
+   * Data cores still in unopened vaults.
+   *
+   * On the wire because it is the one number that tells a player whether the
+   * map is worth staying on, and it is not derivable from anything else they
+   * can see — a vault three floors away is not in their interest set.
+   */
+  coresRemaining: number;
+}
+
+export function createRaidState(): RaidState {
+  return { phase: 0, ticksRemaining: 0, openZones: 0, alive: 0, extracted: 0, coresRemaining: 0 };
+}
+
+export function writeRaidState(w: BinaryWriter, s: RaidState): void {
+  w.u8(MsgId.S_RAID_STATE)
+    .u8(s.phase)
+    .u32(s.ticksRemaining)
+    .u8(s.openZones)
+    .u8(s.alive)
+    .u8(s.extracted)
+    .u8(s.coresRemaining);
+}
+
+export function readRaidState(r: BinaryReader, out: RaidState): RaidState {
+  out.phase = r.u8();
+  out.ticksRemaining = r.u32();
+  out.openZones = r.u8();
+  out.alive = r.u8();
+  out.extracted = r.u8();
+  out.coresRemaining = r.u8();
   return out;
 }
 

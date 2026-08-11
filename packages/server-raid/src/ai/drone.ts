@@ -97,7 +97,16 @@ const WAYPOINT_EPS_M = 1.2;
 interface DroneRuntime {
   cfg: EnemyConfig;
   rng: Rng;
-  waypoints: { x: number; z: number }[];
+  /**
+   * The patrol ring. THREE-dimensional as of M3, and it has to be.
+   *
+   * M1's waypoints were `{x, z}` and the hover held the drone a fixed height
+   * above whatever was under it, which is exactly right in a room with one
+   * floor and useless in a map with four: a drone whose route crosses the
+   * bridge would fly to the right coordinates on the atrium floor nine metres
+   * below it and hold station under the catwalk it was meant to be guarding.
+   */
+  waypoints: { x: number; y: number; z: number }[];
   waypointIndex: number;
   /** Ticks left in the current burst, and the gap after it. */
   burstLeft: number;
@@ -133,6 +142,19 @@ interface DroneRuntime {
    */
   bestDistToWaypoint: number;
   progressTick: number;
+  /**
+   * How far it may stray from `waypoints[0]` while chasing, or 0 for no leash.
+   *
+   * This one number is the whole of what makes a vault GUARD a different thing
+   * from a patrol, and it is map data rather than enemy config on purpose: what
+   * a drone IS lives in `config/enemies/`, and where it belongs and how far it
+   * may follow you is a level-design decision that belongs next to the vault.
+   *
+   * Without it a guard is decoration — you shoot at it from the doorway, it
+   * chases you across the map, and the vault is unguarded for the rest of the
+   * raid by anything except the walk back.
+   */
+  leashSq: number;
 }
 
 const runtimes = new Map<number, DroneRuntime>();
@@ -175,35 +197,30 @@ function isClear(world: CollisionWorld, x: number, y: number, z: number): boolea
 }
 
 /**
- * Register a drone and give it a patrol route. Seeded — never `Math.random`.
+ * Register a drone with an AUTHORED route.
  *
- * Waypoints are rejected if they are inside geometry. A map's patrol area is a
- * rectangle and rooms are not, so some of it is always solid.
+ * A route of one node is a guard post, and that is not a special case: a drone
+ * that has arrived at its only waypoint holds station on it. What makes a guard
+ * a guard is `leashMetres` — see `DroneRuntime.leashSq`.
+ *
+ * M3 prefers this over `spawnDroneRuntimeInArea` everywhere a map has said
+ * where its enemies belong. A rectangle of random points is what you use when
+ * nobody has decided, and "nobody has decided" is not a thing a raid map is
+ * allowed to be about its patrols: which corridors are dangerous IS the level
+ * design.
  */
 export function spawnDroneRuntime(
   eid: number,
   cfg: EnemyConfig,
   seed: number,
-  bounds: { minX: number; maxX: number; minZ: number; maxZ: number },
-  world: CollisionWorld,
-  waypointCount = 4,
+  route: readonly { x: number; y: number; z: number }[],
+  leashMetres = 0,
 ): void {
   const rng = new Rng(seed);
-  const waypoints: { x: number; z: number }[] = [];
-  for (let i = 0; i < waypointCount; i++) {
-    let x = 0;
-    let z = 0;
-    for (let attempt = 0; attempt < WAYPOINT_TRIES; attempt++) {
-      x = rng.range(bounds.minX, bounds.maxX);
-      z = rng.range(bounds.minZ, bounds.maxZ);
-      if (isClear(world, x, cfg.hoverHeight, z)) break;
-    }
-    waypoints.push({ x, z });
-  }
   runtimes.set(eid, {
     cfg,
     rng,
-    waypoints,
+    waypoints: route.map((n) => ({ x: n.x, y: n.y, z: n.z })),
     waypointIndex: 0,
     burstLeft: 0,
     nextShotTick: 0,
@@ -216,7 +233,44 @@ export function spawnDroneRuntime(
     lastSeenZ: 0,
     bestDistToWaypoint: Infinity,
     progressTick: 0,
+    leashSq: leashMetres > 0 ? leashMetres * leashMetres : 0,
   });
+}
+
+/**
+ * Register a drone with a route made of random points in a rectangle.
+ *
+ * M1's behaviour, kept for the sandbox maps, which have a `patrol` area and no
+ * authored routes. Waypoints are rejected if they are inside geometry: a
+ * rectangle is not a room, so some of it is always solid.
+ */
+export function spawnDroneRuntimeInArea(
+  eid: number,
+  cfg: EnemyConfig,
+  seed: number,
+  bounds: { minX: number; maxX: number; minZ: number; maxZ: number },
+  world: CollisionWorld,
+  waypointCount = 4,
+): void {
+  const rng = new Rng(seed);
+  const waypoints: { x: number; y: number; z: number }[] = [];
+  for (let i = 0; i < waypointCount; i++) {
+    let x = 0;
+    let z = 0;
+    for (let attempt = 0; attempt < WAYPOINT_TRIES; attempt++) {
+      x = rng.range(bounds.minX, bounds.maxX);
+      z = rng.range(bounds.minZ, bounds.maxZ);
+      if (isClear(world, x, cfg.hoverHeight, z)) break;
+    }
+    waypoints.push({ x, y: cfg.hoverHeight, z });
+  }
+  spawnDroneRuntime(eid, cfg, seed, waypoints, 0);
+  // `spawnDroneRuntime` re-seeds its own Rng from the same seed, so the stream
+  // above and the one the drone flies with are the same stream twice. That is
+  // deliberate rather than sloppy: waypoint selection happens once and flight
+  // wobble happens forever, and giving them the same seed keeps a drone's route
+  // reproducible from its entity id alone.
+  runtimes.get(eid)!.rng = rng;
 }
 
 /** A clear spot inside `bounds` for a drone to start at. */
@@ -309,13 +363,51 @@ export function stepDrone(
   let faceX = 0;
   let faceZ = 0;
 
-  if (behaviour === DroneBehaviour.Engage && target !== null) {
+  // Height it wants to be at. Patrol takes it from the waypoint, so a route can
+  // cross a bridge; everything else holds station over whatever is underneath.
+  let wantNodeY = 0;
+
+  // On a leash and past the end of it: go home, whatever it can see. It keeps
+  // FACING the threat on the way back — a guard withdrawing to its post is not
+  // a guard fleeing — but it stops closing, and that is what makes a vault
+  // defended rather than merely occupied by something you can walk away from.
+  const post = rt.waypoints[0];
+  let leashed = false;
+  if (rt.leashSq > 0 && post !== undefined) {
+    const px = post.x - x;
+    const pz = post.z - z;
+    leashed = px * px + pz * pz > rt.leashSq;
+  }
+
+  if (leashed && post !== undefined) {
+    speed = cfg.engageSpeed;
+    const dx = post.x - x;
+    const dz = post.z - z;
+    const dist = Math.sqrt(dx * dx + dz * dz);
+    wantNodeY = post.y;
+    if (target !== null) {
+      faceX = target.x - x;
+      faceZ = target.z - z;
+    } else {
+      faceX = dx;
+      faceZ = dz;
+    }
+    if (dist > 1e-4) {
+      desiredX = dx / dist;
+      desiredZ = dz / dist;
+    }
+  } else if (behaviour === DroneBehaviour.Engage && target !== null) {
     speed = cfg.engageSpeed;
     const dx = target.x - x;
     const dz = target.z - z;
     const dist = Math.sqrt(dx * dx + dz * dz);
     faceX = dx;
     faceZ = dz;
+    // Climb to whoever it is chasing. Without this a drone holds its height
+    // above the floor it happens to be over, so a player who walks up one
+    // flight of stairs is permanently safe from it — which on a map whose
+    // headline feature is four floors is most of the map.
+    wantNodeY = target.y + cfg.hoverHeight;
     if (dist > 1e-4) {
       // Close to the standoff ring, back off inside it, strafe on it. The
       // strafe is what stops a drone from being a stationary target once it has
@@ -337,17 +429,19 @@ export function stepDrone(
     const dist = Math.sqrt(dx * dx + dz * dz);
     faceX = dx;
     faceZ = dz;
+    wantNodeY = rt.lastSeenY + cfg.hoverHeight;
     if (dist > WAYPOINT_EPS_M) {
       desiredX = dx / dist;
       desiredZ = dz / dist;
     }
-  } else {
+  } else if (rt.waypoints.length > 0) {
     const wp = rt.waypoints[rt.waypointIndex % rt.waypoints.length]!;
     const dx = wp.x - x;
     const dz = wp.z - z;
     const dist = Math.sqrt(dx * dx + dz * dz);
     faceX = dx;
     faceZ = dz;
+    wantNodeY = wp.y;
 
     // Arrived, or given up. A waypoint the drone cannot get closer to is
     // abandoned rather than flown at forever: the alternative needs a path
@@ -393,7 +487,12 @@ export function stepDrone(
   const groundT = raycastWorld(world, x, y, z, 0, -1, 0, 12);
   const floorY = groundT >= 0 ? y - groundT : 0;
   const bob = cfg.flight.bobAmplitude * dsin(rt.bobPhase + tick * TICK_DT * cfg.flight.bobPerSec);
-  const wantY = floorY + cfg.hoverHeight + bob;
+  // Whichever is HIGHER: the height its errand wants, or clearance over the
+  // floor beneath it. The max is what stops a route node authored at bridge
+  // height from driving the drone into the catwalk when it is underneath one,
+  // and what stops a drone chasing somebody downstairs from trying to fly
+  // through the floor it is standing over.
+  const wantY = Math.max(floorY + cfg.hoverHeight, wantNodeY) + bob;
   const vy =
     Velocity.y[eid]! +
     ((wantY - y) * cfg.flight.hoverStiffness - Velocity.y[eid]! * cfg.flight.hoverDamping) *

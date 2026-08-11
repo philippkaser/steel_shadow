@@ -46,8 +46,8 @@ export const EventId = {
   DAMAGE_TAKEN: 0x04,
   KILL: 0x05,
   RELOAD: 0x06,
-  // Reserved for M3. Declared so the numbering is settled before anything
-  // depends on it — an id assigned late is an id assigned wrong.
+  // Reserved in M0 so the numbering was settled before anything depended on it
+  // — an id assigned late is an id assigned wrong. M3 spends them.
   EXTRACT: 0x07,
   ZONE_OPEN: 0x08,
   LOOT: 0x09,
@@ -309,6 +309,153 @@ export function writeReload(w: BinaryWriter, e: ReloadEvent): void {
 export function readReload(r: BinaryReader, out: ReloadEvent): ReloadEvent {
   out.entity = r.u16();
   out.phase = r.u8();
+  return out;
+}
+
+// ---------------------------------------------------------------------------
+// M3: the raid
+// ---------------------------------------------------------------------------
+
+/** Phases of an extraction, as everyone else sees it. Append-only. */
+export const EXTRACT_PHASE = {
+  /** Somebody has started the channel at this zone. */
+  Begin: 0,
+  /** They stopped, or were stopped. */
+  Abort: 1,
+  /** They are out, with everything they were carrying. */
+  Complete: 2,
+} as const;
+
+/**
+ * Somebody is extracting, and where.
+ *
+ * ── Broadcast, and deliberately so ──────────────────────────────────────────
+ *
+ * Every other piece of positional information in this protocol is rationed:
+ * `HIT_CONFIRM` goes only to the shooter, `DAMAGE_TAKEN` only to the victim,
+ * and area-of-interest culling exists because "who is where" is the thing a
+ * cheat wants. This one is broadcast to the whole map on purpose, because the
+ * brief says extraction "is the loudest thing you will ever do" and a secret
+ * extraction is not loud.
+ *
+ * What it deliberately does NOT carry is WHO. The zone id is enough to light
+ * the pad and put a line on everyone's HUD, and the zone's position is map data
+ * both sides already have — so this says "somebody is leaving by the DOCK",
+ * which is the tension, and not "player 4 is at (−41, 0, 0)", which is an ESP
+ * feed with a justification attached.
+ */
+export interface ExtractEvent {
+  zoneId: number;
+  phase: number;
+  /** 0–255 across the channel. Only meaningful on `Begin`. */
+  progress: number;
+}
+
+export function writeExtract(w: BinaryWriter, e: ExtractEvent): void {
+  w.u8(e.zoneId).u8(e.phase).u8(Math.max(0, Math.min(255, Math.round(e.progress))));
+}
+
+export function readExtract(r: BinaryReader, out: ExtractEvent): ExtractEvent {
+  out.zoneId = r.u8();
+  out.phase = r.u8();
+  out.progress = r.u8();
+  return out;
+}
+
+/**
+ * The fourth extraction just opened. T-4:00, announced to everyone.
+ *
+ * An EVENT and not merely a bit in `S_RAID_STATE`, even though the mask in that
+ * message carries the same fact one second later. The mask is state and this is
+ * the announcement: state tells a player which doors are open if they look, and
+ * a missed announcement is a player who never found out that the map changed.
+ * The brief says "announced to everyone" and that is a different promise from
+ * "visible on the HUD".
+ *
+ * The position rides along even though the zone is map data, because the client
+ * needs somewhere to point a marker before it has decided which zone id that
+ * was, and three quantised values are cheaper than a lookup that has to be
+ * right.
+ */
+export interface ZoneOpenEvent {
+  zoneId: number;
+  x: number;
+  y: number;
+  z: number;
+}
+
+export function writeZoneOpen(w: BinaryWriter, e: ZoneOpenEvent): void {
+  w.u8(e.zoneId).u16(quantizePosXZ(e.x)).u16(quantizePosY(e.y)).u16(quantizePosXZ(e.z));
+}
+
+export function readZoneOpen(r: BinaryReader, out: ZoneOpenEvent): ZoneOpenEvent {
+  out.zoneId = r.u8();
+  out.x = dequantizePosXZ(r.u16());
+  out.y = dequantizePosY(r.u16());
+  out.z = dequantizePosXZ(r.u16());
+  return out;
+}
+
+/**
+ * You took something out of a container. Sent to the taker only.
+ *
+ * Nobody else needs to know, and telling them would be a live feed of which
+ * vaults are still worth walking to — which is information the map is supposed
+ * to make you earn by going and looking.
+ */
+export interface LootEvent {
+  /** The container. */
+  containerEid: number;
+  /** Data cores taken. */
+  cores: number;
+  /** Rounds added to the reserve, across both weapons. */
+  ammo: number;
+  /** Health packs taken. */
+  packs: number;
+}
+
+export function writeLoot(w: BinaryWriter, e: LootEvent): void {
+  w.u16(e.containerEid)
+    .u8(Math.min(255, e.cores))
+    .u16(Math.min(65535, e.ammo))
+    .u8(Math.min(255, e.packs));
+}
+
+export function readLoot(r: BinaryReader, out: LootEvent): LootEvent {
+  out.containerEid = r.u16();
+  out.cores = r.u8();
+  out.ammo = r.u16();
+  out.packs = r.u8();
+  return out;
+}
+
+/**
+ * The raid is over, and how it went for you.
+ *
+ * Per-client rather than broadcast, because `survived` and `cores` are answers
+ * to "what did YOU come away with". The reason is the same for everyone; the
+ * rest is not.
+ */
+export interface RaidEndEvent {
+  /** `RAID_END_REASON` from `sim/raid.ts`. */
+  reason: number;
+  /** Whether this client got out. Zero means they did not. */
+  survived: number;
+  /** Cores banked. Zero unless they extracted — that is the whole game. */
+  cores: number;
+  /** Players killed this raid. */
+  kills: number;
+}
+
+export function writeRaidEnd(w: BinaryWriter, e: RaidEndEvent): void {
+  w.u8(e.reason).u8(e.survived).u8(Math.min(255, e.cores)).u8(Math.min(255, e.kills));
+}
+
+export function readRaidEnd(r: BinaryReader, out: RaidEndEvent): RaidEndEvent {
+  out.reason = r.u8();
+  out.survived = r.u8();
+  out.cores = r.u8();
+  out.kills = r.u8();
   return out;
 }
 

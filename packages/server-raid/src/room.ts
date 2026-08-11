@@ -19,6 +19,8 @@ import {
   MAX_PACKET_BYTES,
   PROTO_VERSION,
   PickupTag,
+  ContainerTag,
+  LootTag,
   TargetTag,
   WELCOME_FLAG,
   HIT_FLAG,
@@ -42,6 +44,7 @@ import {
   writeExplosion,
   M1_DRONE,
   M1_WEAPON,
+  enemyByKey,
   MAX_PLAYERS,
   MOVE,
   MoveState,
@@ -104,9 +107,20 @@ import {
   writeReload,
   writeShotFired,
   writeLoadout,
+  writeExtract,
+  CHANNEL,
+  EXTRACT_PHASE,
+  INTERACT_KIND,
+  MAP_MODE,
+  channelForInteract,
+  channelTicksFor,
+  createInteractTarget,
+  interactionAt,
+  zoneAt,
   type CharacterState,
   type Command,
   type CollisionWorld,
+  type EnemyConfig,
   type FiredShot,
   type GameMap,
   type GameWorld,
@@ -121,6 +135,7 @@ import {
   droneSpawnPoint,
   removeDroneRuntime,
   spawnDroneRuntime,
+  spawnDroneRuntimeInArea,
   staggerDrone,
   stepDrone,
   type DroneTargetInfo,
@@ -134,6 +149,14 @@ import {
   type CombatTarget,
 } from "./combat/resolve.ts";
 import { Throwables, type BlastTarget, type ThrowableHost } from "./throwables.ts";
+import {
+  CHANNEL_RESULT,
+  Raid,
+  resetChannel,
+  stepChannel,
+  type RaidHost,
+  type RaidPlayer,
+} from "./raid.ts";
 import { ClientConn, StepKind } from "./net/client.ts";
 import type { PhysicsWorld } from "./physics.ts";
 import { buildAndSendSnapshots } from "./net/snapshot.ts";
@@ -305,6 +328,16 @@ export class Room {
 
   /** Drones, by entity id. */
   readonly droneEids: number[] = [];
+  /**
+   * Which enemy each drone IS.
+   *
+   * A map rather than a component for the reason `pickupArchetypeByEid` is one:
+   * it is decided at spawn and never changes. It exists at all because M3 is
+   * the first milestone with two enemy types in the same room — until now
+   * `M1_DRONE` was read directly wherever a drone's health, hitbox or damage
+   * was needed, which is correct for exactly as long as there is one of them.
+   */
+  private readonly droneConfigs = new Map<number, EnemyConfig>();
   /** Dev-room shooting dummies. Empty on a real map. */
   readonly targets_: TargetRuntime[] = [];
   readonly pickups_: PickupRuntime[] = [];
@@ -340,6 +373,19 @@ export class Room {
    * grenade logic is testable without a `Room` at all.
    */
   readonly throwables = new Throwables(this.throwableHost());
+
+  /**
+   * The raid: the clock, the doors, the vaults and the bodies.
+   *
+   * Inert on a sandbox map — `Raid.active` follows `GameMap.mode`, so the dev
+   * room and the greybox keep M1's rules (respawn, no timer, no extraction) and
+   * SPIRE gets the brief's. The console can switch between them mid-session and
+   * the rules follow the geometry, which is the whole reason `mode` is map data
+   * rather than a server flag.
+   */
+  readonly raid = new Raid(this.raidHost());
+  /** Reused: what pressing F would do. The tick allocates nothing. */
+  private readonly interactScratch = createInteractTarget();
   /** Rebuilt each tick, in a stable order. Scratch for the blast queries. */
   private readonly blastScratch: BlastTarget[] = [];
   /** Live device ids, for the snapshot loop. */
@@ -382,6 +428,67 @@ export class Room {
     if (this.physics !== null) {
       this.physics.addStaticGeometry(this.map.boxes);
     }
+    this.raid.begin(this.world.tick);
+    this.spawnRouteDrones();
+  }
+
+  /**
+   * The narrow face the raid sees.
+   *
+   * Same shape as `throwableHost()` and for the same reason: `raid.ts` knows
+   * about this interface and nothing about `Room`, which is what lets a test
+   * run a twelve-minute raid with a couple of plain objects.
+   */
+  private raidHost(): RaidHost {
+    // eslint-disable-next-line @typescript-eslint/no-this-alias
+    const room = this;
+    return {
+      get world() {
+        return room.world;
+      },
+      get map() {
+        return room.map;
+      },
+      get seed() {
+        return room.seed;
+      },
+      *players(): Iterable<RaidPlayer> {
+        for (const c of room.clients.values()) {
+          if (c.authed && c.eid !== 0) yield c;
+        }
+      },
+      send(player: RaidPlayer, type: number, write: (w: BinaryWriter) => void): void {
+        const conn = room.clients.get(player.id);
+        if (conn === undefined || !conn.authed) return;
+        write(conn.events.begin());
+        conn.events.commit(type);
+      },
+      broadcast(type: number, write: (w: BinaryWriter) => void): void {
+        for (const c of room.clients.values()) {
+          if (!c.authed) continue;
+          write(c.events.begin());
+          c.events.commit(type);
+        }
+      },
+      sendPacket(player: RaidPlayer, bytes: Uint8Array): void {
+        const conn = room.clients.get(player.id);
+        if (conn === undefined || !conn.authed) return;
+        conn.send(bytes);
+        conn.packetsOut++;
+        conn.bytesOut += bytes.length;
+      },
+      track(eid: number): void {
+        room.history.track(eid);
+      },
+      release(eid: number): void {
+        room.history.release(eid);
+      },
+    };
+  }
+
+  /** Is this map running the brief's raid rules? See `MAP_MODE`. */
+  get isRaid(): boolean {
+    return (this.map.mode ?? MAP_MODE.Sandbox) === MAP_MODE.Raid;
   }
 
   /**
@@ -501,7 +608,10 @@ export class Room {
   private collectBlastTargets(out: BlastTarget[]): void {
     out.length = 0;
     for (const client of this.clients.values()) {
-      if (!client.authed || client.eid === 0) continue;
+      // An extracted player is not in the world. They are still connected,
+      // watching the result — a blast cannot reach them and neither can a
+      // drone, a bullet, or anyone else's snapshot.
+      if (!client.authed || client.eid === 0 || client.extracted) continue;
       out.push({
         eid: client.eid,
         x: Position.x[client.eid]!,
@@ -702,14 +812,40 @@ export class Room {
     }
   }
 
-  /** Keep `count` drones alive in the room. M1's target practice. */
+  /**
+   * Keep `count` drones alive in the room. M1's target practice.
+   *
+   * On a map with AUTHORED ROUTES this is ignored: the map decides how many
+   * enemies there are and where they belong, because which corridors are
+   * dangerous is level design and not a server flag. `STEEL_DRONES` still
+   * governs the sandbox maps, which is where it was always for.
+   */
   spawnDrones(count: number): void {
+    if (this.hasRoutes) return;
     this.droneTarget = count;
     while (this.droneEids.length < count) this.spawnOneDrone();
   }
 
-  private spawnOneDrone(): void {
-    const cfg = M1_DRONE;
+  private get hasRoutes(): boolean {
+    return (this.map.routes?.length ?? 0) > 0;
+  }
+
+  /** Put one drone on each route the map declares. */
+  private spawnRouteDrones(): void {
+    for (const route of this.map.routes ?? []) {
+      const cfg = enemyByKey(route.enemy);
+      const first = route.nodes[0];
+      if (first === undefined) continue;
+      this.spawnOneDrone(cfg, first, route.nodes, route.leashMetres ?? 0);
+    }
+  }
+
+  private spawnOneDrone(
+    cfg: EnemyConfig = M1_DRONE,
+    at?: { x: number; y: number; z: number },
+    route?: readonly { x: number; y: number; z: number }[],
+    leashMetres = 0,
+  ): void {
     const eid = addEntity(this.world);
     addComponent(this.world, Position, eid);
     addComponent(this.world, Rotation, eid);
@@ -725,11 +861,16 @@ export class Room {
     const seed = hash32(this.seed, eid, 0xd0e5);
     // The map says where drones belong. This used to be a hardcoded box the
     // size of the greybox's interior, which on any other map is a spawn point
-    // and a patrol route inside the walls.
+    // and a patrol route inside the walls. A map with authored routes says it
+    // exactly; one with only a `patrol` rectangle still gets random points in
+    // it, which is what the sandbox maps want.
     const area = this.map.patrol ?? { minX: 0, maxX: 0, minZ: 0, maxZ: 0 };
-    const spawn = droneSpawnPoint(seed, area, cfg.hoverHeight, this.staticCollision);
+    const spawn = at ?? {
+      ...droneSpawnPoint(seed, area, cfg.hoverHeight, this.staticCollision),
+      y: cfg.hoverHeight,
+    };
     Position.x[eid] = spawn.x;
-    Position.y[eid] = cfg.hoverHeight;
+    Position.y[eid] = spawn.y;
     Position.z[eid] = spawn.z;
     Rotation.yaw[eid] = 0;
     Rotation.pitch[eid] = 0;
@@ -748,7 +889,9 @@ export class Room {
     Perception.fovCos[eid] = cfg.fovCos;
     Perception.rangeSq[eid] = cfg.rangeM * cfg.rangeM;
 
-    spawnDroneRuntime(eid, cfg, seed, area, this.staticCollision);
+    if (route !== undefined) spawnDroneRuntime(eid, cfg, seed, route, leashMetres);
+    else spawnDroneRuntimeInArea(eid, cfg, seed, area, this.staticCollision);
+    this.droneConfigs.set(eid, cfg);
     this.history.track(eid);
     this.droneEids.push(eid);
   }
@@ -917,9 +1060,21 @@ export class Room {
     if (!edge) return;
     if ((char.flags & STATE.Downed) !== 0) return;
 
-    const rack = rackAt(this.map, char.x, char.y, char.z);
-    if (rack === null) return;
-    const cfg = weaponByKey(rack.weapon);
+    // Through the SHARED resolver rather than `rackAt` directly, so a rack
+    // cannot be taken while standing on a body: the client's prompt says
+    // "strip", and a key that equipped a rifle instead would be the
+    // prompt-disagrees-with-key bug that `sim/racks.ts` was written to prevent,
+    // just with more things to disagree about.
+    const target = interactionAt(
+      this.map,
+      char.x,
+      char.y,
+      char.z,
+      this.raid.refsForInteract(),
+      this.interactScratch,
+    );
+    if (target.kind !== INTERACT_KIND.Rack) return;
+    const cfg = weaponByKey(target.label);
 
     // Already holding it: do nothing rather than re-issue. Re-equipping would
     // silently refill the magazine, which turns every rack into an ammo crate
@@ -933,6 +1088,103 @@ export class Room {
     // Re-read, because `equipLoadoutFor` wrote through the ECS and the caller
     // is holding a scratch copy it is about to write back over the top.
     readLoadout(client.eid, loadout);
+  }
+
+  /**
+   * One tick of this player's channel: extracting, cracking, or stripping.
+   *
+   * ── Once per TICK, and not once per command ─────────────────────────────────
+   *
+   * The rack edge and the throw edge live inside the command loop, because both
+   * are edges on a COMMAND and a client draining a backlog of three has three
+   * chances to have pressed the button. A channel is the opposite: it is a
+   * duration, and running it inside the loop would let a client that hitched
+   * and sent four commands at once extract in six seconds instead of eight.
+   * The same family as `beamHoldSeconds` being spent in render seconds (§29.8)
+   * — a duration consumed at anything other than its own rate stops being the
+   * duration it says it is.
+   */
+  private stepPlayerChannel(
+    client: ClientConn,
+    char: CharacterState,
+    loadout: LoadoutState,
+    buttons: number,
+  ): void {
+    const alive = Health.current[client.eid]! > 0 && !client.extracted;
+    const held = (buttons & (1 << BUTTON.Interact)) !== 0;
+
+    let wantKind: number = CHANNEL.None;
+    let wantTarget = 0;
+    let wantZone = 0;
+    if (alive) {
+      // Holding F beats standing on the pad. A body dropped inside an
+      // extraction zone is a thing you want to strip before you leave, and the
+      // player pressing a key is the clearer statement of intent than the
+      // player standing somewhere.
+      const target = interactionAt(
+        this.map,
+        char.x,
+        char.y,
+        char.z,
+        this.raid.refsForInteract(),
+        this.interactScratch,
+      );
+      const pressed = held ? channelForInteract(target.kind) : CHANNEL.None;
+      if (pressed !== CHANNEL.None) {
+        wantKind = pressed;
+        wantTarget = target.eid;
+      } else if (this.raid.active) {
+        const zone = zoneAt(this.map, this.raid.openZones, char.x, char.y, char.z);
+        if (zone !== null) {
+          wantKind = CHANNEL.Extract;
+          wantZone = zone.id;
+        }
+      }
+    }
+
+    // Captured before the step, because a reset clears them and an abort has to
+    // name the zone it was aborting at.
+    const prevKind = client.channelKind;
+    const prevZone = client.channelZoneId;
+    const result = stepChannel(client, wantKind, wantTarget, wantZone, alive);
+
+    switch (result) {
+      case CHANNEL_RESULT.Begin:
+        if (wantKind === CHANNEL.Extract) this.broadcastExtract(wantZone, EXTRACT_PHASE.Begin, 0);
+        break;
+      case CHANNEL_RESULT.Abort:
+        if (prevKind === CHANNEL.Extract) this.broadcastExtract(prevZone, EXTRACT_PHASE.Abort, 0);
+        break;
+      case CHANNEL_RESULT.Complete: {
+        if (client.channelKind === CHANNEL.Extract) {
+          this.raid.extract(client, client.channelZoneId);
+        } else {
+          const got = this.raid.take(client, client.channelTargetEid, loadout, client.healthPacks);
+          if (got !== null) {
+            char.healthPacks = Math.min(PICKUP.maxPacks, char.healthPacks + got.packs);
+            client.healthPacks = char.healthPacks;
+          }
+          resetChannel(client);
+        }
+        break;
+      }
+      default:
+        break;
+    }
+
+    // Replicated, so everybody can see who is leaving. The brief: extracting
+    // "is the loudest thing you will ever do".
+    if (client.channelKind === CHANNEL.Extract) char.flags |= STATE.Extracting;
+    else char.flags &= ~STATE.Extracting;
+  }
+
+  private broadcastExtract(zoneId: number, phase: number, progress: number): void {
+    for (const c of this.clients.values()) {
+      if (!c.authed) continue;
+      const w = c.events.begin();
+      writeExtract(w, { zoneId, phase, progress });
+      c.events.commit(EventId.EXTRACT);
+    }
   }
 
   private stepTargets(tick: number): void {
@@ -977,6 +1229,7 @@ export class Room {
       removeEntity(this.world, eid);
     }
     this.droneEids.length = 0;
+    this.droneConfigs.clear();
     for (const eid of this.propEids) {
       this.physics?.removeProp(eid);
       removeEntity(this.world, eid);
@@ -995,6 +1248,7 @@ export class Room {
     this.nextSpawnIndex = 0;
     this.spawnTargets();
     this.spawnPickups();
+    this.spawnRouteDrones();
     if (this.droneTarget > 0) this.spawnDrones(this.droneTarget);
     // Crates come back too, at the new map's `propOrigin` — otherwise switching
     // to the dev room to poke at the physics arrives at an empty crate bay.
@@ -1003,6 +1257,11 @@ export class Room {
     // a room that no longer exists would explode at coordinates in the new one.
     this.throwables.clear();
     this.throwableEids.length = 0;
+    // A map change is a re-insertion, so it is also a fresh raid: new vaults,
+    // a new clock, a new fourth door — and none of the old map's bodies, which
+    // would otherwise be lootable containers at coordinates in a room that no
+    // longer exists. `Raid.begin` is inert on a sandbox map.
+    this.raid.begin(this.world.tick);
 
     for (const client of this.clients.values()) {
       if (!client.authed) continue;
@@ -1171,6 +1430,7 @@ export class Room {
       const eid = this.droneEids.pop()!;
       this.history.release(eid);
       removeDroneRuntime(eid);
+      this.droneConfigs.delete(eid);
       removeEntity(this.world, eid);
     }
     while (this.droneEids.length < n) this.spawnOneDrone();
@@ -1235,6 +1495,7 @@ export class Room {
     // on respawn, from `THROWABLE_SLOTS`. M4's stash replaces both.
     conn.resetThrowables();
 
+    conn.resetRaid();
     conn.name = name;
     conn.team = Team.id[eid]!;
     conn.authed = true;
@@ -1291,7 +1552,11 @@ export class Room {
     if (hasComponent(this.world, PickupTag, eid)) {
       return this.pickupArchetypeByEid.get(eid) ?? ARCHETYPE.AmmoPickup;
     }
-    // M3 adds loot and zones here.
+    // A vault and a body are the same entity shape and differ only in what the
+    // client draws and what the prompt says, so the archetype is the whole of
+    // the difference on the wire.
+    if (hasComponent(this.world, LootTag, eid)) return ARCHETYPE.Loot;
+    if (hasComponent(this.world, ContainerTag, eid)) return ARCHETYPE.Container;
     return ARCHETYPE.Player;
   }
 
@@ -1309,6 +1574,12 @@ export class Room {
 
   isAlive(eid: number): boolean {
     return Health.current[eid]! > 0;
+  }
+
+  /** What kind of enemy this drone is. Falls back to M1's, which is the only
+   *  one a sandbox map spawns. */
+  droneConfigOf(eid: number): EnemyConfig {
+    return this.droneConfigs.get(eid) ?? M1_DRONE;
   }
 
   /**
@@ -1433,6 +1704,9 @@ export class Room {
       }
 
       applyLoadoutFlags(scratchChar, scratchLoadout, tick);
+      // After the loadout flags, because it owns `STATE.Extracting` and that
+      // byte is written wholesale by whoever touched it last.
+      this.stepPlayerChannel(client, scratchChar, scratchLoadout, scratchCmd.buttons);
       client.healthPacks = scratchChar.healthPacks;
       client.healTicks = scratchChar.healTicks;
       client.healLastUse = scratchChar.lastUse;
@@ -1464,6 +1738,9 @@ export class Room {
     this.recordHistory(tick);
     this.resolvePendingShots(tick);
     this.stepRespawns(tick);
+    // After the deaths, so a player killed on this tick is counted as dead by
+    // the 1 Hz state rather than a second late.
+    if (this.raid.step(tick)) this.restartRaid();
 
     if (this.physics !== null) {
       this.physics.step();
@@ -1528,7 +1805,7 @@ export class Room {
 
     this.droneTargets.length = 0;
     for (const client of this.clients.values()) {
-      if (!client.authed || client.eid === 0) continue;
+      if (!client.authed || client.eid === 0 || client.extracted) continue;
       this.droneTargets.push({
         eid: client.eid,
         x: Position.x[client.eid]!,
@@ -1544,7 +1821,7 @@ export class Room {
       if (!this.isAlive(eid)) continue;
       const fired = stepDrone(eid, this.collision, this.droneTargets, tick, droneShotBuffer);
       if (fired === 0) continue;
-      const cfgEnemy = M1_DRONE;
+      const cfgEnemy = this.droneConfigs.get(eid) ?? M1_DRONE;
       this.pendingShots.push({
         shooterEid: eid,
         shooterClientId: 0,
@@ -1572,7 +1849,7 @@ export class Room {
     this.targets.length = 0;
 
     for (const client of this.clients.values()) {
-      if (!client.authed || client.eid === 0) continue;
+      if (!client.authed || client.eid === 0 || client.extracted) continue;
       const eid = client.eid;
       const alive = this.isAlive(eid);
       const slot = this.history.track(eid);
@@ -1598,17 +1875,21 @@ export class Room {
       const eid = this.droneEids[i]!;
       const alive = this.isAlive(eid);
       const slot = this.history.track(eid);
+      // The drone's OWN hitbox, not `M1_DRONE`'s. Those were the same object by
+      // coincidence while there was one enemy — the same coincidence that had
+      // every player's shape follow their loadout until §24 noticed.
+      const droneCfg = this.droneConfigs.get(eid) ?? M1_DRONE;
       if (alive && slot >= 0) {
         this.history.record(
           eid,
-          M1_DRONE.hitbox,
+          droneCfg.hitbox,
           Position.x[eid]!,
           Position.y[eid]!,
           Position.z[eid]!,
           1,
         );
       }
-      this.targets.push({ eid, slot, hitbox: M1_DRONE.hitbox, alive });
+      this.targets.push({ eid, slot, hitbox: droneCfg.hitbox, alive });
     }
 
     // Dev-room dummies go through exactly the same path, which is the entire
@@ -1776,9 +2057,65 @@ export class Room {
       Velocity.x[eid] = 0;
       Velocity.y[eid] = 0;
       Velocity.z[eid] = 0;
-      if (!this.respawnAt.has(eid)) this.respawnAt.set(eid, tick + RESPAWN_TICKS);
+      this.dropKitOf(eid);
+      // No respawn in a raid. M1's respawn exists because tuning a gun means
+      // dying a few hundred times; an extraction shooter takes your kit and
+      // that is the entire proposition. Sandbox maps keep it.
+      if (!this.isRaid && !this.respawnAt.has(eid)) {
+        this.respawnAt.set(eid, tick + RESPAWN_TICKS);
+      }
     } else {
       MoveState.flags[eid] = MoveState.flags[eid]! & ~STATE.Downed;
+    }
+  }
+
+  /**
+   * A player just died: everything they were carrying stays where they fell.
+   *
+   * On the DEATH path rather than the kill path, because `syncDeathState`
+   * derives death from health and every route to zero has to produce the same
+   * body — a blast, a barrel, a fall into a hazard M4 adds. That was §17's
+   * lesson about `STATE.Downed` and it applies identically here.
+   *
+   * A player who has already extracted has no body: they are not in the world.
+   */
+  private dropKitOf(eid: number): void {
+    if (!this.isRaid) return;
+    const conn = this.connOf(eid);
+    if (conn === null || conn.extracted) return;
+    resetChannel(conn);
+
+    let reserve = 0;
+    readLoadout(eid, scratchLoadout);
+    for (let i = 0; i < SLOT_COUNT; i++) reserve += scratchLoadout.slots[i]!.ammoReserve;
+
+    this.raid.dropKit(
+      conn,
+      Position.x[eid]!,
+      Position.y[eid]!,
+      Position.z[eid]!,
+      reserve,
+      conn.healthPacks,
+    );
+    conn.healthPacks = 0;
+    conn.healTicks = 0;
+  }
+
+  /**
+   * A fresh raid in the same room.
+   *
+   * M3 is session-local, so there is no menu to return to: twenty seconds after
+   * the clock runs out everybody is re-inserted with a new loadout, new vaults
+   * and a new fourth door. It is the same path a map change takes, minus the
+   * geometry swap, which is the point — a re-insertion is a re-insertion.
+   */
+  private restartRaid(): void {
+    this.nextSpawnIndex = 0;
+    this.raid.begin(this.world.tick);
+    for (const client of this.clients.values()) {
+      if (!client.authed) continue;
+      client.resetRaid();
+      this.respawnClient(client.eid);
     }
   }
 
@@ -1806,6 +2143,13 @@ export class Room {
       // zeroed health arrive together, then let the respawn sweep remove it.
       if (this.droneRespawnAt === 0) this.droneRespawnAt = tick + DRONE_RESPAWN_TICKS;
       return;
+    }
+
+    // Credit the kill, for the result screen. Not self-inflicted: a frag you
+    // cooked too long is not a kill, it is an anecdote.
+    if (killerEid !== victimEid) {
+      const killer = this.connOf(killerEid);
+      if (killer !== null) killer.kills++;
     }
 
     // The flag and the respawn timer are `syncDeathState`'s job — it derives
@@ -1858,6 +2202,7 @@ export class Room {
         this.droneEids.splice(i, 1);
         this.history.release(eid);
         removeDroneRuntime(eid);
+        this.droneConfigs.delete(eid);
         removeEntity(this.world, eid);
       }
       while (this.droneEids.length < this.droneTarget) this.spawnOneDrone();

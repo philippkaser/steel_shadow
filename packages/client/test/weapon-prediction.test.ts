@@ -160,6 +160,10 @@ class AuthoritativeSim {
       cookTicks: 0,
       healthPacks: 0,
       healTicks: 0,
+      channelKind: 0,
+      channelTarget: 0,
+      channelTicks: 0,
+      cores: 0,
     };
   }
 }
