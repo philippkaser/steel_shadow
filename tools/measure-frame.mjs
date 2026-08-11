@@ -106,12 +106,19 @@ mkdirSync(OUT, { recursive: true });
  */
 async function console_(page, line) {
   await page.keyboard.press("Backquote");
-  await page.waitForTimeout(120);
-  await page.keyboard.type(line);
+  // WAIT FOR THE FIELD, don't sleep at it. The console focuses its input in a
+  // `requestAnimationFrame` after the render that mounts it, and this browser
+  // is running on SwiftShader at single-digit frame rates — one frame is over
+  // 100 ms, so a fixed 120 ms wait was a coin toss and every character of
+  // `tp range` went to the document instead. A keystroke that lands nowhere
+  // raises nothing, which is why the stations quietly stopped moving.
+  await page.waitForSelector(".ss-console input", { timeout: 15000 });
+  await page.focus(".ss-console input");
+  await page.keyboard.type(line, { delay: 30 });
   await page.keyboard.press("Enter");
-  await page.waitForTimeout(120);
+  await page.waitForTimeout(200);
   await page.keyboard.press("Escape");
-  await page.waitForTimeout(120);
+  await page.waitForTimeout(200);
 }
 
 const rows = [];

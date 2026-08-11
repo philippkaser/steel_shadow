@@ -31,6 +31,26 @@
  * so it looks almost fine. `basis is orthonormal at any camera distance` in
  * `billboard.test.ts` is two lines and would have caught it before a browser
  * ever ran.
+ *
+ * ── And the full billboard, for the same reason ──────────────────────────────
+ *
+ * `faceCamera` is here because the OTHER billboard was wrong in exactly the same
+ * shape of way, and stayed wrong for two milestones. Every call site had
+ *
+ *     quaternion.setFromRotationMatrix(matrix.lookAt(position, cameraPos, up))
+ *
+ * and `Matrix4.lookAt(eye, target, up)` builds its +z as `eye − target`. With
+ * the particle as the eye that is `position − cameraPos`, which points AWAY from
+ * the viewer — so a `planeGeometry`, whose front face is +z, presented its BACK
+ * face to the camera and `FrontSide` culled it. (`Object3D.lookAt` does not have
+ * this problem because it passes `lookAt(target, position, up)` internally, with
+ * the arguments the other way round. That asymmetry is the trap.)
+ *
+ * Nothing errored, nothing warned, and the instances were in the right place
+ * with the right alphas — which is why a browser session could confirm every
+ * piece of state and still see nothing. The muzzle flash, the impact burst, the
+ * impact dust, the beam's contact and muzzle orbs, the charge orb and the arcs
+ * were all invisible. `faceCamera faces the camera` is one line.
  */
 
 import { Matrix4, Quaternion, Vector3 } from "three";
@@ -64,4 +84,32 @@ export function cylindricalBillboard(axis: Vector3, towards: Vector3, out: Quate
   by.crossVectors(bz, bx);
   basis.makeBasis(bx, by, bz);
   out.setFromRotationMatrix(basis);
+}
+
+const up = new Vector3(0, 1, 0);
+const rollQ = new Quaternion();
+
+/**
+ * Orient a unit quad so its +z points at `cameraPos` — the full billboard.
+ *
+ * For anything whose direction carries no meaning: a flash, a puff, an orb.
+ * `roll` spins the quad about its own facing axis, which is free here and is
+ * what stops six simultaneous puffs reading as one puff at six sizes.
+ */
+export function faceCamera(
+  position: Vector3,
+  cameraPos: Vector3,
+  out: Quaternion,
+  roll = 0,
+): void {
+  // Note the argument order against `Matrix4.lookAt(eye, target, up)`: the
+  // CAMERA is the eye. See the header — the other order is the bug this
+  // function exists to make unrepeatable.
+  basis.lookAt(cameraPos, position, up);
+  out.setFromRotationMatrix(basis);
+  if (roll !== 0) {
+    bz.set(0, 0, 1).applyQuaternion(out);
+    rollQ.setFromAxisAngle(bz, roll);
+    out.premultiply(rollQ);
+  }
 }

@@ -48,6 +48,15 @@ export interface RemoteRenderState {
   name: string;
   archetype: number;
   /**
+   * Spawn-time config id: which weapon, enemy, throwable or PROP KIND this is.
+   *
+   * Carried through interpolation because it is spawn data and never changes,
+   * and because the renderer needs it to answer "which mesh": a barrel and a
+   * crate are the same archetype and the same body, and this byte is the whole
+   * of the difference. It was replicated and discarded until throwables landed.
+   */
+  configId: number;
+  /**
    * Velocity of the two samples being interpolated between, m/s.
    *
    * NOT replicated — see the M0 deviation in CLAUDE.md, where sending velocity
@@ -63,6 +72,27 @@ export interface RemoteRenderState {
   vz: number;
   /** True while the entity has a sample at the current render time. */
   visible: boolean;
+  /**
+   * `performance.now()` when THIS CLIENT first saw the entity.
+   *
+   * Not replicated, not authoritative, and deliberately not called "spawn
+   * time". It is what it says: the first frame this client had a sample for
+   * this eid, which for anything thrown at you is within a snapshot of the
+   * throw and for anything already in the world when you connected is your own
+   * join time.
+   *
+   * It exists for the device tells — a frag's fuse light blinking faster as it
+   * runs down, a mine's arming spin. Those are cosmetic and approximate on
+   * purpose: replicating a per-entity countdown would be a byte per device per
+   * tick for something the player reads as "soon" rather than as a number.
+   *
+   * The honest caveat, written here because it is invisible at the call site: a
+   * COOKED frag arrives with a shortened fuse and this cannot know, so its
+   * light blinks slower than the truth. The thrower knows what they cooked; the
+   * person it lands next to gets a grenade that is more urgent than it looks,
+   * which is at least the safe direction to be wrong in.
+   */
+  spawnedAtMs: number;
 }
 
 interface Frame {
@@ -202,10 +232,12 @@ export class Interpolator {
           team: 0,
           name: "",
           archetype: 0,
+          configId: 0,
           vx: 0,
           vy: 0,
           vz: 0,
           visible: false,
+          spawnedAtMs: performance.now(),
         };
         this.remotes.set(eid, out);
       }
@@ -233,6 +265,10 @@ export class Interpolator {
       out.team = sb.team;
       out.name = sb.name;
       out.archetype = sb.archetype !== 0 ? sb.archetype : sa.archetype;
+      // Spawn data, so the newest non-zero wins for the same reason the
+      // archetype does — a delta record that did not carry the spawn fields
+      // leaves them at zero, and zero is a legal config id for "a crate".
+      out.configId = sb.configId !== 0 ? sb.configId : sa.configId;
       if (sa.qOri !== 0 || sb.qOri !== 0) {
         dequantizeQuat(sa.qOri, qa);
         dequantizeQuat(sb.qOri, qb);

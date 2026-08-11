@@ -41,6 +41,13 @@ export interface ConsoleProps {
   honoured: boolean;
   /** Told when the console opens or closes, so input can be gated. */
   onOpenChange?: (open: boolean) => void;
+  /**
+   * Whether to draw the one-line discoverability hint while closed.
+   *
+   * False under `?hud=0`, which is the mode a frame is MEASURED in. The console
+   * itself still exists there — see the note on the mount site in `App.tsx`.
+   */
+  showHint?: boolean;
 }
 
 interface Line {
@@ -48,7 +55,7 @@ interface Line {
   kind: "in" | "out" | "err";
 }
 
-export function Console({ client, mapId, honoured, onOpenChange }: ConsoleProps) {
+export function Console({ client, mapId, honoured, onOpenChange, showHint = true }: ConsoleProps) {
   const [open, setOpen] = useState(false);
   const [lines, setLines] = useState<Line[]>([]);
   const [value, setValue] = useState("");
@@ -208,7 +215,9 @@ export function Console({ client, mapId, honoured, onOpenChange }: ConsoleProps)
   if (!open) {
     // A one-line hint, so the console is discoverable without documentation.
     // It is the only thing this component draws when closed, and `?hud=0`
-    // takes it away with everything else.
+    // takes the HINT away — but not the console, which is the distinction the
+    // dev panel never made. See the mount site in `App.tsx`.
+    if (!showHint) return null;
     return (
       <div style={hint}>
         <style>{CSS}</style>` console

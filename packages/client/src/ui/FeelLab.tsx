@@ -459,6 +459,45 @@ export function FeelLab({ raidHttpUrl }: FeelLabProps) {
         beamFlareMult: slider(feel.view.beamFlareMult, 1, 6, 0.1, (v) => {
           feel.view.beamFlareMult = v;
         }),
+        /* How much of that flare the COLUMN takes. Kept separate and kept low:
+           the orbs are billboards and can be as big as they like, while the
+           column is a quad in the world, and a 4.3 m wide quad 60 cm from the
+           shooter's eye intersects the floor and shows its own silhouette. */
+        beamFlareWidthMult: slider(feel.view.beamFlareWidthMult, 1, 4, 0.05, (v) => {
+          feel.view.beamFlareWidthMult = v;
+        }),
+        /* How narrow the column goes when you look straight down it — which is
+           where the shooter always is. At 1 the beam is a curtain across your
+           own frame; near 0 it collapses into the emitter flare, which is what
+           a beam pointed at you actually looks like. */
+        beamAxialNarrow: slider(feel.view.beamAxialNarrow, 0.05, 1, 0.01, (v) => {
+          feel.view.beamAxialNarrow = v;
+        }),
+        beamMuzzleMetres: slider(feel.view.beamMuzzleMetres, 0, 2.5, 0.02, (v) => {
+          feel.view.beamMuzzleMetres = v;
+        }),
+        /* How far down the beam the column starts. At 0 the quad begins inside
+           the gun and you can see the join; the emitter flare covers the gap. */
+        beamStartMetres: slider(feel.view.beamStartMetres, 0, 1, 0.01, (v) => {
+          feel.view.beamStartMetres = v;
+        }),
+        beamMuzzlePulse: slider(feel.view.beamMuzzlePulse, 0, 0.8, 0.01, (v) => {
+          feel.view.beamMuzzlePulse = v;
+        }),
+        /* The arcs, per END of the beam per second. A live beam throws twice
+           this many, plus a sparser set off an amp that is winding up. */
+        beamArcHz: slider(feel.view.beamArcHz, 0, 80, 1, (v) => {
+          feel.view.beamArcHz = v;
+        }),
+        beamArcSeconds: slider(feel.view.beamArcSeconds, 0.02, 0.4, 0.005, (v) => {
+          feel.view.beamArcSeconds = v;
+        }),
+        beamArcMetres: slider(feel.view.beamArcMetres, 0.05, 2, 0.05, (v) => {
+          feel.view.beamArcMetres = v;
+        }),
+        beamArcWidthMetres: slider(feel.view.beamArcWidthMetres, 0.01, 0.4, 0.005, (v) => {
+          feel.view.beamArcWidthMetres = v;
+        }),
         beamLightMult: slider(feel.view.beamLightMult, 0, 2, 0.05, (v) => {
           feel.view.beamLightMult = v;
         }),
@@ -468,8 +507,30 @@ export function FeelLab({ raidHttpUrl }: FeelLabProps) {
         beamHoldSeconds: slider(feel.view.beamHoldSeconds, 0.04, 0.5, 0.01, (v) => {
           feel.view.beamHoldSeconds = v;
         }),
-        chargeMetres: slider(feel.view.chargeMetres, 0.05, 1.5, 0.01, (v) => {
+        /* The wind-up. A core that is small and bright, a ring that CLOSES IN,
+           and filaments running inward at a rate that climbs with the charge —
+           see `chargeRingMetres` in feel/config.ts for why one growing blob
+           could not read as an amp filling. */
+        chargeMetres: slider(feel.view.chargeMetres, 0.02, 1.5, 0.01, (v) => {
           feel.view.chargeMetres = v;
+        }),
+        chargeRingMetres: slider(feel.view.chargeRingMetres, 0, 4, 0.05, (v) => {
+          feel.view.chargeRingMetres = v;
+        }),
+        chargeRingWidth: slider(feel.view.chargeRingWidth, 0, 1, 0.01, (v) => {
+          feel.view.chargeRingWidth = v;
+        }),
+        chargeSpinHz: slider(feel.view.chargeSpinHz, 0, 4, 0.05, (v) => {
+          feel.view.chargeSpinHz = v;
+        }),
+        chargeArcPeak: slider(feel.view.chargeArcPeak, 0, 80, 1, (v) => {
+          feel.view.chargeArcPeak = v;
+        }),
+        chargeFlicker: slider(feel.view.chargeFlicker, 0, 1, 0.01, (v) => {
+          feel.view.chargeFlicker = v;
+        }),
+        chargeFlickerHz: slider(feel.view.chargeFlickerHz, 1, 40, 0.5, (v) => {
+          feel.view.chargeFlickerHz = v;
         }),
         chargeFovDeg: slider(feel.view.chargeFovDeg, 0, 20, 0.5, (v) => {
           feel.view.chargeFovDeg = v;
@@ -579,6 +640,215 @@ export function FeelLab({ raidHttpUrl }: FeelLabProps) {
         }),
         bloodSpraySize: slider(feel.view.bloodSpraySize, 0.005, 0.2, 0.005, (v) => {
           feel.view.bloodSpraySize = v;
+        }),
+        /* What a BURN does differently. Every one is a multiplier on a number
+           the bullet impact already has, because material changes an impact's
+           proportions and never its palette — a beam does not chip a surface,
+           it cooks it, and the whole of that claim is here. */
+        burnDecalMult: slider(feel.view.burnDecalMult, 0.5, 4, 0.05, (v) => {
+          feel.view.burnDecalMult = v;
+        }),
+        burnBurstMult: slider(feel.view.burnBurstMult, 0, 2, 0.05, (v) => {
+          feel.view.burnBurstMult = v;
+        }),
+        burnDebrisMult: slider(feel.view.burnDebrisMult, 0, 3, 0.05, (v) => {
+          feel.view.burnDebrisMult = v;
+        }),
+        burnDebrisSpeedMult: slider(feel.view.burnDebrisSpeedMult, 0.1, 2, 0.05, (v) => {
+          feel.view.burnDebrisSpeedMult = v;
+        }),
+        burnSmokeMult: slider(feel.view.burnSmokeMult, 0.5, 4, 0.05, (v) => {
+          feel.view.burnSmokeMult = v;
+        }),
+        burnSmokeSecondsMult: slider(feel.view.burnSmokeSecondsMult, 0.5, 4, 0.05, (v) => {
+          feel.view.burnSmokeSecondsMult = v;
+        }),
+      },
+      { collapsed: true },
+    ),
+
+    /**
+     * Explosions and smoke.
+     *
+     * Expressed PER METRE of blast radius wherever it makes sense, so a 2.8 m
+     * seeker and a 7.5 m barrel are one effect at two sizes rather than two
+     * effects that happen to resemble each other. `blastFrontSpeed` is the one
+     * that carries that: the front takes radius ÷ speed to arrive, so a wider
+     * blast takes longer without anyone writing the duration down twice.
+     */
+    "explosions / smoke": folder(
+      {
+        blastTrauma: slider(feel.view.blastTrauma, 0, 2, 0.05, (v) => {
+          feel.view.blastTrauma = v;
+        }),
+        blastShakeReach: slider(feel.view.blastShakeReach, 0.5, 4, 0.1, (v) => {
+          feel.view.blastShakeReach = v;
+        }),
+        blastFrontSpeed: slider(feel.view.blastFrontSpeed, 4, 120, 1, (v) => {
+          feel.view.blastFrontSpeed = v;
+        }),
+        blastFrontWidth: slider(feel.view.blastFrontWidth, 0.05, 1, 0.01, (v) => {
+          feel.view.blastFrontWidth = v;
+        }),
+        blastFrontOpacity: slider(feel.view.blastFrontOpacity, 0, 1, 0.01, (v) => {
+          feel.view.blastFrontOpacity = v;
+        }),
+        blastFlashPerMetre: slider(feel.view.blastFlashPerMetre, 0.1, 3, 0.05, (v) => {
+          feel.view.blastFlashPerMetre = v;
+        }),
+        blastCoreFrac: slider(feel.view.blastCoreFrac, 0.05, 1, 0.01, (v) => {
+          feel.view.blastCoreFrac = v;
+        }),
+        blastCoreSecondsFrac: slider(feel.view.blastCoreSecondsFrac, 0.1, 1, 0.05, (v) => {
+          feel.view.blastCoreSecondsFrac = v;
+        }),
+        blastDebrisPerMetre: slider(feel.view.blastDebrisPerMetre, 0, 30, 1, (v) => {
+          feel.view.blastDebrisPerMetre = v;
+        }),
+        blastDebrisSpeed: slider(feel.view.blastDebrisSpeed, 1, 60, 1, (v) => {
+          feel.view.blastDebrisSpeed = v;
+        }),
+        blastDebrisSeconds: slider(feel.view.blastDebrisSeconds, 0.1, 3, 0.05, (v) => {
+          feel.view.blastDebrisSeconds = v;
+        }),
+        /* Sparks are the same pool as the shrapnel and a different population:
+           more, faster, gone sooner. One population reads as gravel. */
+        blastSparkPerMetre: slider(feel.view.blastSparkPerMetre, 0, 40, 1, (v) => {
+          feel.view.blastSparkPerMetre = v;
+        }),
+        blastSparkSpeed: slider(feel.view.blastSparkSpeed, 1, 120, 1, (v) => {
+          feel.view.blastSparkSpeed = v;
+        }),
+        blastSparkSeconds: slider(feel.view.blastSparkSeconds, 0.05, 2, 0.01, (v) => {
+          feel.view.blastSparkSeconds = v;
+        }),
+        blastSmokePerMetre: slider(feel.view.blastSmokePerMetre, 0.1, 4, 0.05, (v) => {
+          feel.view.blastSmokePerMetre = v;
+        }),
+        blastSmokeSeconds: slider(feel.view.blastSmokeSeconds, 0.2, 8, 0.1, (v) => {
+          feel.view.blastSmokeSeconds = v;
+        }),
+        blastSmokePuffs: slider(feel.view.blastSmokePuffs, 1, 12, 1, (v) => {
+          feel.view.blastSmokePuffs = v;
+        }),
+        blastSmokeRisePerMetre: slider(feel.view.blastSmokeRisePerMetre, 0, 2, 0.05, (v) => {
+          feel.view.blastSmokeRisePerMetre = v;
+        }),
+        /* The smoke grenade. A cloud is drawn out of the DUST pool, so its
+           density is an emission RATE times a puff LIFETIME rather than a
+           count — which also means it thickens as it fills and thins as it
+           dies without either phase being written down. */
+        smokeSeconds: slider(feel.view.smokeSeconds, 2, 40, 0.5, (v) => {
+          feel.view.smokeSeconds = v;
+        }),
+        smokePuffHz: slider(feel.view.smokePuffHz, 1, 80, 1, (v) => {
+          feel.view.smokePuffHz = v;
+        }),
+        smokePuffSeconds: slider(feel.view.smokePuffSeconds, 0.2, 8, 0.1, (v) => {
+          feel.view.smokePuffSeconds = v;
+        }),
+        smokePuffFrac: slider(feel.view.smokePuffFrac, 0.1, 2, 0.02, (v) => {
+          feel.view.smokePuffFrac = v;
+        }),
+        smokeGrowSeconds: slider(feel.view.smokeGrowSeconds, 0.1, 4, 0.05, (v) => {
+          feel.view.smokeGrowSeconds = v;
+        }),
+        smokeRiseMps: slider(feel.view.smokeRiseMps, 0, 1, 0.01, (v) => {
+          feel.view.smokeRiseMps = v;
+        }),
+        /* A cloud you can see through is not smoke — see `Dust.smoke`. These
+           two are what separate a smoke SCREEN from a grey tint. */
+        smokePuffOpacity: slider(feel.view.smokePuffOpacity, 0.05, 1, 0.01, (v) => {
+          feel.view.smokePuffOpacity = v;
+        }),
+        smokeFadeFrac: slider(feel.view.smokeFadeFrac, 0.05, 1, 0.01, (v) => {
+          feel.view.smokeFadeFrac = v;
+        }),
+      },
+      { collapsed: true },
+    ),
+
+    /**
+     * The mine's tripwire and the swarm's seekers.
+     *
+     * Both are answers to the same problem: a 16 cm device that has to be
+     * legible across a room at a 320×180 internal resolution. The wire is the
+     * mine's silhouette and the trail is the seeker's, and neither weapon is
+     * readable without them.
+     */
+    "throwable tells": folder(
+      {
+        wireWidthMetres: slider(feel.view.wireWidthMetres, 0.005, 0.3, 0.005, (v) => {
+          feel.view.wireWidthMetres = v;
+        }),
+        wireOpacity: slider(feel.view.wireOpacity, 0, 1, 0.01, (v) => {
+          feel.view.wireOpacity = v;
+        }),
+        wireEmitterMetres: slider(feel.view.wireEmitterMetres, 0.02, 1, 0.01, (v) => {
+          feel.view.wireEmitterMetres = v;
+        }),
+        wireEndMetres: slider(feel.view.wireEndMetres, 0.02, 1, 0.01, (v) => {
+          feel.view.wireEndMetres = v;
+        }),
+        wirePulse: slider(feel.view.wirePulse, 0, 1, 0.01, (v) => {
+          feel.view.wirePulse = v;
+        }),
+        wirePulseHz: slider(feel.view.wirePulseHz, 0.1, 12, 0.1, (v) => {
+          feel.view.wirePulseHz = v;
+        }),
+        seekerTrailHz: slider(feel.view.seekerTrailHz, 0, 120, 1, (v) => {
+          feel.view.seekerTrailHz = v;
+        }),
+        seekerTrailSeconds: slider(feel.view.seekerTrailSeconds, 0.05, 2, 0.01, (v) => {
+          feel.view.seekerTrailSeconds = v;
+        }),
+        seekerTrailSize: slider(feel.view.seekerTrailSize, 0.01, 0.4, 0.005, (v) => {
+          feel.view.seekerTrailSize = v;
+        }),
+        seekerTrailSpeed: slider(feel.view.seekerTrailSpeed, 0, 12, 0.1, (v) => {
+          feel.view.seekerTrailSpeed = v;
+        }),
+        seekerPuffHz: slider(feel.view.seekerPuffHz, 0, 40, 1, (v) => {
+          feel.view.seekerPuffHz = v;
+        }),
+        seekerPuffSeconds: slider(feel.view.seekerPuffSeconds, 0.1, 4, 0.05, (v) => {
+          feel.view.seekerPuffSeconds = v;
+        }),
+        seekerPuffSize: slider(feel.view.seekerPuffSize, 0.02, 1, 0.01, (v) => {
+          feel.view.seekerPuffSize = v;
+        }),
+        /* The hunt tell. One multiplier over the whole trail, so a seeker that
+           has decided about you reads at a glance instead of needing to be
+           looked for. `THROWABLE_STATE.Hunting`. */
+        seekerHuntBurn: slider(feel.view.seekerHuntBurn, 1, 6, 0.1, (v) => {
+          feel.view.seekerHuntBurn = v;
+        }),
+        /* Per-kind device animation. Each throwable is a different object and
+           moves like one — a frag tumbles, a mine deploys and stops, a spent
+           canister vents. */
+        deviceLampMetres: slider(feel.view.deviceLampMetres, 0.01, 0.3, 0.005, (v) => {
+          feel.view.deviceLampMetres = v;
+        }),
+        deviceBlinkStartHz: slider(feel.view.deviceBlinkStartHz, 0.2, 8, 0.1, (v) => {
+          feel.view.deviceBlinkStartHz = v;
+        }),
+        deviceBlinkEndHz: slider(feel.view.deviceBlinkEndHz, 1, 30, 0.5, (v) => {
+          feel.view.deviceBlinkEndHz = v;
+        }),
+        deviceTumbleHz: slider(feel.view.deviceTumbleHz, 0, 10, 0.1, (v) => {
+          feel.view.deviceTumbleHz = v;
+        }),
+        mineDeployHz: slider(feel.view.mineDeployHz, 0, 8, 0.1, (v) => {
+          feel.view.mineDeployHz = v;
+        }),
+        ventPuffHz: slider(feel.view.ventPuffHz, 0, 40, 1, (v) => {
+          feel.view.ventPuffHz = v;
+        }),
+        ventPuffSize: slider(feel.view.ventPuffSize, 0.05, 1.5, 0.01, (v) => {
+          feel.view.ventPuffSize = v;
+        }),
+        ventPuffSeconds: slider(feel.view.ventPuffSeconds, 0.1, 4, 0.05, (v) => {
+          feel.view.ventPuffSeconds = v;
         }),
       },
       { collapsed: true },

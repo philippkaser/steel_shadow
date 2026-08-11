@@ -41,6 +41,23 @@
         }
       }
     },
+    "throwable": {
+      "next": 5,
+      "entries": {
+        "frag": {
+          "id": 1
+        },
+        "lasermine": {
+          "id": 2
+        },
+        "smoke": {
+          "id": 3
+        },
+        "swarm": {
+          "id": 4
+        }
+      }
+    },
     "skill": {
       "next": 1,
       "entries": {}

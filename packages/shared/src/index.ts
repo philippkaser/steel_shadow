@@ -4,6 +4,8 @@ export * from "./sim/rng.ts";
 export * from "./sim/collision.ts";
 export * from "./sim/movement.ts";
 export * from "./sim/hitscan.ts";
+export * from "./sim/explosion.ts";
+export * from "./sim/projectile.ts";
 export * from "./sim/hitbox.ts";
 export * from "./sim/weapons.ts";
 export * from "./sim/loadout.ts";

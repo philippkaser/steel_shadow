@@ -199,7 +199,7 @@ object the code has never seen and firing it.
 |---|---|---|
 | **KR-7 WARDEN** | primary | The workhorse. 620 RPM, four body shots, a spray you can learn. Always a defensible answer. |
 | **WSP-4 STILETTO** | primary | 1020 RPM and a magazine gone in 2.4 seconds. Owns any room you are already in and nothing beyond 30 m. |
-| **PLR-3 TRIDENT** | primary | Three rounds in 80 ms, then a beat. One burst kills inside 26 m. Committed the instant you press. |
+| **PLR-3 TRIDENT** | primary | Three rounds in 110 ms, then a beat. One burst kills inside 26 m. Committed the instant you press. |
 | **ARC-90 CINDER** | primary | 0.73 s of wind-up, then two and a half seconds of continuous beam through up to six bodies, then 0.8 s of venting. You cannot stop it once it catches. |
 | **VK-9** | secondary | A tank shell in a pistol frame. 220 RPM, 50 damage, the gun everything else was tuned against. |
 

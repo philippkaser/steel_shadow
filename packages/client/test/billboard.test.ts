@@ -14,7 +14,7 @@
 
 import { describe, expect, test } from "bun:test";
 import { Matrix4, Quaternion, Vector3 } from "three";
-import { cylindricalBillboard } from "../src/render/billboard.ts";
+import { cylindricalBillboard, faceCamera } from "../src/render/billboard.ts";
 
 const q = new Quaternion();
 const m = new Matrix4();
@@ -109,5 +109,105 @@ describe("cylindrical billboard", () => {
         expect(Math.abs(v.length() - 1)).toBeLessThan(1e-6);
       }
     }
+  });
+});
+
+/**
+ * The full billboard, and the one assertion that would have saved two
+ * milestones' worth of invisible particles.
+ *
+ * `matrix.lookAt(position, cameraPos, up)` — the shipped call at seven sites —
+ * builds +z as `position − cameraPos`, which points away from the viewer. A
+ * `planeGeometry`'s front face is +z, so every one of those quads presented its
+ * BACK face and `FrontSide` culled it. The muzzle flash, impact burst, impact
+ * dust, beam contact orb, beam muzzle flare, charge orb and arcs were all
+ * drawing nothing, with every instance in the right place and every alpha live.
+ *
+ * The sign of one dot product is the whole test.
+ */
+describe("full billboard", () => {
+  const CAMERAS = [
+    new Vector3(0, 0, 0),
+    new Vector3(0, 12, 0),
+    new Vector3(0, -12, 0),
+    new Vector3(-4, 1.7, 9),
+    new Vector3(0.001, 1, 0.001),
+  ];
+  const POINTS = [
+    new Vector3(3, 1, 0),
+    new Vector3(0, 1, -7),
+    new Vector3(-2, 4, 5),
+    new Vector3(0, 0, 0),
+  ];
+
+  test("the quad's front face points at the camera", () => {
+    const bad: string[] = [];
+    for (const cam of CAMERAS) {
+      for (const p of POINTS) {
+        const toCamera = new Vector3().subVectors(cam, p);
+        if (toCamera.lengthSq() < 1e-8) continue;
+        toCamera.normalize();
+        faceCamera(p, cam, q);
+        const [, , z] = columns(q);
+        // Exactly at the camera, not merely on the correct side: a full
+        // billboard has no axis constraining it.
+        if (z.dot(toCamera) < 1 - 1e-6) {
+          bad.push(`cam ${cam.toArray()} → ${p.toArray()}: dot ${z.dot(toCamera).toFixed(4)}`);
+        }
+      }
+    }
+    expect(bad).toEqual([]);
+  });
+
+  test("the basis is orthonormal at any camera distance", () => {
+    const bad: string[] = [];
+    for (const distance of [0.1, 1, 10, 100, 1000]) {
+      const cam = new Vector3(0.3, 0.9, -0.31).normalize().multiplyScalar(distance);
+      faceCamera(new Vector3(0, 0, 0), cam, q);
+      const [x, y, z] = columns(q);
+      for (const [label, v] of [["x", x], ["y", y], ["z", z]] as const) {
+        if (Math.abs(v.length() - 1) > 1e-6) bad.push(`@${distance} ${label} ${v.length()}`);
+      }
+      if (Math.abs(x.dot(y)) > 1e-6 || Math.abs(x.dot(z)) > 1e-6 || Math.abs(y.dot(z)) > 1e-6) {
+        bad.push(`@${distance} not perpendicular`);
+      }
+    }
+    expect(bad).toEqual([]);
+  });
+
+  /**
+   * Straight up and straight down are the singular cases for a +y `up`, and
+   * they are the ones a smoke cloud sits in — you look down at it from a
+   * balcony. A NaN here takes the whole InstancedMesh off screen.
+   */
+  test("looking straight along +y still gives a valid rotation", () => {
+    for (const cam of [new Vector3(0, 9, 0), new Vector3(0, -9, 0)]) {
+      faceCamera(new Vector3(0, 0, 0), cam, q);
+      const [x, y, z] = columns(q);
+      for (const v of [x, y, z]) {
+        expect(Number.isFinite(v.x) && Number.isFinite(v.y) && Number.isFinite(v.z)).toBe(true);
+        expect(Math.abs(v.length() - 1)).toBeLessThan(1e-6);
+      }
+      expect(z.dot(new Vector3().subVectors(cam, new Vector3()).normalize())).toBeGreaterThan(0.999);
+    }
+  });
+
+  /** Roll spins the quad about its own facing axis and must not tilt it off. */
+  test("roll keeps the face on the camera", () => {
+    const cam = new Vector3(2, 3, -4);
+    const p = new Vector3(-1, 0.5, 2);
+    const toCamera = new Vector3().subVectors(cam, p).normalize();
+    for (const roll of [0, 0.7, Math.PI, -2.4, 6.1]) {
+      faceCamera(p, cam, q, roll);
+      const [x, , z] = columns(q);
+      expect(z.dot(toCamera)).toBeGreaterThan(1 - 1e-6);
+      expect(Math.abs(x.length() - 1)).toBeLessThan(1e-6);
+    }
+    // And it actually rolls: a half turn must move the long axis.
+    faceCamera(p, cam, q, 0);
+    const [x0] = columns(q);
+    faceCamera(p, cam, q, Math.PI);
+    const [x1] = columns(q);
+    expect(x0.dot(x1)).toBeLessThan(-0.999);
   });
 });

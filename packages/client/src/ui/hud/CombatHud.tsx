@@ -20,7 +20,7 @@
  * afterwards.
  */
 
-import { ACCENT, RAMP, STATE, hexToRgb } from "@steel/shared";
+import { ACCENT, RAMP, STATE, THROWABLE_SLOTS, TICK_HZ, hexToRgb } from "@steel/shared";
 import { useEffect, useRef } from "react";
 import { feel } from "../../feel/config.ts";
 import { gameState } from "../../game/state.ts";
@@ -41,6 +41,7 @@ export function CombatHud() {
   const hurt = useRef<HTMLDivElement>(null);
   const low = useRef<HTMLDivElement>(null);
   const packs = useRef<HTMLSpanElement>(null);
+  const belt = useRef<HTMLSpanElement>(null);
   const healBar = useRef<HTMLDivElement>(null);
   const marks = useRef<(HTMLDivElement | null)[]>([]);
   const state = useRef<HTMLSpanElement>(null);
@@ -215,6 +216,37 @@ export function CombatHud() {
         if (pk.style.color !== ink) pk.style.color = ink;
       }
 
+      // --- the throwable belt ----------------------------------------------
+      //
+      // One line, and it says three things: what is selected, how many of it
+      // there are, and what else is on the belt. Written as `NAME ×n` for the
+      // selected slot and bare counts for the rest, because the selected one is
+      // what `G` throws and the others are what `V` cycles to — the HUD's job
+      // is to make the next keypress predictable.
+      //
+      // A COOKING grenade replaces the line entirely with a countdown. That is
+      // not decoration: the cook is the only state in the game where doing
+      // nothing kills you, and the number is the server's (it is the fuse that
+      // actually decides), not a local guess.
+      const beltEl = belt.current;
+      if (beltEl !== null) {
+        const sel = local.throwSelected;
+        const cfgSel = THROWABLE_SLOTS[sel];
+        if (local.cookTicks > 0) {
+          setText(beltEl, `COOKING ${(local.cookTicks / TICK_HZ).toFixed(1)}`);
+          if (beltEl.style.color !== RAMP.flare) beltEl.style.color = RAMP.flare;
+        } else {
+          let line = cfgSel === undefined ? "" : `${cfgSel.name} ×${local.throwCounts[sel] ?? 0}`;
+          for (let i = 0; i < THROWABLE_SLOTS.length; i++) {
+            if (i === sel) continue;
+            line += `   ${local.throwCounts[i] ?? 0}`;
+          }
+          setText(beltEl, line);
+          const ink = (local.throwCounts[sel] ?? 0) > 0 ? RAMP.ash : RAMP.gunmetal;
+          if (beltEl.style.color !== ink) beltEl.style.color = ink;
+        }
+      }
+
       const hbar = healBar.current;
       if (hbar !== null) {
         const healing = local.healProgress > 0;
@@ -373,6 +405,7 @@ export function CombatHud() {
         </div>
         <span ref={health} className="big" />
         <span ref={packs} className="packs" />
+        <span ref={belt} className="belt" />
         <span ref={state} className="state" />
       </div>
 
@@ -499,6 +532,7 @@ const CSS = `
 .ss-ammo .small { font-size: 13px; color: #6f6f74; }
 .ss-health .state { font-size: 11px; color: ${RAMP.ash}; }
 .ss-health .packs { font-size: 15px; letter-spacing: 0.18em; color: ${RAMP.bone}; }
+.ss-health .belt { font-size: 11px; letter-spacing: 0.16em; color: ${RAMP.ash}; }
 .ss-heal {
   position: absolute; left: 50%; bottom: 27%; transform: translateX(-50%);
   width: 132px; height: 3px; background: ${RAMP.slate};

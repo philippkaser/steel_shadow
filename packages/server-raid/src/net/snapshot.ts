@@ -3,6 +3,8 @@
  */
 
 import {
+  PropKind,
+  Throwable,
   ARCHETYPE,
   CHANGE,
   M1_DRONE,
@@ -223,10 +225,51 @@ export function buildAndSendSnapshots(room: Room): void {
     // Solidity is replicated, not inferred, because the client must collide
     // against exactly the same crates — see PROP_STATE in sim/constants.ts.
     s.stateFlags = room.isPropSolid(eid) ? PROP_STATE.Solid : 0;
-    s.health = 0;
+    // Health, so a barrel can look damaged and so a destroyed one can stop
+    // being drawn. A crate has none and quantises to a constant zero, which
+    // costs nothing at all through the delta mask.
+    s.health = Math.min(255, Health.current[eid] ?? 0);
     s.archetype = ARCHETYPE.Prop;
-    s.configId = 0;
+    // What KIND of prop. Previously always zero; a barrel and a crate are the
+    // same body and differ only in what running out of health means.
+    s.configId = PropKind.kind[eid] ?? 0;
     s.team = 0;
+    s.name = "";
+    currentStates.set(eid, s);
+  }
+
+  // Thrown devices: grenades in flight, mines on walls, seekers hunting.
+  //
+  // Replicated like props — a position and a full orientation, no health, no
+  // name — with two differences that matter. `configId` names the throwable so
+  // the client knows what to draw, and `stateFlags` carries `THROWABLE_STATE`,
+  // which is the only way a client can know that a mine has ARMED. That is not
+  // decoration: an armed mine projects a beam and an unarmed one is a lump on
+  // the floor, and the difference is a server decision on a fuse nobody else
+  // can see.
+  for (let i = 0; i < room.throwableEids.length; i++) {
+    const eid = room.throwableEids[i]!;
+    const s = takeState();
+    s.eid = eid;
+    s.qx = quantizePosXZ(Position.x[eid]!);
+    s.qy = quantizePosY(Position.y[eid]!);
+    s.qz = quantizePosXZ(Position.z[eid]!);
+    s.qYaw = 0;
+    s.qPitch = 0;
+    s.qvx = 0;
+    s.qvy = 0;
+    s.qvz = 0;
+    s.qOri = quantizeQuat(
+      Orientation.x[eid]!,
+      Orientation.y[eid]!,
+      Orientation.z[eid]!,
+      Orientation.w[eid]!,
+    );
+    s.stateFlags = Throwable.flags[eid]!;
+    s.health = 0;
+    s.archetype = room.archetypeOf(eid);
+    s.configId = Throwable.configId[eid]!;
+    s.team = 255;
     s.name = "";
     currentStates.set(eid, s);
   }
@@ -280,6 +323,11 @@ export function buildAndSendSnapshots(room: Room): void {
       (store.beamActive[eid]! !== 0 ? WEAPON_PHASE.BeamActive : 0);
     localBlock.charge = store.charge[eid]!;
     localBlock.devFlags = client.devFlags;
+    localBlock.throwSelected = client.throwSelected;
+    for (let i = 0; i < localBlock.throwCounts.length; i++) {
+      localBlock.throwCounts[i] = client.throwCounts[i] ?? 0;
+    }
+    localBlock.cookTicks = client.cookTicks;
     localBlock.healthPacks = client.healthPacks;
     localBlock.healTicks = client.healTicks;
     writeLocalBlock(w, localBlock);

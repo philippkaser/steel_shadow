@@ -58,6 +58,10 @@ import type { BinaryWriter } from "./writer.ts";
  * facilities and both shift byte offsets, so a stale tab has to be turned away
  * rather than allowed to misparse every snapshot.
  *
+ * v10: throwables. The command's button field widens to u32 (bits 14 and 15
+ * were the last two free ones) and the local block carries the belt — which
+ * slot is selected, how many of each remain, and the cook timer.
+ *
  * v4: the local block carries the weapon's fire credit and spray index.
  *
  * They were left off on the grounds that both are pure functions of the command
@@ -71,7 +75,7 @@ import type { BinaryWriter } from "./writer.ts";
  * v3: sub-tick fire stamps, the cone seed in S_WELCOME, S_EVENT_BATCH.
  * v2: `inputBacklog` in the snapshot header (client tick steering).
  */
-export const PROTO_VERSION = 9;
+export const PROTO_VERSION = 10;
 
 export const MsgId = {
   // client → server
@@ -156,8 +160,17 @@ export function readHello(r: BinaryReader): Hello {
 // C_INPUT — 0x02  (hot path, 30 Hz, unreliable-tolerant)
 // ---------------------------------------------------------------------------
 
-/** One command as it appears on the wire: 9 bytes, all quantised. */
+/** One command as it appears on the wire: 11 bytes, all quantised. */
 export interface WireCommand {
+  /**
+   * `BUTTON` bits. A u32 on the wire, not a u16.
+   *
+   * Throwables took bits 14 and 15, which were the last two. Two more bytes a
+   * command is 180 B/s upstream at 30 Hz with the redundancy, against a
+   * downstream budget of 30 KB/s that this does not touch at all — and the
+   * alternative was shipping a field with no room in it and paying a protocol
+   * bump for the next thing anyway. The bump is now, once.
+   */
   buttons: number;
   qMoveX: number;
   qMoveY: number;
@@ -172,7 +185,7 @@ export interface WireCommand {
   subtick: number;
 }
 
-export const WIRE_COMMAND_BYTES = 9;
+export const WIRE_COMMAND_BYTES = 11;
 
 export interface InputPacket {
   /** Tick of the NEWEST command in the packet. */
@@ -190,7 +203,7 @@ export function writeInput(w: BinaryWriter, p: InputPacket): void {
     .u8(p.commands.length);
   for (let i = 0; i < p.commands.length; i++) {
     const c = p.commands[i]!;
-    w.u16(c.buttons).i8(c.qMoveX).i8(c.qMoveY).u16(c.qYaw).i16(c.qPitch).u8(c.subtick);
+    w.u32(c.buttons).i8(c.qMoveX).i8(c.qMoveY).u16(c.qYaw).i16(c.qPitch).u8(c.subtick);
   }
 }
 
@@ -201,7 +214,7 @@ export function readInput(r: BinaryReader, out: InputPacket): InputPacket {
   out.commands.length = 0;
   for (let i = 0; i < count; i++) {
     out.commands.push({
-      buttons: r.u16(),
+      buttons: r.u32(),
       qMoveX: r.i8(),
       qMoveY: r.i8(),
       qYaw: r.u16(),
@@ -355,6 +368,33 @@ export interface LocalBlock {
    * receives this.
    */
   devFlags: number;
+  /**
+   * The throwable belt: which slot is selected, and how many of each remain.
+   *
+   * SERVER-OWNED and replicated every tick, not predicted. A thrown device is
+   * not a function of the local command stream after the tick it leaves the
+   * hand — nobody predicts a grenade for the same reason nobody predicts a
+   * crate — so the count is authority's to state and the client's to display.
+   *
+   * It rides here rather than in a correction because of the rule that caught
+   * `SERVER_OWNED_STATE`: a player who throws while standing still never
+   * diverges in POSITION, so a count that only travelled with a position
+   * correction would never arrive at all.
+   *
+   * Five bytes a tick per client. The alternative — an event on pickup and on
+   * throw — is a count that is wrong forever if one event is missed, which for
+   * a number the player is looking at is worse than the bandwidth.
+   */
+  throwSelected: number;
+  throwCounts: number[];
+  /**
+   * Ticks left on a grenade being COOKED in the hand, or 0.
+   *
+   * Only the frag cooks. It is here rather than derived because the fuse is
+   * authoritative — a client that ran its own cook timer would show a number
+   * that is not the one deciding when the thing goes off in its hand.
+   */
+  cookTicks: number;
   /** Health packs carried. See `sim/heal.ts`. */
   healthPacks: number;
   /** Ticks left in the heal channel, 0 when idle. */
@@ -373,7 +413,7 @@ export const WEAPON_PHASE = {
   BeamActive: 1 << 4,
 } as const;
 
-export const LOCAL_BLOCK_BYTES = 43;
+export const LOCAL_BLOCK_BYTES = 49;
 export const SNAPSHOT_HEADER_BYTES = 13;
 
 export function createLocalBlock(): LocalBlock {
@@ -399,6 +439,9 @@ export function createLocalBlock(): LocalBlock {
     weaponPhase: 0,
     charge: 0,
     devFlags: 0,
+    throwSelected: 0,
+    throwCounts: [0, 0, 0, 0],
+    cookTicks: 0,
     healthPacks: 0,
     healTicks: 0,
   };
@@ -552,6 +595,12 @@ export function writeLocalBlock(w: BinaryWriter, b: LocalBlock): void {
     .u8(b.weaponPhase)
     .u8(b.charge)
     .u8(b.devFlags)
+    .u8(b.throwSelected)
+    .u8(b.throwCounts[0] ?? 0)
+    .u8(b.throwCounts[1] ?? 0)
+    .u8(b.throwCounts[2] ?? 0)
+    .u8(b.throwCounts[3] ?? 0)
+    .u8(b.cookTicks)
     .u8(b.healthPacks)
     .u8(b.healTicks);
 }
@@ -640,6 +689,12 @@ export function readSnapshot(r: BinaryReader, out: DecodedSnapshot): DecodedSnap
   b.weaponPhase = r.u8();
   b.charge = r.u8();
   b.devFlags = r.u8();
+  b.throwSelected = r.u8();
+  b.throwCounts[0] = r.u8();
+  b.throwCounts[1] = r.u8();
+  b.throwCounts[2] = r.u8();
+  b.throwCounts[3] = r.u8();
+  b.cookTicks = r.u8();
   b.healthPacks = r.u8();
   b.healTicks = r.u8();
 

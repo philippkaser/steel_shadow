@@ -52,6 +52,15 @@ export const EventId = {
   ZONE_OPEN: 0x08,
   LOOT: 0x09,
   RAID_END: 0x0a,
+  /**
+   * Something went off. Broadcast to everyone, including whoever threw it.
+   *
+   * Unlike `SHOT_FIRED`, the thrower is NOT excluded. A grenade is not
+   * predicted — it is a replicated entity from the tick it leaves the hand, and
+   * the client has no idea when its fuse runs out — so the thrower needs the
+   * event exactly as much as everyone else does.
+   */
+  EXPLOSION: 0x0b,
 } as const;
 export type EventId = (typeof EventId)[keyof typeof EventId];
 
@@ -68,6 +77,23 @@ export const IMPACT_MATERIAL = {
   Concrete: 0,
   Metal: 1,
   Flesh: 2,
+} as const;
+
+/**
+ * `IMPACT` flags. Append-only, same as everything else on the wire.
+ *
+ * The byte has been in the payload since M1 and was always zero, which was a
+ * reservation rather than an oversight — this is what it was reserved for.
+ *
+ * It says what KIND of arrival this was, which the receiver genuinely cannot
+ * derive: `SHOT_FIRED` names the weapon, but an impact is a separate event with
+ * no weapon on it, and pairing the two would mean matching on position and
+ * hoping. `Burn` is the difference between a bullet hole and a scorch mark, and
+ * it is the whole cost of telling them apart.
+ */
+export const IMPACT_FLAG = {
+  /** A beam weapon did this: it chars the surface rather than chipping it. */
+  Burn: 1 << 0,
 } as const;
 
 /** Largest payload any event writes. Checked when queueing. */
@@ -151,6 +177,62 @@ export function readImpact(r: BinaryReader, out: ImpactEvent): ImpactEvent {
   out.nz = n.z;
   out.material = r.u8();
   out.flags = r.u8();
+  return out;
+}
+
+/**
+ * An explosion, as the client needs to draw it.
+ *
+ * The RADIUS is on the wire rather than the config id alone, and that is worth
+ * defending: the id would be enough, and it is one byte fewer. But a barrel and
+ * a frag and a swarm seeker all explode, they come from three different config
+ * namespaces, and the day a fourth source appears the client would need a
+ * fourth lookup table to know how big to draw the thing. A radius in
+ * decimetres is one byte, is what the effect actually needs, and cannot get out
+ * of step with the damage that was already applied on the server.
+ */
+export interface ExplosionEvent {
+  x: number;
+  y: number;
+  z: number;
+  /** Metres. Quantised to decimetres — 25.5 m is far bigger than any blast. */
+  radiusM: number;
+  /** `EXPLOSION_KIND`, which decides what it looks like, not what it did. */
+  kind: number;
+}
+
+/**
+ * What an explosion LOOKS like. Not what it does — the damage was applied on
+ * the server before this was ever written.
+ *
+ * Deliberately not `ThrowableKind`: a barrel is not a throwable and a seeker is
+ * not the grenade that spawned it, but all three want to be drawn, and the
+ * renderer's question is "fire, smoke or electrical" rather than "which config
+ * file". Append-only, like every other wire enum.
+ */
+export const EXPLOSION_KIND = {
+  /** Fire and shrapnel. The frag, and barrels. */
+  Blast: 0,
+  /** A seeker, or a mine: smaller, and electrical rather than incendiary. */
+  Arc: 1,
+  /** A canister popping. No fire at all — the cloud is the event. */
+  Smoke: 2,
+} as const;
+
+export function writeExplosion(w: BinaryWriter, e: ExplosionEvent): void {
+  w.u16(quantizePosXZ(e.x))
+    .u16(quantizePosY(e.y))
+    .u16(quantizePosXZ(e.z))
+    .u8(Math.max(0, Math.min(255, Math.round(e.radiusM * 10))))
+    .u8(e.kind);
+}
+
+export function readExplosion(r: BinaryReader, out: ExplosionEvent): ExplosionEvent {
+  out.x = dequantizePosXZ(r.u16());
+  out.y = dequantizePosY(r.u16());
+  out.z = dequantizePosXZ(r.u16());
+  out.radiusM = r.u8() / 10;
+  out.kind = r.u8();
   return out;
 }
 

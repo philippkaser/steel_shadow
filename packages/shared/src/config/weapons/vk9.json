@@ -59,7 +59,7 @@
   "cone": {
     "hipBase": 1.9,
     "adsBase": 0.06,
-    "bloomPerShot": 0.12,
+    "bloomPerShot": 0.1,
     "bloomMax": 0.8,
     "decayPerSec": 1.6,
     "movePerMetrePerSec": 0.16,
@@ -68,21 +68,21 @@
   },
   "recoil": {
     "camera": {
-      "kick": 6.4,
-      "kickYaw": 0.9,
+      "kick": 4.3,
+      "kickYaw": 0.6,
       "returnFrac": 0.7,
       "risePerSec": 96,
-      "returnPerSec": 5.0,
+      "returnPerSec": 5.6,
       "recentrePerSec": 130
     },
     "viewmodel": {
-      "kickBack": 0.24,
-      "kickUp": 0.1,
-      "kickRotDeg": 19,
+      "kickBack": 0.165,
+      "kickUp": 0.07,
+      "kickRotDeg": 13,
       "risePerSec": 110,
       "returnPerSec": 7.5
     },
-    "traumaPerShot": 0.92
+    "traumaPerShot": 0.58
   },
   "audio": {
     "fire": "vk9_fire",

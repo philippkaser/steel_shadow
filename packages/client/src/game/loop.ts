@@ -24,10 +24,15 @@ import {
   FireMode,
   GREYBOX_M0_WORLD,
   HIT_FLAG,
+  IMPACT_FLAG,
+  IMPACT_MATERIAL,
   PICKUP,
   PROP,
   PROP_STATE,
   RELOAD_PHASE,
+  THROWABLE_STATE,
+  ThrowableKind,
+  throwableById,
   SLOT_COUNT,
   STATE,
   activeConfig,
@@ -48,6 +53,7 @@ import {
   weaponById,
   readDamageTaken,
   readHitConfirm,
+  readExplosion,
   readImpact,
   readShotFired,
   type BinaryReader,
@@ -74,7 +80,12 @@ import { Interpolator } from "../net/interpolation.ts";
 import { Prediction } from "../net/prediction.ts";
 import { TickSteering } from "../net/tickSteering.ts";
 import { TransportState } from "../net/transport.ts";
-import { LOCAL_BEAM_SHOOTER, effects } from "./effects.ts";
+import {
+  createDecalPlacement,
+  fitDecalToCube,
+  fitDecalToWorld,
+} from "./decals.ts";
+import { BEAM_STYLE, LOCAL_BEAM_SHOOTER, effects } from "./effects.ts";
 import { InputSampler } from "./input.ts";
 import { gameState } from "./state.ts";
 
@@ -107,6 +118,9 @@ const shotFiredEvent = {
   subtick: 0,
 };
 const impactEvent = { x: 0, y: 0, z: 0, nx: 0, ny: 0, nz: 0, material: 0, flags: 0 };
+/** Reused by `spawnImpact`; `Effects.impact` copies out of it immediately. */
+const decalPlacement = createDecalPlacement();
+const explosionEvent = { x: 0, y: 0, z: 0, radiusM: 0, kind: 0 };
 const hitConfirmEvent = { victim: 0, damage: 0, zone: 0, flags: 0 };
 const damageTakenEvent = { attacker: 0, damage: 0, dirYaw: 0 };
 
@@ -468,18 +482,110 @@ export class GameClient {
       // buries the impacts everyone ELSE is making. Every third tick still
       // reads as a continuous shower at the point of contact.
       const beaming = cfg.fireMode === FireMode.Beam;
+      const ix = shot.originX + shot.dirX * t;
+      const iy = shot.originY + shot.dirY * t;
+      const iz = shot.originZ + shot.dirZ * t;
+      const material = worldHit.id === 0 ? IMPACT_MATERIAL.Concrete : IMPACT_MATERIAL.Metal;
       if (!beaming || shot.shotIndex % BEAM_IMPACT_EVERY === 0) {
-        effects.impact(
-          shot.originX + shot.dirX * t,
-          shot.originY + shot.dirY * t,
-          shot.originZ + shot.dirZ * t,
-          worldHit.nx,
-          worldHit.ny,
-          worldHit.nz,
-          worldHit.id === 0 ? 0 : 1,
-        );
+        this.spawnImpact(ix, iy, iz, worldHit.nx, worldHit.ny, worldHit.nz, material, beaming);
+      } else if (beaming) {
+        // The MARK every tick even when the event is throttled. Throttling both
+        // gives a beam a dotted line of craters; what a cut looks like is an
+        // unbroken trail of char, and a mark is a matrix and an alpha rather
+        // than a burst plus twelve pieces of debris plus a cloud.
+        this.spawnMark(ix, iy, iz, worldHit.nx, worldHit.ny, worldHit.nz, material);
       }
     }
+  }
+
+  /**
+   * An impact, with its lasting mark placed on whatever it landed on.
+   *
+   * One implementation for both the round the local player just fired and the
+   * `IMPACT` event describing somebody else's, because "where does the mark go"
+   * is not a question the two should be allowed to answer differently — that is
+   * the same rule the sim follows about movement and damage, applied to the one
+   * part of the effect layer that PERSISTS and can therefore be compared.
+   *
+   * A body gets no mark at all. There is nowhere to put one: a chip stuck to a
+   * player in world space is a chip that hangs in the air the moment they walk
+   * away, which is the headline bug this whole path exists to remove, and
+   * art-direction §4 already says the spray is what carries a hit on flesh.
+   */
+  private spawnImpact(
+    x: number,
+    y: number,
+    z: number,
+    nx: number,
+    ny: number,
+    nz: number,
+    material: number,
+    burn: boolean,
+  ): void {
+    const placed = this.placeDecal(x, y, z, nx, ny, nz, material, burn);
+    effects.impact(x, y, z, nx, ny, nz, material, burn, placed ? decalPlacement : null);
+  }
+
+  /**
+   * The residue without the event — a beam cutting, between arrival throttles.
+   *
+   * See `Effects.mark`. Shares `placeDecal` with the full impact for the same
+   * reason both shot paths do: "where does the mark go" is one question.
+   */
+  private spawnMark(
+    x: number,
+    y: number,
+    z: number,
+    nx: number,
+    ny: number,
+    nz: number,
+    material: number,
+  ): void {
+    if (this.placeDecal(x, y, z, nx, ny, nz, material, true)) {
+      effects.mark(true, material, decalPlacement);
+    }
+  }
+
+  /** Fill `decalPlacement`, or return false if there is nowhere to put a mark. */
+  private placeDecal(
+    x: number,
+    y: number,
+    z: number,
+    nx: number,
+    ny: number,
+    nz: number,
+    material: number,
+    burn: boolean,
+  ): boolean {
+    let placed = false;
+    if (material !== IMPACT_MATERIAL.Flesh) {
+      const half =
+        feel.view.impactDecalMetres * 0.5 * (burn ? feel.view.burnDecalMult : 1);
+      // Against the SHOT world — every crate, moving or not. The movement world
+      // omits the crates that are in flight, and a crate in flight is the one
+      // you are shooting at.
+      placed = fitDecalToWorld(this.shotCollision, x, y, z, nx, ny, nz, half, decalPlacement);
+      if (placed && decalPlacement.owner !== 0) {
+        // A crate. `DynamicBoxWorld` holds its axis-aligned BOUND, which is the
+        // right shape to find it with and the wrong one to clip against — a
+        // tilted crate's bound is bigger than the crate and none of its faces
+        // are the crate's. Refit against the real oriented cube, which also
+        // puts the mark in the crate's own frame so it rides along.
+        const owner = gameState.remotes.get(decalPlacement.owner);
+        placed =
+          owner !== undefined &&
+          fitDecalToCube(
+            x, y, z, nx, ny, nz,
+            owner.x, owner.y, owner.z,
+            owner.ox, owner.oy, owner.oz, owner.ow,
+            PROP.half,
+            half,
+            decalPlacement.owner,
+            decalPlacement,
+          );
+      }
+    }
+    return placed;
   }
 
   /**
@@ -556,7 +662,37 @@ export class GameClient {
       case EventId.IMPACT: {
         readImpact(reader, impactEvent);
         const e = impactEvent;
-        effects.impact(e.x, e.y, e.z, e.nx, e.ny, e.nz, e.material);
+        // The flags byte has been on the wire since M1 and always zero. It says
+        // what KIND of arrival this was, which the receiver cannot work out for
+        // itself: `SHOT_FIRED` names the weapon, but an impact is a separate
+        // event with no weapon on it and there is no reliable way to pair the
+        // two. One bit is cheaper than either alternative.
+        this.spawnImpact(
+          e.x, e.y, e.z, e.nx, e.ny, e.nz,
+          e.material,
+          (e.flags & IMPACT_FLAG.Burn) !== 0,
+        );
+        return;
+      }
+
+      case EventId.EXPLOSION: {
+        readExplosion(reader, explosionEvent);
+        const e = explosionEvent;
+        effects.explosion(e.x, e.y, e.z, e.radiusM, e.kind);
+        // Trauma by distance, so a blast across the room is a thump and one at
+        // your feet is violent. Derived here rather than sent, because the
+        // server has no idea where the camera is and the falloff is a pure
+        // function of two positions both sides already have.
+        const local = gameState.local;
+        const dx = e.x - local.x;
+        const dy = e.y - (local.y + local.eye);
+        const dz = e.z - local.z;
+        const d = Math.hypot(dx, dy, dz);
+        // The same squared falloff `explosionDamage` uses, so what you FEEL and
+        // what you TOOK agree — a blast that shook the screen without hurting
+        // reads as a bug, and one that hurt without shaking reads as a cheat.
+        const t = Math.max(0, 1 - d / Math.max(0.1, e.radiusM * feel.view.blastShakeReach));
+        if (t > 0) this.shake.add(feel.view.blastTrauma * t * t);
         return;
       }
 
@@ -637,6 +773,14 @@ export class GameClient {
       local.lastAttackerName = "";
     }
     local.health = block.health;
+    // The belt is SERVER-OWNED, so it arrives here with the rest of the
+    // authoritative state rather than from the predicted character — nothing
+    // about a thrown device is predicted, so there is nothing local to prefer.
+    local.throwSelected = block.throwSelected;
+    for (let i = 0; i < local.throwCounts.length; i++) {
+      local.throwCounts[i] = block.throwCounts[i] ?? 0;
+    }
+    local.cookTicks = block.cookTicks;
     // Ammo comes from the PREDICTED loadout rather than straight off the block,
     // for the same reason the reload bar does: the block is the state at the
     // acked tick and the player has fired since. Reading it here would make the
@@ -650,6 +794,88 @@ export class GameClient {
     gameState.net.serverTick = decoded.header.serverTick;
     gameState.net.ackedClientTick = decoded.header.ackedClientTick;
     this.statsSnapshots++;
+  }
+
+  /**
+   * A live mine's tripwire, refreshed every frame it is armed.
+   *
+   * Reuses the beam MACHINERY, keyed on the mine's entity id — a standing line
+   * from an emitter to whatever stops it, refreshed rather than spawned.
+   * `Beam` is keyed on a "shooter" precisely so anything can own one.
+   *
+   * It does NOT reuse the ARC-90's appearance, which is what it did when it
+   * shipped: a 1.35 m amber column out of a 16 cm canister, in the accent of
+   * the weapon that kills six people through a wall. `BEAM_STYLE.Tripwire` is
+   * the fork — one thin red line, a lamp on the mine, a dot where it lands.
+   *
+   * The DIRECTION comes from the mine's replicated orientation — its local +Y
+   * is the surface it stuck to (`alignYTo` on the server) — so no field was
+   * added to carry it. The LENGTH is raycast locally against the same geometry
+   * the server used, which is safe because static geometry does not move and
+   * both sides therefore get the same answer.
+   */
+  private updateMineBeams(): void {
+    for (const r of gameState.remotes.values()) {
+      if (r.archetype !== ARCHETYPE.Throwable) continue;
+      const cfg = throwableById(r.configId);
+      if (cfg === undefined || cfg.kind !== ThrowableKind.LaserMine) continue;
+      if ((r.stateFlags & THROWABLE_STATE.Armed) === 0) {
+        effects.endBeam(r.eid);
+        continue;
+      }
+      // Rotate +Y by the mine's orientation — the second column of the rotation
+      // matrix. Written out rather than through three.js because this file may
+      // not import an engine.
+      //
+      // The signs are the whole of it, and they were BACKWARDS: `2(xy + wz)`
+      // and `2(yz − wx)` is the second column of the TRANSPOSE, which is the
+      // conjugate rotation. On a floor mine the quaternion is the identity and
+      // the two agree exactly, so it looked correct in every test anyone did —
+      // and on a WALL mine it shone the wire into the wall instead of across
+      // the room. "The mine doesn't stick to walls" was partly this: it did
+      // stick, and then pointed the one thing that proves it at the masonry.
+      const { ox, oy, oz, ow } = r;
+      const dx = 2 * (ox * oy - ow * oz);
+      const dy = 1 - 2 * (ox * ox + oz * oz);
+      const dz = 2 * (oy * oz + ow * ox);
+      const t = raycastWorld(this.collision, r.x, r.y, r.z, dx, dy, dz, cfg.mine.beamRangeM);
+      effects.beam(
+        r.eid,
+        r.x, r.y, r.z,
+        dx, dy, dz,
+        t >= 0 ? t : cfg.mine.beamRangeM,
+        BEAM_STYLE.Tripwire,
+      );
+    }
+  }
+
+  /**
+   * Every live seeker's motor trail.
+   *
+   * Beside `updateMineBeams` and for the same structural reason: both are
+   * per-frame reads of replicated state that feed the effect layer, and
+   * neither is an event. The seeker's velocity is derived inside `effects`
+   * from the position it was given last frame — see `seekerTrail`.
+   */
+  private updateSeekerTrails(dt: number): void {
+    for (const r of gameState.remotes.values()) {
+      if (r.archetype === ARCHETYPE.Seeker) {
+        effects.seekerTrail(
+          r.eid, r.x, r.y, r.z, dt,
+          (r.stateFlags & THROWABLE_STATE.Hunting) !== 0,
+        );
+        continue;
+      }
+      // A spent smoke canister burns for as long as its cloud lasts, and the
+      // plume coming off it is what puts a SOURCE inside the cloud. Same
+      // per-entity clock table as the seekers — see `ventTrail`.
+      if (
+        r.archetype === ARCHETYPE.Throwable &&
+        (r.stateFlags & THROWABLE_STATE.Spent) !== 0
+      ) {
+        effects.ventTrail(r.eid, r.x, r.y, r.z, dt);
+      }
+    }
   }
 
   private rebuildPropBounds(absolute: ReadonlyMap<number, EntitySnapshot>): void {
@@ -719,6 +945,11 @@ export class GameClient {
 
     this.shake.update(dt);
     this.input.applyRecoil(this.cameraKick.deltaPitch, this.cameraKick.deltaYaw);
+    // BEFORE `effects.update`, which is what expires an unrefreshed beam. A
+    // mine's tripwire is a level, so it has to be restated every frame for the
+    // same reason the ARC-90's is.
+    this.updateMineBeams();
+    this.updateSeekerTrails(dt);
     effects.update(dt);
 
     // --- fixed-step simulation -------------------------------------------

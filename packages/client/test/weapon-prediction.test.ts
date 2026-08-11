@@ -155,6 +155,9 @@ class AuthoritativeSim {
         (w.burstRemaining & WEAPON_PHASE.BurstMask) | (w.beamActive ? WEAPON_PHASE.BeamActive : 0),
       charge: w.charge,
       devFlags: 0,
+      throwSelected: 0,
+      throwCounts: [0, 0, 0, 0],
+      cookTicks: 0,
       healthPacks: 0,
       healTicks: 0,
     };

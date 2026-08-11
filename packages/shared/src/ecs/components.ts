@@ -148,6 +148,53 @@ export const TargetTag = defineComponent();
  */
 export const PickupTag = defineComponent();
 
+/**
+ * A thrown device — grenade, mine, canister — and the seekers a swarm spawns.
+ *
+ * One component for both, with `configId` naming the throwable it came from.
+ * A seeker is not a separate kind of thing: it flies with the same integrator,
+ * it explodes with the same spec, and it dies on the same timer. What separates
+ * them on the wire is the archetype byte, which is a rendering question.
+ *
+ * `Velocity` is deliberately NOT reused for the flight state. The projectile
+ * integrator owns a `ProjectileState` in a side table on the server, because it
+ * carries a resting flag and a contact normal that no other entity has and that
+ * nothing replicates — and because `Velocity` is a REPLICATED component whose
+ * whole documented status is "not sent for remote entities".
+ */
+export const Throwable = defineComponent({
+  /** `ThrowableConfig.id`. Goes on the wire in the spawn record. */
+  configId: Types.ui16,
+  /** `ThrowableKind`, unpacked from the config so the tick loop can branch. */
+  kind: Types.ui8,
+  /** Entity that threw it. Never damaged by its own arming window. */
+  ownerEid: Types.ui16,
+  /** Server tick it goes off on. 0 means "not on a timer" — see the mine. */
+  fuseTick: Types.ui32,
+  /** Server tick it is destroyed on regardless. Mines and seekers have one. */
+  expiryTick: Types.ui32,
+  /** Tick it becomes dangerous. Before this it is inert to everyone. */
+  armTick: Types.ui32,
+  /** `THROWABLE_STATE` bits, replicated. */
+  flags: Types.ui8,
+  /** Whose target a seeker is chasing, or 0. */
+  targetEid: Types.ui16,
+});
+
+/** Tag — this entity is a thrown device or a seeker. */
+export const ThrowableTag = defineComponent();
+
+/**
+ * What a physics prop IS, and how much of it is left.
+ *
+ * `Health` already exists and already replicates; this is the KIND, which
+ * decides what running out of it means. A crate at zero health is a crate — it
+ * has none to run out of. A barrel at zero is an explosion, and that explosion
+ * damages props, which is what makes chain reactions fall out for free rather
+ * than needing a chain-reaction system.
+ */
+export const PropKind = defineComponent({ kind: Types.ui8 });
+
 // ---------------------------------------------------------------------------
 // Server-only
 // ---------------------------------------------------------------------------

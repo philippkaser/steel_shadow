@@ -50,6 +50,18 @@ export interface LocalRenderState {
   lastAttackerName: string;
   /** Health packs carried. Server-owned; arrives in the local block. */
   healthPacks: number;
+  /**
+   * The throwable belt. Server-owned, exactly like the health packs.
+   *
+   * Not predicted, and the HUD must not try: a thrown device is not a function
+   * of the local command stream after the tick it leaves the hand, so the
+   * counts are authority's to state. `cookTicks` is the fuse burning in the
+   * player's hand, which is the one number a cooking player is looking at and
+   * therefore the one that must not be a local guess.
+   */
+  throwSelected: number;
+  throwCounts: number[];
+  cookTicks: number;
   /** How far through the heal channel, 0..1. Zero when not healing. */
   healProgress: number;
   reloading: boolean;
@@ -193,6 +205,9 @@ export const gameState = {
     downedAtTick: 0,
     lastAttackerName: "",
     healthPacks: 0,
+    throwSelected: 0,
+    throwCounts: [0, 0, 0, 0],
+    cookTicks: 0,
     healProgress: 0,
     reloading: false,
     reloadProgress: 0,

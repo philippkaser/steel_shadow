@@ -12,7 +12,7 @@ on its own camera layer, bloom that can only see accents, ordered dither, grain
 and a NEAREST upscale. No TAA. The palette is data with the contrast tables
 asserted, `tools/measure_reference.py` makes art-direction §10's method
 runnable, and the colour budget is **counted** — live in the look HUD and
-offline by driving a real browser through the dev room. 571 tests.
+offline by driving a real browser through the dev room. 654 tests.
 
 **M2 is not finished** for the same shape of reason M1 was not: art-direction
 §11 asks for "one image that would be accepted as the target frame" and there
@@ -39,7 +39,54 @@ path was dark while the suite stayed green. §21 covers M2's four, which no test
 could have caught because none of the GLSL had ever been compiled — the frame
 was two stops too dark, the accent buffer was cleared to `void` and added to
 every pixel, the greybox was lit brightly enough that accents clamped to white
-and stopped being colour, and the draw-call readout said 1.
+and stopped being colour, and the draw-call readout said 1. **§29.1 is the
+fourth and the worst**: one swapped argument pair meant no full billboard in the
+game was ever rasterised, from M1 until it was found — and it survived an
+investigation that checked everything except which way the quad faced.
+
+**§27 is a polish pass on the weapons, and it is the fourth.** Six complaints
+from a play session; three were numbers and three were the same structural
+mistake in three places. The rest pose fixed the wrong END of the gun (stock at
+21 cm, muzzle wherever the length landed it). A decal was a world-space quad, so
+it hung in the air when the crate moved and hung over every corner it landed
+near. And the discharge beam applied its catch flare to the COLUMN, which put a
+4.3 m quad 60 cm from the shooter's eye — the "seam" was that quad intersecting
+the floor. `?hud=0` also turned out to be hiding the console from the frame
+check, which had therefore been measuring six copies of the spawn view.
+
+**§28 adds throwables and explosive barrels.** Four kinds — a frag you can
+cook, a swarm that fans into seekers, a laser mine that waits for somebody to
+cross its beam, and a smoke canister — plus barrels that chain. `G` throws, `V`
+cycles the belt. The bet §8 made held again: four kinds cost four
+`ThrowableKind` values and four cases, and the flight, the fuse, the arming
+window, the replication and the blast are shared.
+
+**§29 is the polish pass on those, and it found something much older.** The five
+throwable complaints were real and are fixed — a level throw covers 28 m instead
+of 8 because the bodies were using the player's jump gravity; the mine is
+`sticky` and stays at the height it hit; the seekers take station on a
+golden-angle hemisphere and their exhaust draws the dome in the air; the
+tripwire is its own thin red line rather than the ARC-90's amber column; the
+blast is a two-stage fireball, two debris populations, a stacked smoke column
+and the shockwave front. But **§28.5's "three meshes that would not rasterise"
+was never about those meshes.** Seven call sites built a camera-facing quad as
+`matrix.lookAt(position, cameraPos, up)`, which points +z AWAY from the viewer —
+so `FrontSide` culled every full billboard in the game. The muzzle flash, the
+impact burst, the impact dust, the beam's contact and emitter orbs, the charge
+orb and the arcs had been invisible since M1. §29.1. Two more bugs fell out of
+the same pass: the client derived the mine's beam direction by the CONJUGATE
+rotation (correct on floors, mirrored on walls), and `beamHoldSeconds` was spent
+in render seconds, so every beam strobed below 25 fps.
+
+**§30 gives each device its own body and its own way of moving.** One box for
+four throwables stopped being defensible the moment a player carried all four,
+and the palette will not spend a hue on a grenade — so the separation is
+silhouette: a faceted ball, a hex canister, a flat puck that lies on whatever it
+stuck to and spins while it arms, a tall can that stays lying there VENTING for
+the life of its cloud (`THROWABLE_STATE.Spent`). Smoke is no longer see-through:
+it had inherited the impact dust's `life²` fade, which is a quarter opacity at
+the halfway point. And a seeker now says whether it is HUNTING you — one more
+bit in a byte that was already on the wire, and it clears when it loses you.
 
 Read `README.md` for how to run it.
 
@@ -148,6 +195,13 @@ These are the ones that get violated by accident. Several should be CI checks
   frame, and `?hud=0` took its controls away with it, so the tool and the
   subject could never be on screen together. It is a console now
   (`client/src/ui/Console.tsx`), one key, and **no dev key bindings at all**.
+- **And a dev tool must not be gated on the flag that turns off the thing it
+  measures.** The console inherited the panel's exact sin: it was mounted behind
+  `SHOW_HUD`, and `?hud=0` is the mode `tools/measure-frame.mjs` runs in — so
+  six `tp` commands went to a page with no console on it and the tool captured
+  six copies of the spawn view under six station names. Nothing errored, because
+  a keystroke that lands nowhere raises nothing. `?hud=0` takes away the HINT.
+  §27.6.
 - **Every look constant is a `leva` value in the look lab**, on the same terms as
   gun feel, with honest units — AO radius in metres, dither in output
   quantisation steps. `client/src/feel/look.ts`.
@@ -296,6 +350,58 @@ These are the ones that get violated by accident. Several should be CI checks
   concrete. Burst, debris, dust, then the mark. A single quad on a wall is a
   placeholder, and it survived two milestones because no test asserted that a
   round arriving produced anything in particular. §23.
+- **A decal lives in the space of the thing it landed ON, never in the world.**
+  A mark on a crate expressed in world space is a bullet hole hanging in mid-air
+  the moment anyone shoves the crate. It is a position, a normal and a TANGENT
+  in the owner's frame plus half-extents already clipped to that face, and the
+  render layer transforms it back out — which costs nothing per frame, nothing
+  on the wire, and gets rotation for free. `client/src/game/decals.ts`, §27.2.
+- **Clip a decal to its face by SLIDING it, then shrinking.** A round landing
+  2 cm from an edge leaves a full-size mark 6.5 cm from it: a chip does not stop
+  at the edge, the material past the edge is not there to mark. Only a face
+  narrower than the decal shrinks it. And **a body gets no mark at all** —
+  there is nowhere to put one that will still be there in a second.
+- **The box a mark belongs to is the one whose FACE the normal points off**, not
+  the first box containing the point. A crate against a wall is inside both and
+  the static world is queried first, so "first hit wins" glues every mark on
+  that crate to the wall behind it. And refit a prop against its ORIENTED cube:
+  the `DynamicBoxWorld` bound is the right shape to find it with and the wrong
+  one to clip against.
+- **A quad that spans the world cannot take a flare; a billboard can.** The
+  discharge multiplied its 1.35 m sheath by 3.2 on the tick it caught, which is
+  a 4.3 m quad 60 cm from the shooter's eye — it intersects the floor, and a
+  plane intersection is a dead straight line. That line IS "you can see it is
+  only a plate". Flares belong on the emitter orb, which cannot intersect
+  anything. §27.3.
+- **A cylindrical billboard has no answer for being viewed along its own axis,**
+  and the shooter is permanently in that case — their beam runs from the
+  viewmodel muzzle to the crosshair. No roll helps, because the cross-section is
+  the same however it is rolled. Narrow the column as the view aligns and let
+  the emitter flare take over; a beam pointed at you is a dot, not a curtain.
+- **Blast damage takes a DISTANCE, never two points.** A function given two
+  points looks complete without the line-of-sight raycast, and blast through
+  walls is invisible in a damage log. `explosionDamage` cannot do the cast, so
+  the caller cannot forget it. Falloff is SQUARED, so backing off works.
+- **Nobody predicts a grenade.** Same argument as a crate: a thrown device stops
+  being a function of the local command stream the tick it leaves the hand. The
+  belt is server-owned and rides in the local block every tick, because a player
+  who throws while standing still never diverges in position and a count that
+  travelled only with a correction would never arrive.
+- **A projectile BOUNCES; the movement solver slides.** `moveAndSlide` removes
+  the into-surface component and keeps the rest, which is right for a person
+  walking into a wall and wrong for a grenade — one that slid down walls has no
+  arc, and the arc is the skill. `sim/projectile.ts` is the other one.
+- **A particle emitter is a CLOCK with the remainder carried,** never a
+  per-frame probability and never a hook on packet arrival. A probability throws
+  half as many particles at 30 fps as at 60 — the same bug as `x -= x*rate*dt`,
+  in a costume. Count emissions, not live particles, or the test is measuring a
+  rate times a lifetime and a doubling hides inside it.
+- **The viewmodel's rest pose measures the MUZZLE, not the stock.** `fitModel`
+  centres a model on its own bounds, so fixing the near end lets the far end
+  land wherever the length puts it: "rear 21 cm from the eye" is a 1.07 m muzzle
+  on the KR-7 and reads as an object out in the room rather than a gun being
+  held. `restZ = −(muzzleMetres − lengthMetres/2)`, and `restX`/`restY` scale
+  with the distance because screen position is the ratio `x/|z|`.
 - **Material changes an impact's PROPORTIONS, never its colour.** There is no
   impact palette because impacts are luminance; concrete dusts and barely
   sparks, metal sparks and barely dusts, flesh sprays the one hue on the list.
@@ -308,11 +414,46 @@ These are the ones that get violated by accident. Several should be CI checks
   render as bars across the whole frame. One implementation,
   `client/src/render/billboard.ts`, asserted orthonormal across four orders of
   magnitude of distance.
+- **`Matrix4.lookAt(eye, target, up)` puts the CAMERA at `eye`.** Its +z is
+  `eye − target`, and a `planeGeometry`'s front face is +z — so
+  `lookAt(position, cameraPos, up)` points every billboard away from the viewer
+  and `FrontSide` culls it before rasterisation. `Object3D.lookAt` passes its
+  arguments the other way round internally, which is why the wrong order is the
+  one you remember. This ate the muzzle flash, the impact burst, the impact
+  dust, the beam orbs, the charge orb and the arcs from M1 to §29, through an
+  investigation that verified the scene graph, the layers, the counts, the
+  matrices and the alphas and passed every check — because none of them asked
+  which way the quad FACED. `faceCamera` in `client/src/render/billboard.ts` is
+  the one implementation, asserted to point AT the camera and not merely on the
+  correct side.
 - **Texel centres never reach a texture's edge**, so `1 - v²` across `(y+0.5)/H`
   leaves the outer rows at 23–41% alpha. Anything additive that does not fall to
   zero at its own boundary is drawing its own geometry — a hard-edged rectangle
   around every spark. And clamp before casting: a negative alpha rounds into a
   `Uint8Array` as 255, which is the same square at full opacity.
+- **Sharing a POOL is not sharing a LOOK.** Smoke was drawn as impact dust,
+  which fades on `life²` — a quarter opacity at the halfway point, right for a
+  wall chip and fatal for a screen you are meant to hide behind. Same emitter,
+  same billboard, same texture, different curve and different value: one
+  boolean, two meshes, exactly as `Debris.blood` already works.
+- **A width below one pixel of the internal target is a width of ZERO.** The
+  mine's tripwire measured 64 lit pixels at 3.5 cm, 64 at 9 cm and 2192 at
+  15 cm: a cliff, not a curve. §27.3 found the same on the ARC-90 at 0.38 m.
+  Narrower is not subtler, it is absent — measure the pixels before choosing.
+- **A grace period must not be spent in RENDER seconds.** `beamHoldSeconds` is
+  "three ticks without a sample" and was decremented by frame `dt`, so below
+  ~25 fps a whole grace elapsed inside one frame and every beam strobed. Same
+  family as `x -= x*rate*dt`: a duration consumed at frame rate stops existing
+  on a machine having a bad time. Clamp the bite, and let an explicit end be
+  what ends the thing.
+- **A thrown body does not use the player's gravity.** `MOVE.gravity` is tuned
+  so a jump peaks at the right height; borrowing it for a grenade cut a level
+  throw to eight metres. Throwables carry their own, and a test reads the
+  configs and fails any that drifts back.
+- **Rotating a vector by a quaternion has a sign, and the identity hides it.**
+  The mine's wire direction used `2(xy + wz)` / `2(yz − wx)` — the transpose,
+  i.e. the conjugate rotation. A floor mine's orientation is the identity, so
+  it was right in every case anyone checked and mirrored on every wall.
 
 ### Netcode
 
@@ -461,12 +602,30 @@ are in `shared/src/config/weapons/`; what they are FOR is here.
 |---|---|---|
 | **KR-7 WARDEN** | primary | 620 RPM, 27 dmg. The workhorse — four body shots, a learnable spray, always a defensible answer. The gun everything else is measured against. |
 | **WSP-4 STILETTO** | primary | 1020 RPM, 17 dmg, brutal falloff past 14 m. Overwhelming volume inside a room and nearly useless outside one. Six hits to kill in the time the KR-7 lands four. |
-| **PLR-3 TRIDENT** | primary | 3-round burst at 1500 RPM with a 0.23 s cooldown, 34 dmg. One burst inside 26 m kills; two outside it. The whole weapon is "land the burst, they drop", and the burst is committed the instant you press. |
+| **PLR-3 TRIDENT** | primary | 3-round burst at 1080 RPM with a 0.23 s cooldown, 34 dmg. One burst inside 26 m kills; two outside it. The whole weapon is "land the burst, they drop", and the burst is committed the instant you press. The burst spans 0.11 s — it was 0.08 s, which was fast enough that the three rounds read as one. |
 | **ARC-90 CINDER** | primary | 0.73 s wind-up, then 2.5 seconds of continuous piercing beam at 330 dps through up to six bodies, then 0.8 s of venting. No cone, no falloff, no way to stop it once it catches. A siege weapon you point at a corridor. |
 | **VK-9** | secondary | 220 RPM, 50 dmg. A tank shell in a pistol frame. The M1 reference gun, now in the hand it always belonged in. |
 
 Controls: `1`/`2` select a slot, `X` and the mouse wheel swap to the other one,
-`F` takes a weapon off a rack.
+`F` takes a weapon off a rack. `G` throws the selected throwable — HOLD it to
+cook a frag — and `V` cycles the belt.
+
+### The throwables, and what each is for
+
+`shared/src/config/throwables/`. A player carries all four; the counts are
+server-owned and arrive in the local block, because nothing about a thrown
+device is predicted.
+
+| | what it is |
+|---|---|
+| **M-4 SPLIT** | frag · 120 damage inside 2.2 m, nothing past 6.5 m, 1.5 s fuse. The only one that COOKS: hold `G` and the fuse runs down in your hand, including all the way to zero. |
+| **HK-2 SWARM** | seven seekers that fan out on impact and climb to a 3.4 m DOME around it, held on a golden-angle hemisphere. They hang there until somebody comes within 7 m, then chase at a finite turn rate and go off at 1.1 m. The grenade itself never explodes, and the exhaust trails are what draw the dome — the area denial has to be a thing you can see and decide about. |
+| **TW-1 PICKET** | a mine that STICKS where it lands — `body.sticky`, so a wall hit stops it dead at the height it hit rather than letting it slide to the floor. Arms after 0.8 s and shines a thin red tripwire along the surface normal: up off a floor, across a room off a wall. Its own line, not the ARC-90's column (§29.7). It trips for its owner too; a trap you can stand behind is cover. |
+| **VL-9 CURTAIN** | smoke. No damage worth the name; the cloud is the event, and it is OPAQUE — you cannot shoot through it. The canister outlives its own pop and lies there venting for the life of the cloud, so the cloud has a source you can locate and shoot at. |
+
+Explosive barrels are physics props with health that explode when destroyed, and
+they chain — not as a feature, but because a blast damages props and a barrel at
+zero health is a blast.
 Each weapon's `raiseTicks` is how long it takes to come up — 0.2 s for the
 sidearm, 0.6 s for the railgun — and that cost is the whole of what makes
 "switch to the sidearm" a real answer to a dry magazine.
@@ -605,22 +764,32 @@ five models are wired in, each named by its own weapon's config. Audio has got
 ARC-90 needs a shape nothing else does — a wind-up, a catch, a two-and-a-half
 second loop and a vent. Its whole legibility to an enemy is currently visual.
 
-Blocking **weapon sign-off** specifically, on top of that: nobody has sat with
+Blocking **weapon sign-off** specifically, on top of that: nobody has signed off
 the viewmodel poses. The ORIENTATION is settled — all five models are authored
 muzzle-at-−X, established by rasterising each glb and looking at it, so `yawDeg`
-is −90 and none of them overrides it (`docs/architecture.md` §26.1). What is
-still open is the REST POSE, and it has one specific problem: `restZ` is
-`−0.21 − lengthMetres/2` for every weapon, so all five sit with their stock
-21 cm from the eye and swallow the lower-right quadrant of the frame. Pushing
-them back needs `restX`/`restY` to grow with the distance or the gun drifts into
-the middle of the screen, which is worse. That coupling is the argument for a
-narrower viewmodel FOV, and it is not built. Every value is a live slider.
+is −90 and none of them overrides it (`docs/architecture.md` §26.1). The REST
+POSE has now had one pass against a real frame, and the rule it was built on
+turned out to be measuring the wrong end: `restZ` was `−0.21 − lengthMetres/2`
+for every weapon, which fixes the STOCK 21 cm from the eye and lets the muzzle
+land wherever the length puts it — 1.07 m on the KR-7, 1.34 m on the ARC-90. A
+metre of gun stretching toward the crosshair is what "the weapons feel too far
+away" is describing. It is `restZ = −(muzzleMetres − lengthMetres/2)` now, with
+`restX`/`restY` scaled to match (§27.1). Still every value is a live slider, and
+the distances themselves want a person to sit with them. A narrower viewmodel
+FOV is still not built and is still the right long-term answer.
 
 The beam's size is **no longer unmeasured**: the ARC-90's full 28 m discharge
 peaks at **1.53% accent coverage** at 1280×720 against art-direction's 3% target
 and 5% hard fail. Narrower is not better — at 0.38 m the glow is sub-pixel
 against the 320×180 internal target for most of its length and the weapon
 disappears, which is what settled `beamGlowMetres` at 1.35.
+
+Since the polish pass it peaks at **0.4%**, and that is a saving rather than a
+loss: what went was the catch flare being applied to the COLUMN (a 4.3 m quad
+60 cm from your own eye) and the column staying full width when you are looking
+straight down it, which are the two things that made it read as a plate rather
+than as a beam. §27.3. There is a lot of budget left, and the arcs and the
+emitter flare are where it should go.
 
 Blocking M2 **sign-off**: font licensing (a JP glyph set is a very different cost
 from Latin-only), a reference for the data cores (`core.green` is invented — no

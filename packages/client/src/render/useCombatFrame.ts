@@ -12,12 +12,11 @@
  */
 
 import { useFrame } from "@react-three/fiber";
-import { IMPACT_MATERIAL } from "@steel/shared";
 import type { RefObject } from "react";
 import type { InstancedMesh } from "three";
 import { Matrix4, Quaternion, Vector3 } from "three";
-import { LOCAL_BEAM_SHOOTER, effects } from "../game/effects.ts";
-import { cylindricalBillboard } from "./billboard.ts";
+import { BEAM_STYLE, LOCAL_BEAM_SHOOTER, effects } from "../game/effects.ts";
+import { cylindricalBillboard, faceCamera } from "./billboard.ts";
 import { localMuzzle, localShotLine } from "./localMuzzle.ts";
 import { alphaArray, commitAlpha } from "./instanceAlpha.ts";
 import { feel } from "../feel/config.ts";
@@ -28,48 +27,80 @@ const position = new Vector3();
 const quaternion = new Quaternion();
 const scale = new Vector3(1, 1, 1);
 const forward = new Vector3();
-const up = new Vector3(0, 1, 0);
 const hidden = new Vector3(0, 0, 0);
 const cameraPos = new Vector3();
 const toCamera = new Vector3();
 /** The local weapon's muzzle, and the line a local effect is drawn along. */
 const muzzle = new Vector3();
 const origin = new Vector3();
+/** A decal's frame, transformed out of owner space into the world. */
+const decalPos = new Vector3();
+const decalN = new Vector3();
+const decalU = new Vector3();
+const decalV = new Vector3();
+const ownerQuat = new Quaternion();
 
 /** Distance the flash sits in front of the muzzle so it does not z-fight it. */
 const FLASH_OFFSET = 0.12;
 /** Impacts are lifted off the surface by this, or they z-fight the wall. */
 const IMPACT_OFFSET = 0.006;
 
-export function useCombatFrame(
-  flashes: RefObject<InstancedMesh | null>,
-  tracers: RefObject<InstancedMesh | null>,
-  impacts: RefObject<InstancedMesh | null>,
-  bursts: RefObject<InstancedMesh | null>,
-  debris: RefObject<InstancedMesh | null>,
-  blood: RefObject<InstancedMesh | null>,
-  dust: RefObject<InstancedMesh | null>,
-  beamCores: RefObject<InstancedMesh | null>,
-  beamGlows: RefObject<InstancedMesh | null>,
-  beamHits: RefObject<InstancedMesh | null>,
-  charge: RefObject<InstancedMesh | null>,
-): void {
+/**
+ * The meshes this hook drives.
+ *
+ * An object rather than fourteen positional parameters. That is not tidiness:
+ * a positional list of same-typed refs is a list where transposing two of them
+ * type-checks and silently draws the dust where the blood goes.
+ */
+export interface CombatMeshes {
+  flashes: RefObject<InstancedMesh | null>;
+  tracers: RefObject<InstancedMesh | null>;
+  impacts: RefObject<InstancedMesh | null>;
+  scorches: RefObject<InstancedMesh | null>;
+  bursts: RefObject<InstancedMesh | null>;
+  debris: RefObject<InstancedMesh | null>;
+  blood: RefObject<InstancedMesh | null>;
+  dust: RefObject<InstancedMesh | null>;
+  smokePuffs: RefObject<InstancedMesh | null>;
+  beamCores: RefObject<InstancedMesh | null>;
+  beamGlows: RefObject<InstancedMesh | null>;
+  beamHits: RefObject<InstancedMesh | null>;
+  beamMuzzles: RefObject<InstancedMesh | null>;
+  arcs: RefObject<InstancedMesh | null>;
+  charge: RefObject<InstancedMesh | null>;
+  wires: RefObject<InstancedMesh | null>;
+  wireDots: RefObject<InstancedMesh | null>;
+  fronts: RefObject<InstancedMesh | null>;
+}
+
+export function useCombatFrame(meshes: CombatMeshes): void {
   useFrame(({ camera }) => {
-    const flashMesh = flashes.current;
-    const tracerMesh = tracers.current;
-    const impactMesh = impacts.current;
-    const burstMesh = bursts.current;
-    const debrisMesh = debris.current;
-    const bloodMesh = blood.current;
-    const dustMesh = dust.current;
-    const beamCoreMesh = beamCores.current;
-    const beamGlowMesh = beamGlows.current;
-    const beamHitMesh = beamHits.current;
-    const chargeMesh = charge.current;
+    const flashMesh = meshes.flashes.current;
+    const tracerMesh = meshes.tracers.current;
+    const impactMesh = meshes.impacts.current;
+    const scorchMesh = meshes.scorches.current;
+    const burstMesh = meshes.bursts.current;
+    const debrisMesh = meshes.debris.current;
+    const bloodMesh = meshes.blood.current;
+    const dustMesh = meshes.dust.current;
+    const smokeMesh = meshes.smokePuffs.current;
+    const beamCoreMesh = meshes.beamCores.current;
+    const beamGlowMesh = meshes.beamGlows.current;
+    const beamHitMesh = meshes.beamHits.current;
+    const beamMuzzleMesh = meshes.beamMuzzles.current;
+    const arcMesh = meshes.arcs.current;
+    const chargeMesh = meshes.charge.current;
+    const wireMesh = meshes.wires.current;
+    const wireDotMesh = meshes.wireDots.current;
+    const frontMesh = meshes.fronts.current;
+
     if (flashMesh === null || tracerMesh === null || impactMesh === null) return;
     if (burstMesh === null || debrisMesh === null || bloodMesh === null || dustMesh === null) return;
     if (beamCoreMesh === null || beamGlowMesh === null || chargeMesh === null) return;
-    if (beamHitMesh === null) return;
+    if (beamHitMesh === null || beamMuzzleMesh === null) return;
+    if (scorchMesh === null || arcMesh === null) return;
+    if (wireMesh === null || wireDotMesh === null || frontMesh === null) return;
+    if (smokeMesh === null) return;
 
     camera.getWorldPosition(cameraPos);
     const local = gameState.local;
@@ -93,9 +124,7 @@ export function useCombatFrame(
       else position.set(f.x + f.dirX * FLASH_OFFSET, f.y + f.dirY * FLASH_OFFSET, f.z + f.dirZ * FLASH_OFFSET);
       // Billboard: the flash always faces the viewer, so it never turns into a
       // zero-width sliver when someone shoots along your view axis.
-      quaternion.setFromRotationMatrix(
-        matrix.lookAt(position, cameraPos, up),
-      );
+      faceCamera(position, cameraPos, quaternion);
       // Ease out, and a random-ish per-flash size so a burst does not pulse in
       // perfect lockstep.
       // `life²`, so it collapses rather than fading evenly — a flash that
@@ -176,33 +205,68 @@ export function useCombatFrame(
     park(tracerMesh, t);
 
     // --- impacts -----------------------------------------------------------
+    //
+    // A decal is drawn in the space of whatever it landed on. `game/decals.ts`
+    // did the geometry at spawn: a tangent basis, half-extents already clipped
+    // to the face, and an owner — 0 for the world, an entity id for a crate.
+    // All that is left here is the transform back out, which for a crate is the
+    // interpolated orientation the renderer already has, and which is the whole
+    // of why a bullet hole no longer hangs in the air after the crate is shoved.
     let p = 0;
+    let sc = 0;
     for (let i = 0; i < effects.impacts.length; i++) {
       const im = effects.impacts[i]!;
-      if (!im.active) continue;
-      position.set(
-        im.x + im.nx * IMPACT_OFFSET,
-        im.y + im.ny * IMPACT_OFFSET,
-        im.z + im.nz * IMPACT_OFFSET,
+      if (!im.active || !im.hasDecal) continue;
+
+      decalPos.set(im.dx, im.dy, im.dz);
+      decalN.set(im.dnx, im.dny, im.dnz);
+      decalU.set(im.dtx, im.dty, im.dtz);
+      if (im.owner !== 0) {
+        const owner = gameState.remotes.get(im.owner);
+        // The crate is gone — culled, out of area of interest, or destroyed.
+        // Retire the mark rather than dropping it back into world space, which
+        // is the hovering bug wearing a different hat.
+        if (owner === undefined) {
+          im.hasDecal = false;
+          continue;
+        }
+        ownerQuat.set(owner.ox, owner.oy, owner.oz, owner.ow);
+        decalPos.applyQuaternion(ownerQuat);
+        decalPos.x += owner.x;
+        decalPos.y += owner.y;
+        decalPos.z += owner.z;
+        decalN.applyQuaternion(ownerQuat);
+        decalU.applyQuaternion(ownerQuat);
+      }
+      decalV.crossVectors(decalN, decalU);
+      decalPos.addScaledVector(decalN, IMPACT_OFFSET);
+
+      // A burn is bigger than a bullet hole, and the CLIP still binds: the
+      // half-extents came back already fitted to the face, so scaling them up
+      // here would put the scorch back over the edge the fit was for. Grow it
+      // by growing what was asked for, not what was granted.
+      const mesh = im.burn ? scorchMesh : impactMesh;
+      const slot = im.burn ? sc : p;
+      if (slot >= mesh.count) continue;
+      // `makeBasis` takes the quad's own axes as columns, so the U and V
+      // half-extents scale independently — which is what a clipped decal needs
+      // and what a uniform `scale` could never express.
+      matrix.makeBasis(
+        decalU.multiplyScalar(im.halfU * 2),
+        decalV.multiplyScalar(im.halfV * 2),
+        decalN,
       );
-      forward.set(im.nx, im.ny, im.nz);
-      quaternion.setFromUnitVectors(unitZ, forward);
-      // The decal does NOT shrink over its life the way the old one did. A
-      // crater is a fixed size; fading it out is correct, shrinking it makes
-      // the wall look like it is healing. Flesh gets a smaller mark, because
-      // the visual weight of "you hit someone" belongs to the hitmarker.
-      const s =
-        feel.view.impactDecalMetres * (im.material === IMPACT_MATERIAL.Flesh ? 0.55 : 1);
-      matrix.compose(position, quaternion, scale.set(s, s, 1));
-      impactMesh.setMatrixAt(p, matrix);
+      matrix.setPosition(decalPos);
+      mesh.setMatrixAt(slot, matrix);
       // Held at full opacity for most of its life, then faded out over the last
       // quarter. A decal that starts fading immediately never reads as damage
       // that happened — it reads as damage that is being undone.
-      writeAlpha(impactMesh, p, Math.min(1, im.life * 4));
-      p++;
-      if (p >= impactMesh.count) break;
+      writeAlpha(mesh, slot, Math.min(1, im.life * 4));
+      if (im.burn) sc++;
+      else p++;
     }
     park(impactMesh, p);
+    park(scorchMesh, sc);
 
     // --- impact bursts -----------------------------------------------------
     // Billboarded and shrinking, the same shape as the muzzle flash: `life²`
@@ -218,7 +282,7 @@ export function useCombatFrame(
       // effect is invisible while its pool insists it is live — which is
       // exactly what the first browser capture showed.
       position.set(bu.x + bu.nx * s * 0.5, bu.y + bu.ny * s * 0.5, bu.z + bu.nz * s * 0.5);
-      quaternion.setFromRotationMatrix(matrix.lookAt(position, cameraPos, up));
+      faceCamera(position, cameraPos, quaternion);
       matrix.compose(position, quaternion, scale.set(s, s, s));
       burstMesh.setMatrixAt(b, matrix);
       writeAlpha(burstMesh, b, bu.life);
@@ -254,7 +318,7 @@ export function useCombatFrame(
         toCamera.subVectors(cameraPos, position);
         cylindricalBillboard(forward, toCamera, quaternion);
       } else {
-        quaternion.setFromRotationMatrix(matrix.lookAt(position, cameraPos, up));
+        faceCamera(position, cameraPos, quaternion);
       }
       // Fades out rather than shrinking: a piece of debris that gets smaller as
       // it flies is a piece of debris receding, which it is not.
@@ -270,10 +334,17 @@ export function useCombatFrame(
     park(bloodMesh, bl);
 
     // --- dust --------------------------------------------------------------
+    // One loop, two meshes — exactly like the debris and the blood above, and
+    // for the same reason: they differ only in the material, and an
+    // `InstancedMesh` has one of those. See `Dust.smoke`.
     let du = 0;
+    let sm = 0;
     for (let i = 0; i < effects.dust.length; i++) {
       const pu = effects.dust[i]!;
       if (!pu.active) continue;
+      const mesh = pu.smoke ? smokeMesh : dustMesh;
+      const slot = pu.smoke ? sm : du;
+      if (slot >= mesh.count) continue;
       // GROWS as it fades, which is the one thing that distinguishes a cloud
       // from a flash. `1 - life` runs 0→1 over its lifetime.
       const age = 1 - pu.life;
@@ -283,17 +354,33 @@ export function useCombatFrame(
       // fixed offset that clears the surface at spawn is buried by the time it
       // has quadrupled.
       position.set(pu.x + pu.nx * s * 0.5, pu.y + pu.ny * s * 0.5, pu.z + pu.nz * s * 0.5);
-      quaternion.setFromRotationMatrix(matrix.lookAt(position, cameraPos, up));
+      faceCamera(position, cameraPos, quaternion);
       matrix.compose(position, quaternion, scale.set(s, s, s));
-      dustMesh.setMatrixAt(du, matrix);
-      // Dust fades on a CURVE, not linearly: it puffs to full almost at once
-      // and then thins out. `life²` against a growing quad is what the eye
+      mesh.setMatrixAt(slot, matrix);
+      // Two curves as well as two materials.
+      //
+      // Impact dust fades on a CURVE, not linearly: it puffs to full almost at
+      // once and then thins out. `life²` against a growing quad is what the eye
       // reads as a cloud dispersing rather than a decal getting bigger.
-      writeAlpha(dustMesh, du, pu.life * pu.life * feel.view.impactDustOpacity);
-      du++;
-      if (du >= dustMesh.count) break;
+      //
+      // Smoke holds. `life²` is a quarter opacity at the halfway point, which
+      // is why a cloud built on this curve was a grey tint you could shoot
+      // straight through; the whole function of a smoke grenade is that you
+      // cannot. It stays at `smokePuffOpacity` until the last `smokeFadeFrac`
+      // of its own life and then goes.
+      writeAlpha(
+        mesh,
+        slot,
+        pu.smoke
+          ? feel.view.smokePuffOpacity *
+              Math.min(1, pu.life / Math.max(0.01, feel.view.smokeFadeFrac))
+          : pu.life * pu.life * feel.view.impactDustOpacity,
+      );
+      if (pu.smoke) sm++;
+      else du++;
     }
     park(dustMesh, du);
+    park(smokeMesh, sm);
 
     // --- discharge beams ---------------------------------------------------
     //
@@ -307,9 +394,63 @@ export function useCombatFrame(
     // plane, so a column anchored there fills the screen with its own first
     // half-metre and hides everything it is doing at the far end.
     let bm = 0;
+    let wi = 0;
+    let wd = 0;
     for (let i = 0; i < effects.beams.length; i++) {
       const be = effects.beams[i]!;
       if (!be.active) continue;
+
+      // The tripwire is the same geometry with a different look — one thin
+      // line, a lamp at the emitter, a dot where it lands. It shares the pool
+      // and the cylindrical billboard and nothing else. See `BEAM_STYLE`.
+      if (be.style === BEAM_STYLE.Tripwire) {
+        if (wi >= wireMesh.count || wd + 1 >= wireDotMesh.count) continue;
+        origin.set(be.x, be.y, be.z);
+        forward.set(be.dirX, be.dirY, be.dirZ);
+        const span = be.distance;
+        if (span <= 0.02) continue;
+
+        // A slow blink, phased on the beam's own age — the same clock the
+        // discharge's contact glow uses, and the same reason: it is identical
+        // on every client with nothing to synchronise. A mine that sat
+        // perfectly still would be a decal; one that breathes is a device.
+        const pulse =
+          1 +
+          feel.view.wirePulse * Math.sin(be.age * feel.view.wirePulseHz * Math.PI * 2);
+
+        position.copy(origin).addScaledVector(forward, span * 0.5);
+        toCamera.subVectors(cameraPos, position);
+        cylindricalBillboard(forward, toCamera, quaternion);
+        matrix.compose(
+          position,
+          quaternion,
+          scale.set(span, feel.view.wireWidthMetres * pulse, 1),
+        );
+        wireMesh.setMatrixAt(wi, matrix);
+        writeAlpha(wireMesh, wi, feel.view.wireOpacity);
+        wi++;
+
+        // The lamp on the mine, then the dot where the wire lands. Both
+        // billboards, because either can be viewed along the wire's own axis —
+        // which is the case a player walking into the trap is in.
+        position.copy(origin);
+        faceCamera(position, cameraPos, quaternion);
+        const lamp = feel.view.wireEmitterMetres * pulse;
+        matrix.compose(position, quaternion, scale.set(lamp, lamp, lamp));
+        wireDotMesh.setMatrixAt(wd, matrix);
+        writeAlpha(wireDotMesh, wd, 1);
+        wd++;
+
+        position.copy(origin).addScaledVector(forward, span);
+        faceCamera(position, cameraPos, quaternion);
+        const dot = feel.view.wireEndMetres * pulse;
+        matrix.compose(position, quaternion, scale.set(dot, dot, dot));
+        wireDotMesh.setMatrixAt(wd, matrix);
+        writeAlpha(wireDotMesh, wd, 0.8);
+        wd++;
+        continue;
+      }
+
       if (bm >= beamCoreMesh.count) break;
 
       let length: number;
@@ -324,7 +465,15 @@ export function useCombatFrame(
       }
       if (length <= 0.01) continue;
 
-      const mid = length * 0.5;
+      // `origin` is the EMITTER — the viewmodel muzzle for your own beam. The
+      // column starts clear of it: a quad that begins inside the gun shows its
+      // own rectangular end welded to the barrel, and the emitter flare is what
+      // covers the gap. Proportional on a short shot for the same reason
+      // `tracerStartMetres` is — against a wall one metre away a fixed standoff
+      // would be most of the beam.
+      const start = Math.min(feel.view.beamStartMetres, length * 0.35);
+      const drawn = length - start;
+      const mid = start + drawn * 0.5;
       position.copy(origin).addScaledVector(forward, mid);
       toCamera.subVectors(cameraPos, position);
       cylindricalBillboard(forward, toCamera, quaternion);
@@ -335,22 +484,53 @@ export function useCombatFrame(
       // curve the muzzle flash and the impact burst use.
       const flareT = Math.max(0, 1 - be.age / Math.max(0.001, feel.view.beamFlareSeconds));
       const flare = 1 + (feel.view.beamFlareMult - 1) * flareT * flareT;
+      // The COLUMN takes much less of that flare than the orbs do — see
+      // `beamFlareWidthMult`. A billboard can be as big as it likes; a quad
+      // spanning a room cannot, because at some width it starts intersecting
+      // the floor and its own silhouette becomes the most visible thing in the
+      // frame.
+      const flareWidth = 1 + (feel.view.beamFlareWidthMult - 1) * flareT * flareT;
+      // And it narrows as the view lines up with it. `toCamera` is still the
+      // vector from the beam's midpoint to the eye, so this is the cosine of
+      // the angle between the beam and the line of sight — 1 looking straight
+      // down it, 0 looking across it. Fourth power, so the collapse happens in
+      // the last few degrees rather than dimming the beam for anyone who is
+      // roughly downrange.
+      const axial = Math.abs(toCamera.dot(forward)) / Math.max(1e-6, toCamera.length());
+      const a2 = axial * axial;
+      const narrow =
+        1 - (1 - feel.view.beamAxialNarrow) * a2 * a2;
 
-      matrix.compose(
-        position,
-        quaternion,
-        scale.set(length, feel.view.beamGlowMetres * flare, 1),
-      );
+      // One quad each, still. A second quad rolled 90° about the beam axis was
+      // tried — the standard "cross billboard" answer to a plate — and it earns
+      // nothing here: seen from the side it is edge-on and invisible, and seen
+      // along the axis it is narrowed by exactly as much as the first one, so
+      // all it ever draws is a second copy of the case `narrow` already
+      // handles. Recorded because it is the obvious fix and it is the wrong one.
+      const glow = feel.view.beamGlowMetres * flareWidth * narrow;
+      const core = feel.view.beamCoreMetres * flareWidth * narrow;
+      matrix.compose(position, quaternion, scale.set(drawn, glow, 1));
       beamGlowMesh.setMatrixAt(bm, matrix);
       writeAlpha(beamGlowMesh, bm, 0.55);
 
-      matrix.compose(
-        position,
-        quaternion,
-        scale.set(length, feel.view.beamCoreMetres * flare, 1),
-      );
+      matrix.compose(position, quaternion, scale.set(drawn, core, 1));
       beamCoreMesh.setMatrixAt(bm, matrix);
       writeAlpha(beamCoreMesh, bm, 1);
+
+      // Where it LEAVES. Billboarded, pulsed on the same clock as the contact
+      // glow but out of phase with it, so the two ends of the beam are visibly
+      // one live thing rather than two decals at the ends of a bar.
+      position.copy(origin);
+      faceCamera(position, cameraPos, quaternion);
+      const emit =
+        feel.view.beamMuzzleMetres *
+        flare *
+        (1 +
+          feel.view.beamMuzzlePulse *
+            Math.sin(be.age * feel.view.beamContactHz * Math.PI * 2 + Math.PI));
+      matrix.compose(position, quaternion, scale.set(emit, emit, emit));
+      beamMuzzleMesh.setMatrixAt(bm, matrix);
+      writeAlpha(beamMuzzleMesh, bm, 1);
 
       // Where it MEETS something. Without this the column reads as stopping
       // rather than as arriving, and where it stops is the one place the
@@ -364,7 +544,7 @@ export function useCombatFrame(
       // to add. A perfectly steady blob at the end of a perfectly steady column
       // is the one part of this weapon that would look like a decal.
       position.copy(origin).addScaledVector(forward, length);
-      quaternion.setFromRotationMatrix(matrix.lookAt(position, cameraPos, up));
+      faceCamera(position, cameraPos, quaternion);
       const pulse =
         1 +
         feel.view.beamContactPulse *
@@ -378,6 +558,86 @@ export function useCombatFrame(
     park(beamCoreMesh, bm);
     park(beamGlowMesh, bm);
     park(beamHitMesh, bm);
+    park(beamMuzzleMesh, bm);
+    park(wireMesh, wi);
+    park(wireDotMesh, wd);
+
+    // --- shockwave fronts ---------------------------------------------------
+    //
+    // A ring that expands from nothing to the blast's REAL radius — the number
+    // off the wire, not one invented here — and thins as it goes. It is the
+    // only part of an explosion that says how big the thing was.
+    //
+    // `life` runs 1 → 0 as the front travels, so the drawn radius is
+    // `(1 - life)`, and the front's SPEED is what sets the decay rate (see
+    // `explosion`). That is what makes a 7.5 m barrel visibly bigger than a
+    // 2.8 m seeker without either being given a duration.
+    let fr = 0;
+    for (let i = 0; i < effects.explosions.length; i++) {
+      const ex = effects.explosions[i]!;
+      if (!ex.active) continue;
+      if (fr >= frontMesh.count) break;
+      const t = 1 - ex.life;
+      const r = ex.radius * t;
+      if (r <= 0.02) continue;
+      position.set(ex.x, ex.y, ex.z);
+      faceCamera(position, cameraPos, quaternion);
+      // The quad is twice the ring's radius, because the texture's annulus sits
+      // at 82% of its own half-width — see `makeRingTexture`.
+      const s = r * 2 / 0.82;
+      matrix.compose(position, quaternion, scale.set(s, s, s));
+      frontMesh.setMatrixAt(fr, matrix);
+      // Fades as it goes, and faster than linearly: a front that was still
+      // fully bright when it reached its radius would read as a bubble
+      // stopping rather than as a wave passing.
+      writeAlpha(frontMesh, fr, feel.view.blastFrontOpacity * ex.life * ex.life);
+      fr++;
+    }
+    park(frontMesh, fr);
+
+    // --- arcs ---------------------------------------------------------------
+    //
+    // A filament, drawn on the same cylindrical billboard as a tracer: it has
+    // its own axis and rolls about it to face the viewer. A full billboard
+    // would swing it off the direction it snapped in, which for something that
+    // lives 90 ms is the difference between "current" and "a flickering dot".
+    let ar = 0;
+    for (let i = 0; i < effects.arcs.length; i++) {
+      const a = effects.arcs[i]!;
+      if (!a.active) continue;
+      if (ar >= arcMesh.count) break;
+      // A local arc is drawn from the viewmodel muzzle for the same reason the
+      // local flash is: the beam it came off is reported from the EYE, and the
+      // eye is behind the near plane.
+      if (a.local) origin.copy(muzzle);
+      else origin.set(a.x, a.y, a.z);
+      origin.x += a.ox;
+      origin.y += a.oy;
+      origin.z += a.oz;
+      forward.set(a.dirX, a.dirY, a.dirZ);
+      // It shortens as it dies rather than only fading — an arc that dims in
+      // place reads as a light, and an arc that retracts reads as a path
+      // closing. `life` is 1 at spawn.
+      const len = a.length * (0.35 + 0.65 * a.life);
+      position.copy(origin).addScaledVector(forward, len * 0.5);
+      toCamera.subVectors(cameraPos, position);
+      cylindricalBillboard(forward, toCamera, quaternion);
+      matrix.compose(position, quaternion, scale.set(len, a.width, 1));
+      arcMesh.setMatrixAt(ar, matrix);
+      writeAlpha(arcMesh, ar, a.life);
+      ar++;
+    }
+    park(arcMesh, ar);
+
+    // NOTE: an explosion's shockwave RING and a smoke cloud's own billboards
+    // used to be drawn here, from two instanced meshes of their own. Both are
+    // gone — see `docs/architecture.md` §28.5. Three meshes added in one pass
+    // refused to rasterise with valid matrices, live per-instance alpha, layer
+    // 0 and `frustumCulled` off, while meshes added the pass before were fine.
+    // Rather than ship an effect that is invisible, the smoke is emitted into
+    // the DUST pool (which has drawn every impact since M2) and the explosion
+    // is its flash, its shrapnel and its column. The ring is worth having and
+    // is worth having when somebody understands why it did not draw.
 
     // --- the amp winding up ------------------------------------------------
     //
@@ -391,12 +651,23 @@ export function useCombatFrame(
       // `chargeOffsetMetres` in front of the eye, which put the ARC-90's charge
       // half a metre BEHIND its own barrel.
       position.copy(muzzle);
-      quaternion.setFromRotationMatrix(matrix.lookAt(position, cameraPos, up));
-      const s = feel.view.chargeMetres * ch.amount * ch.amount;
+      faceCamera(position, cameraPos, quaternion);
+      // Small and very bright, flickering harder as it fills. A big soft blob
+      // scaled by `amount²` was what this used to be, and a big soft blob
+      // getting bigger reads as a lamp being turned up — which is the opposite
+      // of the claim. The intake is what carries the wind-up: the ring below
+      // and the inward filaments in `emitBeamArcs`.
+      const flicker =
+        1 +
+        feel.view.chargeFlicker *
+          ch.amount *
+          Math.sin(ch.age * feel.view.chargeFlickerHz * Math.PI * 2);
+      const s = feel.view.chargeMetres * ch.amount * ch.amount * flicker;
       matrix.compose(position, quaternion, scale.set(s, s, s));
       chargeMesh.setMatrixAt(0, matrix);
       writeAlpha(chargeMesh, 0, Math.min(1, ch.amount * 1.4));
       park(chargeMesh, 1);
+
     } else {
       park(chargeMesh, 0);
     }
@@ -405,9 +676,6 @@ export function useCombatFrame(
   }, 0);
 }
 
-
-
-const unitZ = new Vector3(0, 0, 1);
 
 /** Write one instance's opacity, if this mesh has the attribute. */
 function writeAlpha(mesh: InstancedMesh, index: number, value: number): void {

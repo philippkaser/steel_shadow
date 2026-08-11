@@ -1,0 +1,42 @@
+{
+  "name": "HK-2 SWARM",
+  "role": "SEEKERS · area denial that follows you",
+  "kind": "swarm",
+  "carried": 1,
+  "fuseTicks": 22,
+  "throwSpeed": 25,
+  "throwUpBias": 0.22,
+  "cookable": false,
+  "body": {
+    "radius": 0.09,
+    "gravity": 15,
+    "restitution": 0.2,
+    "friction": 0.4,
+    "dragPerSec": 0.05,
+    "restSpeed": 0.7,
+    "sticky": false
+  },
+  "explosion": {
+    "damage": 34,
+    "lethalRadiusM": 0.9,
+    "radiusM": 2.8,
+    "impulseNs": 90,
+    "trauma": 0.45
+  },
+  "swarm": {
+    "count": 7,
+    "fanSpeed": 9,
+    "lifeTicks": 300,
+    "acquireRadiusM": 7,
+    "chaseSpeed": 9,
+    "turnPerSec": 2.6,
+    "detonateRadiusM": 1.1,
+    "armTicks": 12,
+    "domeRadiusM": 3.4,
+    "stationSpeed": 7,
+    "stationTurnPerSec": 3.2,
+    "stationPatienceTicks": 30
+  },
+  "assets": { "world": "grenade.glb" },
+  "audio": { "bounce": "swarm_bounce", "detonate": "swarm_boom" }
+}

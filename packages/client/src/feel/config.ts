@@ -431,6 +431,35 @@ export interface ViewFeel {
    */
   beamFlareSeconds: number;
   beamFlareMult: number;
+  /**
+   * How much of that flare the COLUMN takes, as its own multiplier.
+   *
+   * Separate from `beamFlareMult`, which is now the orbs' alone, because the
+   * two are at wildly different distances from the eye and one number could
+   * not be right for both: ×3.2 on a 1.35 m sheath is a 4.3 m wide quad 60 cm
+   * from the shooter's face, and what that reads as is not a flare, it is the
+   * frame going amber and a hard-edged wedge where the quad crosses the floor.
+   * The flare belongs at the emitter — which is a billboard, and therefore
+   * cannot intersect anything.
+   */
+  beamFlareWidthMult: number;
+  /**
+   * How narrow the column goes when you are looking straight down it, as a
+   * fraction of its width.
+   *
+   * The one case a cylindrical billboard cannot serve, and the shooter is in it
+   * permanently: their own beam runs from the viewmodel muzzle to the
+   * crosshair, so it is always within a few degrees of the view axis. A quad
+   * seen end-on has no length to spend its gradient over, so its cross-section
+   * falloff compresses into a couple of pixels and the soft column becomes a
+   * hard-edged wedge across the frame — which is exactly what "you can see it
+   * is only a plate" is describing.
+   *
+   * So the width collapses as the view aligns with the axis, and the emitter
+   * flare takes over. That is also what the effect should look like: a beam
+   * pointed at you is a dot, not a curtain.
+   */
+  beamAxialNarrow: number;
   /** How hard the beam's own light drives the muzzle light, 0..1 of a shot. */
   beamLightMult: number;
   /**
@@ -451,6 +480,230 @@ export interface ViewFeel {
   beamContactPulse: number;
   beamContactHz: number;
   /**
+   * How wide the flare AT THE EMITTER is, metres, and how hard it breathes.
+   *
+   * The beam had a glow where it landed and nothing at all where it came from,
+   * which is backwards for the local player: the far end of your own beam is a
+   * point on the crosshair and the near end is the half metre of it you are
+   * actually looking at. It is also what covers the seam — a column drawn as a
+   * quad has a hard rectangular end at the muzzle, and it is unmissable when
+   * you are sighting nearly along it (`render/localMuzzle.ts` makes the same
+   * argument about tracers).
+   */
+  beamMuzzleMetres: number;
+  beamMuzzlePulse: number;
+  /**
+   * How far down the beam the COLUMN starts, metres.
+   *
+   * The column is a quad and a quad has to begin somewhere. Beginning it at the
+   * muzzle means beginning it inside the viewmodel, which is what "the laser is
+   * attached to the muzzle" is describing — you can see the join, and the join
+   * is a rectangle. Starting it clear of the barrel and letting the emitter
+   * flare cover the gap is the same trick `tracerStartMetres` already plays for
+   * exactly the same reason.
+   */
+  beamStartMetres: number;
+  /**
+   * The arcs — the discharge's particles. `docs/architecture.md` §23.
+   *
+   * Rate, life, length and width in honest units: arcs per second from each
+   * end of the beam, seconds each one lives, and metres. The rate is per END,
+   * so a live beam throws twice this many.
+   */
+  beamArcHz: number;
+  beamArcSeconds: number;
+  beamArcMetres: number;
+  beamArcWidthMetres: number;
+
+  // --- what a BURN does differently ------------------------------------------
+  //
+  // A beam does not chip a surface, it cooks it. Material changes an impact's
+  // PROPORTIONS, never its palette (CLAUDE.md), so every one of these is a
+  // multiplier on a number the bullet impact already has.
+  /** The arrival flash is smaller: a beam arrives continuously, it does not crack. */
+  burnBurstMult: number;
+  /** More embers, thrown slower — material boiling off rather than shattering. */
+  burnDebrisMult: number;
+  burnDebrisSpeedMult: number;
+  /** Smoke instead of dust: bigger, and it hangs around. */
+  burnSmokeMult: number;
+  burnSmokeSecondsMult: number;
+  /** How much bigger the scorch mark is than a bullet chip. */
+  burnDecalMult: number;
+
+  // --- explosions ------------------------------------------------------------
+  //
+  // An explosion is a large impact with a shockwave on it — the shrapnel, the
+  // flash and the smoke come out of the pools a rifle round already uses. What
+  // is new is the FRONT, and its numbers are expressed PER METRE of blast
+  // radius so a 2.8 m seeker and a 7.5 m barrel are the same effect at two
+  // sizes rather than two effects that happen to look similar.
+  /**
+   * Metres per second the shockwave ring travels.
+   *
+   * A SPEED, not a duration, and that is what makes a barrel visibly bigger
+   * than a seeker for free: the front takes as long as the radius divided by
+   * this, so a wider blast takes longer to arrive without anyone writing that
+   * down twice.
+   */
+  /**
+   * Trauma an explosion adds AT ITS CENTRE, and how far past its own radius it
+   * is still felt.
+   *
+   * `blastShakeReach` above 1 on purpose: the damage stops at the radius and
+   * the noise does not. A grenade that goes off six metres away should be felt
+   * and should not hurt, which is exactly the cue that teaches the radius.
+   */
+  blastTrauma: number;
+  blastShakeReach: number;
+  blastFrontSpeed: number;
+  /** How wide the ring's own band is, as a fraction of the current radius. */
+  blastFrontWidth: number;
+  /** Peak opacity of the front. */
+  blastFrontOpacity: number;
+  /** Fireball width as a multiple of the blast radius. */
+  blastFlashPerMetre: number;
+  /**
+   * The white-hot CORE of the flash, as a fraction of the fireball.
+   *
+   * Two quads, not one, for the reason the muzzle flash is a three-stop ramp
+   * (art-direction §4): a single-value flash reads as a lamp switching on. A
+   * small hard core inside a wide soft fireball reads as something detonating,
+   * and it costs one instance out of a pool that is already there.
+   */
+  blastCoreFrac: number;
+  /** Seconds the core lasts, as a fraction of the fireball's own life. */
+  blastCoreSecondsFrac: number;
+  /** Shrapnel per metre of radius, and how fast and how long it flies. */
+  blastDebrisPerMetre: number;
+  blastDebrisSpeed: number;
+  blastDebrisSeconds: number;
+  /**
+   * SPARKS, on top of the shrapnel: more of them, faster, gone sooner.
+   *
+   * The same pool and a different population. Shrapnel is what the blast threw;
+   * sparks are the blast itself coming apart, and the difference between the
+   * two is entirely speed and lifetime. One population reads as gravel.
+   */
+  blastSparkPerMetre: number;
+  blastSparkSpeed: number;
+  blastSparkSeconds: number;
+  /** The column left behind: size per metre of radius, and how long it hangs. */
+  blastSmokePerMetre: number;
+  blastSmokeSeconds: number;
+  /**
+   * How many puffs the column is made of, and how far up it reaches.
+   *
+   * One puff is a disc. A blast leaves a COLUMN — the fireball's own smoke
+   * rising off it — and the cheapest honest version of that is a handful of
+   * puffs stacked up the vertical, each one bigger, slower and later than the
+   * one below. Still the dust pool, still no new mesh.
+   */
+  blastSmokePuffs: number;
+  blastSmokeRisePerMetre: number;
+
+  // --- smoke -----------------------------------------------------------------
+  /** Seconds a smoke cloud lasts. */
+  smokeSeconds: number;
+  /**
+   * Puffs a cloud emits per second, and how long each one lives.
+   *
+   * A RATE and a LIFETIME rather than a fixed count, because a cloud is drawn
+   * out of the dust pool now (see `MAX_DUST`) and dust is an emitter. Density
+   * is the product of the two, which also means a cloud thickens as it fills
+   * and thins as it dies without either phase being written down.
+   */
+  smokePuffHz: number;
+  smokePuffSeconds: number;
+  /** Seconds the cloud takes to reach full size. */
+  smokeGrowSeconds: number;
+  /** How big each puff is, as a fraction of the cloud radius. */
+  smokePuffFrac: number;
+  /** Metres per second the cloud drifts upward. Smoke rises; a sphere does not. */
+  smokeRiseMps: number;
+  /**
+   * Peak opacity of a smoke puff, and the last fraction of its life spent
+   * fading.
+   *
+   * A smoke grenade's entire function is that you cannot see through it, and
+   * it shared the impact dust's `life²` curve — a quarter opacity at the
+   * halfway point — so the cloud was a grey tint over a room everybody could
+   * still shoot across. It holds at `smokePuffOpacity` and fades over the last
+   * `smokeFadeFrac` of each puff's life. See `Dust.smoke`.
+   */
+  smokePuffOpacity: number;
+  smokeFadeFrac: number;
+
+  // --- the mine's tripwire ---------------------------------------------------
+  //
+  // Its own numbers, and its own two meshes, because it is NOT the ARC-90's
+  // beam. Reusing the discharge pool put a 1.35 m amber column across the room
+  // out of a 16 cm canister — the same object that kills six people through a
+  // wall, drawn by a trap. A tripwire is a thin bright line you have to be
+  // looking for, and the whole of its job is to be *nearly* missable.
+  //
+  // The hue is `ACCENT.bloodFresh`. It is not a sixth colour — see the note in
+  // `Combat.tsx` — but it is a REUSE of the blood stop, which is a call worth
+  // knowing about.
+  /** How thick the wire is drawn, metres. Not `mine.beamRadiusM`: that number
+   *  is how thick the wire IS, in the sim, and a trap you can see the exact
+   *  hitbox of is a trap with no tension in it. */
+  wireWidthMetres: number;
+  wireOpacity: number;
+  /** The lamp on the mine itself, and the dot where the wire lands. */
+  wireEmitterMetres: number;
+  wireEndMetres: number;
+  /** The emitter's blink: depth of the pulse and how fast it runs. */
+  wirePulse: number;
+  wirePulseHz: number;
+
+  // --- swarm seekers ---------------------------------------------------------
+  //
+  // A seeker is 15 cm across at 9 m/s against a 320×180 internal target, which
+  // is between one and two pixels. The TRAIL is what makes it a thing you can
+  // track, and the dome it draws in the air is what makes the weapon readable
+  // at all — six invisible dots is not a cordon, it is a surprise.
+  /** Motor sparks per second per seeker. A clock, with the remainder carried. */
+  seekerTrailHz: number;
+  seekerTrailSeconds: number;
+  seekerTrailSize: number;
+  /** How fast the sparks are thrown BACKWARD, m/s, relative to the seeker. */
+  seekerTrailSpeed: number;
+  /** Exhaust puffs per second, and how long each hangs. Thinner than the
+   *  sparks on purpose: a seeker leaves a wisp, not a smoke screen. */
+  seekerPuffHz: number;
+  seekerPuffSeconds: number;
+  seekerPuffSize: number;
+  /**
+   * How much harder a HUNTING seeker burns — rate, speed and size together.
+   *
+   * A seeker holding the dome and a seeker that has decided about you are the
+   * same 15 cm sphere, and only the second one is a reason to move. Everything
+   * about the trail scales by one number so the difference reads at a glance
+   * rather than needing to be looked for. `THROWABLE_STATE.Hunting`.
+   */
+  seekerHuntBurn: number;
+  /** Metres across the lamp on a device. The one thing that says it is live. */
+  deviceLampMetres: number;
+  /**
+   * Blinks per second at the START of a fuse and at its END.
+   *
+   * A fixed blink says "this is a device"; an ACCELERATING one says how long
+   * you have, which is the only thing anybody wants to know about a live
+   * grenade. Interpolated on the client's own estimate of the device's age —
+   * see `deviceAge` in `useGameFrame` for what that estimate is worth.
+   */
+  deviceBlinkStartHz: number;
+  deviceBlinkEndHz: number;
+  /** Tumble rate in flight, turns per second, for a thrown body. */
+  deviceTumbleHz: number;
+  /** Rate a mine spins about its own normal while it arms. */
+  mineDeployHz: number;
+  /** Puffs a second a spent smoke canister vents from its own vents. */
+  ventPuffHz: number;
+  ventPuffSize: number;
+  ventPuffSeconds: number;
+  /**
    * Metres across the charge orb gets at full charge.
    *
    * Where it SITS is not a slider: it is the muzzle, derived from the weapon's
@@ -459,6 +712,27 @@ export interface ViewFeel {
    * the ARC-90's amp half a metre behind its own barrel.
    */
   chargeMetres: number;
+  /**
+   * The wind-up, as three things rather than one growing blob.
+   *
+   * One quad scaled by `amount²` was what the charge was, and it reads as a
+   * light being turned up — which is the opposite of the intended claim. What
+   * an amp filling looks like is energy arriving from somewhere: a ring
+   * CLOSING IN (`chargeRingMetres`, its radius at zero charge, contracting to
+   * nothing at full), filaments running inward at a rate that climbs with the
+   * charge (`chargeArcPeak`, arcs per second at full), and a core that is small
+   * and very bright rather than large and soft.
+   *
+   * `chargeSpinHz` turns the ring. A ring that only shrinks reads as a decal
+   * being scaled; one that also rotates reads as a mechanism.
+   */
+  chargeRingMetres: number;
+  chargeRingWidth: number;
+  chargeSpinHz: number;
+  chargeArcPeak: number;
+  /** How hard the orb flickers, and how fast, at full charge. */
+  chargeFlicker: number;
+  chargeFlickerHz: number;
   /**
    * How much the charge pulls the FOV IN, degrees, at full charge.
    *
@@ -773,15 +1047,121 @@ function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
     // Four times a tracer. A tracer is a round in flight and wants to be
     // legible; this is a column of plasma and wants to be the widest thing in
     // the frame apart from the room.
-    beamCoreMetres: 0.5,
+    beamCoreMetres: 0.62,
     beamGlowMetres: 1.35,
     beamFlareSeconds: 0.13,
     beamFlareMult: 3.2,
+    beamFlareWidthMult: 1.5,
+    beamAxialNarrow: 0.45,
     beamLightMult: 0.55,
-    beamContactMetres: 1.1,
+    beamContactMetres: 1.5,
     beamContactPulse: 0.22,
     beamContactHz: 11,
-    chargeMetres: 0.42,
+    beamMuzzleMetres: 0.62,
+    beamMuzzlePulse: 0.3,
+    beamStartMetres: 0.22,
+    beamArcHz: 34,
+    beamArcSeconds: 0.09,
+    beamArcMetres: 0.6,
+    beamArcWidthMetres: 0.075,
+    burnBurstMult: 0.55,
+    burnDebrisMult: 1.6,
+    burnDebrisSpeedMult: 0.5,
+    burnSmokeMult: 1.7,
+    burnSmokeSecondsMult: 1.6,
+    burnDecalMult: 1.9,
+
+    blastTrauma: 1.1,
+    blastShakeReach: 2.2,
+    // 24 m/s, so a 6.5 m frag's front takes 0.27 s to arrive and a 7.5 m
+    // barrel's 0.31 s. At the 34 it started at, the whole travel was 0.19 s —
+    // which is eleven frames at 60 fps and reads as a flash rather than as a
+    // wave, and the wave is the only part that says how big the thing was.
+    blastFrontSpeed: 24,
+    blastFrontWidth: 0.42,
+    blastFrontOpacity: 0.8,
+    blastFlashPerMetre: 1.6,
+    blastCoreFrac: 0.42,
+    blastCoreSecondsFrac: 0.45,
+    blastDebrisPerMetre: 9,
+    blastDebrisSpeed: 19,
+    blastDebrisSeconds: 1,
+    blastSparkPerMetre: 16,
+    blastSparkSpeed: 42,
+    blastSparkSeconds: 0.34,
+    blastSmokePerMetre: 1.5,
+    blastSmokeSeconds: 3.2,
+    blastSmokePuffs: 5,
+    blastSmokeRisePerMetre: 0.55,
+
+    // 18 cm, and it is a RESOLUTION number rather than a taste one. MEASURED in
+    // a browser at the range station, counting the wire's own pixels in the
+    // frame: 3.5 cm gave 64, 9 cm gave 64, 15 cm gave 2192 and 24 cm gave 2432.
+    // That is not a curve, it is a THRESHOLD — below about 12 cm the wire is
+    // sub-pixel against the internal target for its whole length and renders as
+    // nothing at all, with the emitter lamp the only tell that a mine is there.
+    // §27.3 found the same cliff on the ARC-90 at 0.38 m and drew the same
+    // conclusion: narrower is not subtler, it is absent. 18 is above the
+    // threshold with margin and still thin enough to read as a wire rather than
+    // as the beam it is deliberately not.
+    wireWidthMetres: 0.18,
+    wireOpacity: 1,
+    wireEmitterMetres: 0.2,
+    wireEndMetres: 0.13,
+    wirePulse: 0.35,
+    wirePulseHz: 1.6,
+
+    seekerTrailHz: 42,
+    seekerTrailSeconds: 0.3,
+    seekerTrailSize: 0.055,
+    seekerTrailSpeed: 2.2,
+    // Thin, and MEASURED against what it does to the frame rather than chosen.
+    // At 9 Hz × 0.9 s × 0.22 m across seven seekers the exhaust closed up into
+    // a solid bowl — it drew the dome, which is the point, but it drew it as a
+    // smoke SCREEN, and blocking sight is the VL-9's job and not this weapon's.
+    // Six puffs a second at 13 cm still traces the shell and leaves it as a
+    // thing you can see through and decide about.
+    seekerPuffHz: 6,
+    seekerPuffSeconds: 0.55,
+    seekerPuffSize: 0.13,
+    seekerHuntBurn: 2.4,
+
+    deviceLampMetres: 0.055,
+    deviceBlinkStartHz: 1.6,
+    deviceBlinkEndHz: 11,
+    deviceTumbleHz: 2.2,
+    mineDeployHz: 1.4,
+    ventPuffHz: 14,
+    ventPuffSize: 0.35,
+    ventPuffSeconds: 1.1,
+
+    smokeSeconds: 16,
+    // 32 Hz × 3.4 s is ~109 puffs alive, plus ~15 from the canister venting,
+    // against a `MAX_DUST` of 220 that impacts also draw from.
+    //
+    // This number is a TRADE and it has only been judged under a software
+    // rasteriser, so it is flagged rather than settled. The first opaque pass
+    // was 40 Hz, which put ~150 in the pool and left one grenade owning most of
+    // it; 26 Hz with bigger puffs freed the pool and went visibly thinner,
+    // because a wider puff of the same soft falloff covers more area at lower
+    // density. Every one of these is a large alpha-blended billboard, so this
+    // is the one effect in the game where OVERDRAW is the cost that matters
+    // rather than instance count — and nobody has measured it on a real GPU at
+    // 1440p yet. Check the perf HUD before raising it.
+    smokePuffHz: 32,
+    smokePuffSeconds: 3.4,
+    smokeGrowSeconds: 0.8,
+    smokePuffFrac: 0.72,
+    smokeRiseMps: 0.12,
+    smokePuffOpacity: 0.92,
+    smokeFadeFrac: 0.35,
+    chargeMetres: 0.3,
+    chargeRingMetres: 1.1,
+    chargeRingWidth: 0.55,
+    chargeSpinHz: 0.7,
+    chargeArcPeak: 30,
+    chargeFlicker: 0.28,
+    chargeFlickerHz: 17,
     chargeFovDeg: 7,
     chargeTrauma: 0.28,
     // The decal outlives the event by an order of magnitude, which is the

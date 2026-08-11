@@ -24,7 +24,22 @@ import {
   HIT_FLAG,
   HITZONE,
   Health,
+  BARREL_HEALTH,
+  EXPLOSION_KIND,
+  IMPACT_FLAG,
   IMPACT_MATERIAL,
+  MAX_THROWABLE_SLOTS,
+  PROP_KIND,
+  PropKind,
+  THROWABLE_SLOTS,
+  Throwable,
+  ThrowableKind,
+  ThrowableTag,
+  aimDirection,
+  createDir3,
+  throwableById,
+  makeExplosionSpec,
+  writeExplosion,
   M1_DRONE,
   M1_WEAPON,
   MAX_PLAYERS,
@@ -118,6 +133,7 @@ import {
   rewindMsFor,
   type CombatTarget,
 } from "./combat/resolve.ts";
+import { Throwables, type BlastTarget, type ThrowableHost } from "./throwables.ts";
 import { ClientConn, StepKind } from "./net/client.ts";
 import type { PhysicsWorld } from "./physics.ts";
 import { buildAndSendSnapshots } from "./net/snapshot.ts";
@@ -196,6 +212,21 @@ const resolution = createShotResolution();
  * allocated for.
  */
 const piercedScratch = new Set<number>();
+
+/** Reused aim vector for a throw. Nothing in the tick path allocates. */
+const throwDir = createDir3();
+
+/**
+ * What a barrel does when it runs out of health.
+ *
+ * An `ExplosionSpec` rather than a throwable config, and that is the whole
+ * point of `ExplosionSpec` being a shared type: a barrel is not something you
+ * throw, it explodes exactly like something you do, and the code that decides
+ * who it hurts must not be able to tell the difference. Roughly a frag with a
+ * wider reach and less punch at the centre — a barrel is a hazard you push
+ * people towards, not a kill you land.
+ */
+const BARREL_EXPLOSION = makeExplosionSpec(95, 2.6, 7.5, 220, 1);
 
 /** A shot waiting to be resolved once every entity has finished moving. */
 interface PendingShot {
@@ -303,6 +334,17 @@ export class Room {
   shotsResolved = 0;
   hitsRegistered = 0;
 
+  /**
+   * Thrown devices. See `throwables.ts` — the room is its host, and the
+   * interface between them is deliberately narrow enough that the whole of the
+   * grenade logic is testable without a `Room` at all.
+   */
+  readonly throwables = new Throwables(this.throwableHost());
+  /** Rebuilt each tick, in a stable order. Scratch for the blast queries. */
+  private readonly blastScratch: BlastTarget[] = [];
+  /** Live device ids, for the snapshot loop. */
+  readonly throwableEids: number[] = [];
+
   /** Ticks the sim will still run while frozen. See `DevCmd.Step`. */
   private stepBudget = 0;
   /**
@@ -358,6 +400,15 @@ export class Room {
       addComponent(this.world, NetworkId, eid);
       addComponent(this.world, Replicated, eid);
       addComponent(this.world, PropTag, eid);
+      addComponent(this.world, PropKind, eid);
+      addComponent(this.world, Health, eid);
+      // Every fourth crate is a barrel. A ratio rather than a map-authored
+      // placement because the greybox has no art to distinguish them yet and
+      // the point right now is that the CHAIN works; a real map places them.
+      const barrel = i % 4 === 3;
+      PropKind.kind[eid] = barrel ? PROP_KIND.ExplosiveBarrel : PROP_KIND.Crate;
+      Health.current[eid] = barrel ? BARREL_HEALTH : 0;
+      Health.max[eid] = Health.current[eid]!;
 
       // Stacked in loose columns near the middle, so they start settling on
       // each other rather than in a flat carpet.
@@ -383,6 +434,271 @@ export class Room {
 
       this.physics.addProp(eid, x, y, z, PROP_HALF);
       this.propEids.push(eid);
+    }
+  }
+
+
+  // --- throwables -----------------------------------------------------------
+
+  /**
+   * The narrow face the throwable system sees.
+   *
+   * Built once, in a method rather than inline, so the dependency runs one way:
+   * `throwables.ts` knows about this interface and nothing about `Room`, which
+   * is what lets a test drive four grenade kinds with a handful of plain
+   * objects instead of a Rapier world.
+   */
+  private throwableHost(): ThrowableHost {
+    // eslint-disable-next-line @typescript-eslint/no-this-alias
+    const room = this;
+    return {
+      get world() {
+        return room.world;
+      },
+      get collision() {
+        return room.shotCollision;
+      },
+      get propEids() {
+        return room.propEids;
+      },
+      blastTargets(out: BlastTarget[]): void {
+        room.collectBlastTargets(out);
+      },
+      damage(eid: number, amount: number, attackerEid: number): void {
+        room.applyBlastDamage(eid, amount, attackerEid);
+      },
+      impulse(
+        eid: number,
+        ix: number,
+        iy: number,
+        iz: number,
+        px: number,
+        py: number,
+        pz: number,
+      ): void {
+        room.physics?.applyImpulseAtPoint(eid, ix, iy, iz, px, py, pz);
+      },
+      broadcastExplosion(
+        x: number,
+        y: number,
+        z: number,
+        radiusM: number,
+        kind: number,
+      ): void {
+        room.broadcastExplosion(x, y, z, radiusM, kind);
+      },
+    };
+  }
+
+  /**
+   * Everything a blast can reach, at the CENTRE of its body.
+   *
+   * Centre rather than the entity origin, which is at the feet: a grenade at
+   * head height two metres away is two metres away, and measuring to the soles
+   * of someone's boots is how a blast that lands on a balcony rail decides it
+   * missed the man leaning on it.
+   */
+  private collectBlastTargets(out: BlastTarget[]): void {
+    out.length = 0;
+    for (const client of this.clients.values()) {
+      if (!client.authed || client.eid === 0) continue;
+      out.push({
+        eid: client.eid,
+        x: Position.x[client.eid]!,
+        y: Position.y[client.eid]! + MOVE.hullHeight * 0.5,
+        z: Position.z[client.eid]!,
+        alive: Health.current[client.eid]! > 0 && !this.isInvulnerable(client.eid),
+      });
+    }
+    for (let i = 0; i < this.droneEids.length; i++) {
+      const eid = this.droneEids[i]!;
+      out.push({
+        eid,
+        x: Position.x[eid]!,
+        y: Position.y[eid]!,
+        z: Position.z[eid]!,
+        alive: Health.current[eid]! > 0,
+      });
+    }
+    for (let i = 0; i < this.targets_.length; i++) {
+      const eid = this.targets_[i]!.eid;
+      out.push({
+        eid,
+        x: Position.x[eid]!,
+        y: Position.y[eid]! + MOVE.hullHeight * 0.5,
+        z: Position.z[eid]!,
+        alive: Health.current[eid]! > 0,
+      });
+    }
+  }
+
+  /**
+   * Blast damage, routed through the same death and feedback path a bullet is.
+   *
+   * A blast that killed without a `KILL` event and without telling the victim
+   * they were hit would be a death with no cause, which is the worst kind. The
+   * one thing it deliberately does NOT send is `HIT_CONFIRM` per target: a
+   * grenade that hitmarkered six times would be a wallhack with a delay.
+   */
+  private applyBlastDamage(eid: number, amount: number, attackerEid: number): void {
+    if (this.isInvulnerable(eid)) return;
+    const outcome = applyDamage(eid, amount, this.world.tick);
+    if (outcome.applied === 0) return;
+    this.hitsRegistered++;
+
+    if (hasComponent(this.world, DroneTag, eid)) {
+      staggerDrone(eid, 0, 1, 0, outcome.applied);
+    }
+    // A barrel that has just run out of health is the next explosion. Recursion
+    // is bounded by the health going to zero: a dead barrel is skipped by
+    // `applyBlast`, so a pair of barrels cannot set each other off forever.
+    if (
+      hasComponent(this.world, PropKind, eid) &&
+      PropKind.kind[eid] === PROP_KIND.ExplosiveBarrel &&
+      Health.current[eid] === 0
+    ) {
+      this.throwables.applyBlast(
+        BARREL_EXPLOSION,
+        Position.x[eid]!,
+        Position.y[eid]!,
+        Position.z[eid]!,
+        attackerEid,
+      );
+      this.broadcastExplosion(
+        Position.x[eid]!,
+        Position.y[eid]!,
+        Position.z[eid]!,
+        BARREL_EXPLOSION.radiusM,
+        EXPLOSION_KIND.Blast,
+      );
+      return;
+    }
+
+    const victimConn = this.connOf(eid);
+    if (victimConn !== null) {
+      sendDamageTaken(
+        victimConn,
+        attackerEid,
+        outcome.applied,
+        Position.x[attackerEid] ?? Position.x[eid]!,
+        Position.z[attackerEid] ?? Position.z[eid]!,
+        Position.x[eid]!,
+        Position.z[eid]!,
+      );
+    }
+    this.syncDeathState(eid, this.world.tick);
+  }
+
+  private broadcastExplosion(
+    x: number,
+    y: number,
+    z: number,
+    radiusM: number,
+    kind: number,
+  ): void {
+    for (const c of this.clients.values()) {
+      if (!c.authed) continue;
+      const w = c.events.begin();
+      writeExplosion(w, { x, y, z, radiusM, kind });
+      c.events.commit(EventId.EXPLOSION);
+    }
+  }
+
+  /**
+   * The belt, once per tick per player: the cook, the cycle, and the throw.
+   *
+   * Both buttons are EDGES, latched against the previous tick's bits, for the
+   * reason `Slot1`/`Slot2` are: a level sampled once per tick cycles the whole
+   * belt in four ticks while the key is held, and throws the entire inventory
+   * in as long again.
+   */
+  private stepThrowables(client: ClientConn, buttons: number, tick: number): void {
+    const prev = client.lastThrowButtons;
+    client.lastThrowButtons = buttons;
+    const cycleEdge = (buttons & (1 << BUTTON.ThrowCycle)) !== 0 &&
+      (prev & (1 << BUTTON.ThrowCycle)) === 0;
+    const throwDown = (buttons & (1 << BUTTON.Throw)) !== 0;
+    const throwWasDown = (prev & (1 << BUTTON.Throw)) !== 0;
+
+    if (cycleEdge && client.cookTicks === 0) {
+      // Skips empty slots. A cycle that stopped on a slot you have none of is a
+      // cycle you have to press again for no reason.
+      for (let i = 1; i <= MAX_THROWABLE_SLOTS; i++) {
+        const next = (client.throwSelected + i) % MAX_THROWABLE_SLOTS;
+        if ((client.throwCounts[next] ?? 0) > 0) {
+          client.throwSelected = next;
+          break;
+        }
+      }
+    }
+
+    const cfg = THROWABLE_SLOTS[client.throwSelected];
+    if (cfg === undefined) return;
+    const dead = Health.current[client.eid]! === 0;
+
+    // Cooking. Holding the button runs the fuse down IN THE HAND, and it goes
+    // off there if you hold it too long — which is the entire risk half of the
+    // risk/reward. Only the frag cooks; see `ThrowableConfig.cookable`.
+    if (cfg.cookable && throwDown && !dead && (client.throwCounts[client.throwSelected] ?? 0) > 0) {
+      if (client.cookTicks === 0) client.cookTicks = cfg.fuseTicks;
+      else client.cookTicks--;
+      if (client.cookTicks === 0) {
+        // Cooked to zero in the hand. It goes off on the player, at their own
+        // chest, and it is not a special case — it is the same blast with an
+        // origin they will not enjoy.
+        this.consumeThrowable(client);
+        const ex = Position.x[client.eid]!;
+        const ey = Position.y[client.eid]! + MOVE.hullHeight * 0.5;
+        const ez = Position.z[client.eid]!;
+        this.throwables.applyBlast(cfg.explosion, ex, ey, ez, client.eid);
+        this.broadcastExplosion(ex, ey, ez, cfg.explosion.radiusM, EXPLOSION_KIND.Blast);
+      }
+      return;
+    }
+
+    // The throw is on the RELEASE for a cookable grenade and on the press for
+    // everything else. That is not a nicety: cooking is holding, so the release
+    // is the only edge left to throw on, and a mine that needed a release would
+    // be a mine you could not place while moving.
+    const release = cfg.cookable ? throwWasDown && !throwDown : throwDown && !throwWasDown;
+    if (!release || dead) return;
+    if ((client.throwCounts[client.throwSelected] ?? 0) <= 0) return;
+
+    const fuseLeft = cfg.cookable && client.cookTicks > 0 ? client.cookTicks : cfg.fuseTicks;
+    client.cookTicks = 0;
+    this.consumeThrowable(client);
+
+    aimDirection(Rotation.yaw[client.eid]!, Rotation.pitch[client.eid]!, throwDir);
+    const eye = eyeHeight(MoveState.flags[client.eid]!);
+    // Released half a metre in front of the eye, or the thing spawns inside the
+    // thrower's own hull and the first thing it does is bounce off them.
+    this.throwables.spawn(
+      cfg,
+      client.eid,
+      Position.x[client.eid]! + throwDir.x * 0.5,
+      Position.y[client.eid]! + eye + throwDir.y * 0.5,
+      Position.z[client.eid]! + throwDir.z * 0.5,
+      throwDir.x,
+      throwDir.y,
+      throwDir.z,
+      tick,
+      fuseLeft,
+    );
+  }
+
+  private consumeThrowable(client: ClientConn): void {
+    const slot = client.throwSelected;
+    client.throwCounts[slot] = Math.max(0, (client.throwCounts[slot] ?? 0) - 1);
+    // Move off an empty slot, so the next press throws something rather than
+    // nothing. Falls back to staying put when the belt is empty.
+    if (client.throwCounts[slot] === 0) {
+      for (let i = 1; i <= MAX_THROWABLE_SLOTS; i++) {
+        const next = (slot + i) % MAX_THROWABLE_SLOTS;
+        if ((client.throwCounts[next] ?? 0) > 0) {
+          client.throwSelected = next;
+          break;
+        }
+      }
     }
   }
 
@@ -683,6 +999,10 @@ export class Room {
     // Crates come back too, at the new map's `propOrigin` — otherwise switching
     // to the dev room to poke at the physics arrives at an empty crate bay.
     if (this.propTarget > 0) this.spawnProps(this.propTarget);
+    // Nothing in flight survives a map change. A grenade whose fuse ran out in
+    // a room that no longer exists would explode at coordinates in the new one.
+    this.throwables.clear();
+    this.throwableEids.length = 0;
 
     for (const client of this.clients.values()) {
       if (!client.authed) continue;
@@ -722,7 +1042,14 @@ export class Room {
     this.teleportClient(eid, spawn.x, spawn.y, spawn.z, spawn.yaw);
     Health.current[eid] = Health.max[eid]!;
     const conn = this.connOf(eid);
-    if (conn !== null) this.equipLoadoutFor(conn);
+    if (conn !== null) {
+      this.equipLoadoutFor(conn);
+      // The belt comes back with the loadout. M3 deletes both — an extraction
+      // shooter takes your kit — but while M1's respawn exists, a player who
+      // came back with no grenades would have to die to get them and then not
+      // get them either.
+      conn.resetThrowables();
+    }
     this.syncDeathState(eid, this.world.tick);
   }
 
@@ -904,6 +1231,9 @@ export class Room {
     // `equipLoadoutFor` writes through it.
     conn.eid = eid;
     this.equipLoadoutFor(conn);
+    // And the belt, which is issued exactly like the loadout: at insertion and
+    // on respawn, from `THROWABLE_SLOTS`. M4's stash replaces both.
+    conn.resetThrowables();
 
     conn.name = name;
     conn.team = Team.id[eid]!;
@@ -946,6 +1276,15 @@ export class Room {
   }
 
   archetypeOf(eid: number): number {
+    if (hasComponent(this.world, ThrowableTag, eid)) {
+      // A seeker is a throwable that steers. Separated on the wire only because
+      // the client draws them differently — nothing else about them differs.
+      return Throwable.kind[eid] === ThrowableKind.Swarm &&
+        Throwable.expiryTick[eid] !== 0 &&
+        Throwable.fuseTick[eid] === 0
+        ? ARCHETYPE.Seeker
+        : ARCHETYPE.Throwable;
+    }
     if (hasComponent(this.world, PropTag, eid)) return ARCHETYPE.Prop;
     if (hasComponent(this.world, DroneTag, eid)) return ARCHETYPE.Drone;
     if (hasComponent(this.world, TargetTag, eid)) return ARCHETYPE.Target;
@@ -1085,6 +1424,12 @@ export class Room {
         // And the armoury, for the same reason: walking up to a rack and
         // pressing F in the same tick should work.
         this.serveWeaponRack(client, scratchChar, scratchLoadout, scratchCmd.buttons);
+        // The belt. Inside the command loop, because a throw is an edge on a
+        // COMMAND and a client draining a backlog of three has three chances to
+        // have pressed the button.
+        if (client.stepKind === StepKind.Apply) {
+          this.stepThrowables(client, scratchCmd.buttons, tick);
+        }
       }
 
       applyLoadoutFlags(scratchChar, scratchLoadout, tick);
@@ -1108,6 +1453,11 @@ export class Room {
       this.stepTargets(tick);
       this.stepDrones(tick);
       this.stepPickupsRoom(tick);
+      // AFTER the players and the drones have moved, so a seeker chases where
+      // its target IS rather than where it was, and a mine's beam is tested
+      // against this tick's positions. Same ordering rule as `recordHistory`.
+      this.throwables.step(tick);
+      this.throwables.eids(this.throwableEids);
     }
     if (this.stepBudget > 0) this.stepBudget--;
 
@@ -1362,7 +1712,7 @@ export class Room {
         resolution.iz,
       );
     }
-    if (p.impactsVisible) this.broadcastImpact(resolution, shooter);
+    if (p.impactsVisible) this.broadcastImpact(resolution, shooter, Room.impactFlagsFor(p.cfg));
   }
 
   /** A sample that reached a body. Reads the current `resolution`. */
@@ -1374,7 +1724,7 @@ export class Room {
       // Still report the impact, so the shooter sees the round land — a god
       // player who looks bulletproof AND invisible to hit feedback makes the
       // range useless for checking that hits register at all.
-      if (p.impactsVisible) this.broadcastImpact(resolution, shooter);
+      if (p.impactsVisible) this.broadcastImpact(resolution, shooter, Room.impactFlagsFor(p.cfg));
       return;
     }
     const outcome = applyDamage(victimEid, damage, tick);
@@ -1391,7 +1741,7 @@ export class Room {
     if (shooter !== null) {
       sendHitConfirm(shooter, resolution, outcome, isAi);
     }
-    if (p.impactsVisible) this.broadcastImpact(resolution, shooter);
+    if (p.impactsVisible) this.broadcastImpact(resolution, shooter, Room.impactFlagsFor(p.cfg));
 
     const victimConn = this.connOf(victimEid);
     if (victimConn !== null) {
@@ -1558,7 +1908,11 @@ export class Room {
    * cannot predict is whether it hit a PLAYER — that needs the rewind — and
    * that is exactly what HIT_CONFIRM is for.
    */
-  private broadcastImpact(res: typeof resolution, except: ClientConn | null): void {
+  private broadcastImpact(
+    res: typeof resolution,
+    except: ClientConn | null,
+    flags: number,
+  ): void {
     for (const c of this.clients.values()) {
       if (!c.authed || c === except) continue;
       const w = c.events.begin();
@@ -1570,10 +1924,20 @@ export class Room {
         ny: res.ny,
         nz: res.nz,
         material: res.material === IMPACT_MATERIAL.Flesh ? IMPACT_MATERIAL.Flesh : res.material,
-        flags: 0,
+        flags,
       });
       c.events.commit(EventId.IMPACT);
     }
+  }
+
+  /**
+   * What kind of arrival this weapon makes. See `IMPACT_FLAG`.
+   *
+   * On the weapon rather than on the material, deliberately: concrete does not
+   * decide whether it was chipped or cut, the thing that hit it does.
+   */
+  private static impactFlagsFor(cfg: WeaponConfig): number {
+    return cfg.fireMode === FireMode.Beam ? IMPACT_FLAG.Burn : 0;
   }
 
   private broadcastReload(eid: number, phase: number): void {

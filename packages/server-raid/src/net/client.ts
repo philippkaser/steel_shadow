@@ -9,6 +9,8 @@
 import {
   BinaryWriter,
   DEFAULT_LOADOUT,
+  MAX_THROWABLE_SLOTS,
+  THROWABLE_SLOTS,
   MAX_PACKET_BYTES,
   SNAPSHOT_HISTORY_TICKS,
   type EntitySnapshot,
@@ -113,6 +115,39 @@ export class ClientConn {
   healthPacks = 0;
   healTicks = 0;
   healLastUse = 0;
+
+  /**
+   * The throwable belt: counts per slot, which one is selected, and the cook.
+   *
+   * On the connection for the same reason the heal channel is — nothing outside
+   * this player's own step asks how many grenades they hold — and SERVER-OWNED
+   * for a stronger one: a thrown device is not predicted, so there is no client
+   * copy of this to reconcile against. It is stated in the local block every
+   * tick and the client displays it.
+   */
+  readonly throwCounts: number[] = [0, 0, 0, 0];
+  throwSelected = 0;
+  /**
+   * Ticks left on a grenade being cooked, or 0.
+   *
+   * The fuse runs in the HAND on the authority. A client that ran its own cook
+   * timer would be showing a number that is not the one deciding when the thing
+   * goes off in its hand, which is the one number a cooking player is looking
+   * at.
+   */
+  cookTicks = 0;
+  /** Previous tick's throw/cycle bits, for the two edges. */
+  lastThrowButtons = 0;
+
+  /** Refill the belt from the configured loadout. Called on spawn and respawn. */
+  resetThrowables(): void {
+    for (let i = 0; i < MAX_THROWABLE_SLOTS; i++) {
+      this.throwCounts[i] = THROWABLE_SLOTS[i]?.carried ?? 0;
+    }
+    this.throwSelected = 0;
+    this.cookTicks = 0;
+    this.lastThrowButtons = 0;
+  }
 
   /**
    * Previous tick's `Interact` bit, for the edge that takes a weapon.
@@ -283,6 +318,7 @@ export class ClientConn {
     this.healTicks = 0;
     this.healLastUse = 0;
     this.lastInteract = false;
+    this.resetThrowables();
   }
 
   recordSnapshot(tick: number, state: Map<number, EntitySnapshot>): void {

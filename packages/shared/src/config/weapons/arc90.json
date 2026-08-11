@@ -62,9 +62,9 @@
     "traumaPerShot": 0.075
   },
   "viewmodel": {
-    "restX": 0.18,
-    "restY": -0.18,
-    "restZ": -0.78,
+    "restX": 0.21,
+    "restY": -0.175,
+    "restZ": -0.3,
     "lengthMetres": 1.12,
     "swayPerRadPerSec": 0.012,
     "swayMax": 0.04,

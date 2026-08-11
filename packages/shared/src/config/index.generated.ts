@@ -14,6 +14,10 @@ import plr3 from "./weapons/plr3.json" with { type: "json" };
 import vk9 from "./weapons/vk9.json" with { type: "json" };
 import wsp4 from "./weapons/wsp4.json" with { type: "json" };
 import sentry_drone from "./enemies/sentry_drone.json" with { type: "json" };
+import frag from "./throwables/frag.json" with { type: "json" };
+import lasermine from "./throwables/lasermine.json" with { type: "json" };
+import smoke from "./throwables/smoke.json" with { type: "json" };
+import swarm from "./throwables/swarm.json" with { type: "json" };
 
 export const RAW_WEAPONS: Readonly<Record<string, unknown>> = {
   arc90,
@@ -25,4 +29,11 @@ export const RAW_WEAPONS: Readonly<Record<string, unknown>> = {
 
 export const RAW_ENEMIES: Readonly<Record<string, unknown>> = {
   sentry_drone,
+};
+
+export const RAW_THROWABLES: Readonly<Record<string, unknown>> = {
+  frag,
+  lasermine,
+  smoke,
+  swarm,
 };
