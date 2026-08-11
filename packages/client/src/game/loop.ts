@@ -859,8 +859,22 @@ export class GameClient {
    */
   private updateSeekerTrails(dt: number): void {
     for (const r of gameState.remotes.values()) {
-      if (r.archetype !== ARCHETYPE.Seeker) continue;
-      effects.seekerTrail(r.eid, r.x, r.y, r.z, dt);
+      if (r.archetype === ARCHETYPE.Seeker) {
+        effects.seekerTrail(
+          r.eid, r.x, r.y, r.z, dt,
+          (r.stateFlags & THROWABLE_STATE.Hunting) !== 0,
+        );
+        continue;
+      }
+      // A spent smoke canister burns for as long as its cloud lasts, and the
+      // plume coming off it is what puts a SOURCE inside the cloud. Same
+      // per-entity clock table as the seekers — see `ventTrail`.
+      if (
+        r.archetype === ARCHETYPE.Throwable &&
+        (r.stateFlags & THROWABLE_STATE.Spent) !== 0
+      ) {
+        effects.ventTrail(r.eid, r.x, r.y, r.z, dt);
+      }
     }
   }
 

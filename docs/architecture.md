@@ -3184,3 +3184,128 @@ chaining into a second barrel should not eat the rounds being fired at it.
 - Nothing here is signed off by eye. Every number is a `leva` value, the
   measured ones say what they were measured against, and the rest are still a
   live slider waiting for a person to sit with them.
+
+---
+
+## 30. Per-device visuals, and a cloud you cannot see through
+
+Three more from the same play session. One was a defect with a cause already
+fixed, one was a number, and one was a real gap.
+
+### 30.1 "The laser doesn't activate when placed on a wall"
+
+Already fixed by §29.4, and worth recording because the symptom and the cause
+sound unrelated. The mine stuck to the wall fine and armed fine; the CLIENT
+derived the wire's direction by the conjugate rotation, so on a wall it pointed
+the wire INTO the masonry. `raycastWorld` then returned about 8 cm — the body's
+own standoff — and an 8 cm stub of wire is nothing at all. On a floor the
+quaternion is the identity, the conjugate is the same rotation, and the wire
+was correct, which is why it had never come up.
+
+Verified afterwards in a real browser at the dev room's spray station: a mine
+thrown at the wall 20 m away sticks at 2.27 m up, arms, and puts a 12 m wire
+straight out into the room. Two server tests pin the halves that can be pinned
+— that `Armed` is set on a wall, and that the resting body sits more than its
+own radius clear of the face so a ray along the normal escapes at all.
+
+### 30.2 A cloud you can see through is not smoke
+
+The smoke cloud was drawn out of the dust pool, which was the right call for the
+geometry and the wrong one for the ALPHA. Impact dust fades on `life²` — a
+quarter opacity at the halfway point — because a wall chip that hung around
+opaque would be a wall chip you could hide behind. A smoke grenade's entire
+function is that you can hide behind it.
+
+`Dust.smoke` is one boolean and it forks two things:
+
+- **The curve.** Smoke holds at `smokePuffOpacity` and fades over the last
+  `smokeFadeFrac` of each puff's life.
+- **The mesh.** Impact dust is near-`bone`; at a smoke screen's opacity that
+  same colour is a glowing white cloud — fog lit from inside, and the brightest
+  thing in a frame whose palette is crushed at the dark end. Smoke is `ash`.
+  One pool, one loop, two `InstancedMesh`es, exactly as `Debris.blood` already
+  works.
+
+Density is a trade and it is flagged rather than settled. 40 Hz put ~150 puffs
+in a 220 pool and left one grenade owning it; 26 Hz with wider puffs freed the
+pool and read visibly thinner, because a wider puff of the same soft falloff
+covers more area at lower density. It sits at 32 Hz. Every one of these is a
+large alpha-blended billboard, so this is the one effect in the game where
+OVERDRAW is the cost that matters rather than instance count, and it has only
+been judged under a software rasteriser. Check the perf HUD before raising it.
+
+### 30.3 The canister outlives its own cloud
+
+A smoke grenade used to vanish at the instant its cloud appeared. A cloud with
+no source in it is weather: there is no edge to locate, nothing to shoot at, and
+no way to judge how old it is.
+
+`THROWABLE_STATE.Spent` — one bit in a byte that was already replicated. On its
+fuse the canister broadcasts the cloud, clears its fuse, sets the bit and takes
+an expiry of `smoke.lifeTicks`; the client sees the bit and runs `ventTrail`,
+which is the seeker's per-entity clock table again feeding puffs straight up out
+of the can. Nothing else uses `Spent`, and nothing else should: a frag IS its
+explosion.
+
+### 30.4 Four devices, four bodies, four ways of moving
+
+One box for all four was defensible while the behaviour was the content and the
+mesh was a placeholder. It stopped being defensible the moment a player carried
+all four, because a frag, a swarm canister, a mine and a smoke pot do completely
+different things to the next ten seconds and telling them apart on a dark floor
+was reading a lump.
+
+The palette will not spend a hue on a grenade — art-direction §4 reserves colour
+for five things and this is none of them — so the separation has to be
+SILHOUETTE:
+
+| | body | how it moves |
+|---|---|---|
+| M-4 SPLIT | faceted ball | tumbles end over end in flight, lies still when it lands |
+| HK-2 SWARM | hex canister, wider than tall | same, and it looks like a container for seven other things |
+| TW-1 PICKET | flat puck | uses its REPLICATED orientation; spins about its own normal while arming and stops dead when it goes live |
+| VL-9 CURTAIN | tall thin can | tumbles, then lies venting for the life of its cloud |
+
+The mine's geometry does real work: a `cylinderGeometry`'s axis is +Y and
+`alignYTo` puts the body's +Y on the surface normal, so a puck lies flat on a
+floor, a wall or a ceiling with no extra rotation anywhere. Its arming SPIN is
+the arming window made visible — the window an alert player has to shoot it in,
+which was previously a 15% scale change nobody could see.
+
+Four instanced draws plus one shared lamp, against a budget of 200.
+
+**The lamp, and what its blink is worth.** It blinks faster as the fuse runs
+down, on `RemoteRenderState.spawnedAtMs` — the first frame THIS CLIENT had a
+sample for the entity. That is deliberately not called spawn time and it is
+deliberately not replicated: a per-entity countdown would be a byte per device
+per tick for something a player reads as "soon" rather than as a number. The
+honest caveat is that a COOKED frag arrives with a shortened fuse and this
+cannot know, so its light blinks slower than the truth — which is at least the
+safe direction to be wrong in.
+
+### 30.5 A seeker that has decided about you
+
+`Throwable.targetEid` is server-only and should stay that way: WHO a seeker is
+chasing is nobody else's business, and the position already shows it. WHETHER it
+is chasing is the one question the person being chased has to be able to answer,
+and a seeker holding the dome and a seeker committed to you are the same 15 cm
+sphere.
+
+`THROWABLE_STATE.Hunting` is one more bit in the same already-replicated byte.
+It scales the whole trail by `seekerHuntBurn` — rate, speed and size together,
+so the difference reads at a glance instead of needing to be looked for — and
+spins and enlarges the body, which is the part that still reads when the trail
+is behind cover. It CLEARS when the target leaves the acquire radius; a bit that
+latched on forever would be an alarm rather than a tell, and there is a test for
+exactly that.
+
+### 30.6 What this left open
+
+- Smoke still does not block AI perception (§28.6), and it is now much more
+  obviously wrong: the cloud is opaque to a player and a drone looks straight
+  through it.
+- The smoke cloud's puff density has not been measured on real hardware. See
+  §30.2.
+- The frag and swarm bodies are primitives chosen for silhouette, not models.
+  They are legible, which is the bar for a greybox; they are not art.
+- The lamp's blink is approximate for a cooked frag — §30.4.

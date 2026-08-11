@@ -61,6 +61,7 @@ export interface CombatMeshes {
   debris: RefObject<InstancedMesh | null>;
   blood: RefObject<InstancedMesh | null>;
   dust: RefObject<InstancedMesh | null>;
+  smokePuffs: RefObject<InstancedMesh | null>;
   beamCores: RefObject<InstancedMesh | null>;
   beamGlows: RefObject<InstancedMesh | null>;
   beamHits: RefObject<InstancedMesh | null>;
@@ -82,6 +83,7 @@ export function useCombatFrame(meshes: CombatMeshes): void {
     const debrisMesh = meshes.debris.current;
     const bloodMesh = meshes.blood.current;
     const dustMesh = meshes.dust.current;
+    const smokeMesh = meshes.smokePuffs.current;
     const beamCoreMesh = meshes.beamCores.current;
     const beamGlowMesh = meshes.beamGlows.current;
     const beamHitMesh = meshes.beamHits.current;
@@ -98,6 +100,7 @@ export function useCombatFrame(meshes: CombatMeshes): void {
     if (beamHitMesh === null || beamMuzzleMesh === null) return;
     if (scorchMesh === null || arcMesh === null) return;
     if (wireMesh === null || wireDotMesh === null || frontMesh === null) return;
+    if (smokeMesh === null) return;
 
     camera.getWorldPosition(cameraPos);
     const local = gameState.local;
@@ -331,10 +334,17 @@ export function useCombatFrame(meshes: CombatMeshes): void {
     park(bloodMesh, bl);
 
     // --- dust --------------------------------------------------------------
+    // One loop, two meshes — exactly like the debris and the blood above, and
+    // for the same reason: they differ only in the material, and an
+    // `InstancedMesh` has one of those. See `Dust.smoke`.
     let du = 0;
+    let sm = 0;
     for (let i = 0; i < effects.dust.length; i++) {
       const pu = effects.dust[i]!;
       if (!pu.active) continue;
+      const mesh = pu.smoke ? smokeMesh : dustMesh;
+      const slot = pu.smoke ? sm : du;
+      if (slot >= mesh.count) continue;
       // GROWS as it fades, which is the one thing that distinguishes a cloud
       // from a flash. `1 - life` runs 0→1 over its lifetime.
       const age = 1 - pu.life;
@@ -346,15 +356,31 @@ export function useCombatFrame(meshes: CombatMeshes): void {
       position.set(pu.x + pu.nx * s * 0.5, pu.y + pu.ny * s * 0.5, pu.z + pu.nz * s * 0.5);
       faceCamera(position, cameraPos, quaternion);
       matrix.compose(position, quaternion, scale.set(s, s, s));
-      dustMesh.setMatrixAt(du, matrix);
-      // Dust fades on a CURVE, not linearly: it puffs to full almost at once
-      // and then thins out. `life²` against a growing quad is what the eye
+      mesh.setMatrixAt(slot, matrix);
+      // Two curves as well as two materials.
+      //
+      // Impact dust fades on a CURVE, not linearly: it puffs to full almost at
+      // once and then thins out. `life²` against a growing quad is what the eye
       // reads as a cloud dispersing rather than a decal getting bigger.
-      writeAlpha(dustMesh, du, pu.life * pu.life * feel.view.impactDustOpacity);
-      du++;
-      if (du >= dustMesh.count) break;
+      //
+      // Smoke holds. `life²` is a quarter opacity at the halfway point, which
+      // is why a cloud built on this curve was a grey tint you could shoot
+      // straight through; the whole function of a smoke grenade is that you
+      // cannot. It stays at `smokePuffOpacity` until the last `smokeFadeFrac`
+      // of its own life and then goes.
+      writeAlpha(
+        mesh,
+        slot,
+        pu.smoke
+          ? feel.view.smokePuffOpacity *
+              Math.min(1, pu.life / Math.max(0.01, feel.view.smokeFadeFrac))
+          : pu.life * pu.life * feel.view.impactDustOpacity,
+      );
+      if (pu.smoke) sm++;
+      else du++;
     }
     park(dustMesh, du);
+    park(smokeMesh, sm);
 
     // --- discharge beams ---------------------------------------------------
     //

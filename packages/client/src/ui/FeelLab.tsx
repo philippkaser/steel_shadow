@@ -756,6 +756,14 @@ export function FeelLab({ raidHttpUrl }: FeelLabProps) {
         smokeRiseMps: slider(feel.view.smokeRiseMps, 0, 1, 0.01, (v) => {
           feel.view.smokeRiseMps = v;
         }),
+        /* A cloud you can see through is not smoke — see `Dust.smoke`. These
+           two are what separate a smoke SCREEN from a grey tint. */
+        smokePuffOpacity: slider(feel.view.smokePuffOpacity, 0.05, 1, 0.01, (v) => {
+          feel.view.smokePuffOpacity = v;
+        }),
+        smokeFadeFrac: slider(feel.view.smokeFadeFrac, 0.05, 1, 0.01, (v) => {
+          feel.view.smokeFadeFrac = v;
+        }),
       },
       { collapsed: true },
     ),
@@ -808,6 +816,39 @@ export function FeelLab({ raidHttpUrl }: FeelLabProps) {
         }),
         seekerPuffSize: slider(feel.view.seekerPuffSize, 0.02, 1, 0.01, (v) => {
           feel.view.seekerPuffSize = v;
+        }),
+        /* The hunt tell. One multiplier over the whole trail, so a seeker that
+           has decided about you reads at a glance instead of needing to be
+           looked for. `THROWABLE_STATE.Hunting`. */
+        seekerHuntBurn: slider(feel.view.seekerHuntBurn, 1, 6, 0.1, (v) => {
+          feel.view.seekerHuntBurn = v;
+        }),
+        /* Per-kind device animation. Each throwable is a different object and
+           moves like one — a frag tumbles, a mine deploys and stops, a spent
+           canister vents. */
+        deviceLampMetres: slider(feel.view.deviceLampMetres, 0.01, 0.3, 0.005, (v) => {
+          feel.view.deviceLampMetres = v;
+        }),
+        deviceBlinkStartHz: slider(feel.view.deviceBlinkStartHz, 0.2, 8, 0.1, (v) => {
+          feel.view.deviceBlinkStartHz = v;
+        }),
+        deviceBlinkEndHz: slider(feel.view.deviceBlinkEndHz, 1, 30, 0.5, (v) => {
+          feel.view.deviceBlinkEndHz = v;
+        }),
+        deviceTumbleHz: slider(feel.view.deviceTumbleHz, 0, 10, 0.1, (v) => {
+          feel.view.deviceTumbleHz = v;
+        }),
+        mineDeployHz: slider(feel.view.mineDeployHz, 0, 8, 0.1, (v) => {
+          feel.view.mineDeployHz = v;
+        }),
+        ventPuffHz: slider(feel.view.ventPuffHz, 0, 40, 1, (v) => {
+          feel.view.ventPuffHz = v;
+        }),
+        ventPuffSize: slider(feel.view.ventPuffSize, 0.05, 1.5, 0.01, (v) => {
+          feel.view.ventPuffSize = v;
+        }),
+        ventPuffSeconds: slider(feel.view.ventPuffSeconds, 0.1, 4, 0.05, (v) => {
+          feel.view.ventPuffSeconds = v;
         }),
       },
       { collapsed: true },

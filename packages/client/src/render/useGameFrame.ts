@@ -19,7 +19,18 @@
  */
 
 import { useFrame } from "@react-three/fiber";
-import { ARCHETYPE, M1_DRONE, MOVE, PROP_KIND, STATE, THROWABLE_STATE } from "@steel/shared";
+import {
+  ARCHETYPE,
+  M1_DRONE,
+  MOVE,
+  PROP_KIND,
+  STATE,
+  THROWABLE_STATE,
+  TICK_HZ,
+  ThrowableKind,
+  hash32,
+  throwableById,
+} from "@steel/shared";
 import type { RefObject } from "react";
 import type { Group, InstancedMesh, PerspectiveCamera, PointLight } from "three";
 import { Euler, Matrix4, Quaternion, Vector3 } from "three";
@@ -57,6 +68,54 @@ export const MAX_SEEKERS = 48;
 /** Half-extent of a thrown device, metres. Matches the configs' body radius. */
 export const THROWABLE_HALF = 0.09;
 
+/**
+ * Which BODY a device is drawn as. A render concept, not a sim one.
+ *
+ * It happens to be `ThrowableKind` renumbered, and it is deliberately its own
+ * enum rather than the sim's: this indexes an array of meshes, and the day a
+ * fifth throwable shares the frag's body — a flashbang would — the two stop
+ * being the same list. `deviceKind` is the one place the mapping lives.
+ */
+export const DEVICE = { Frag: 0, Swarm: 1, Mine: 2, Smoke: 3 } as const;
+export const DEVICE_COUNT = 4;
+
+/** Per-kind instance counters, reused every frame. Nothing here allocates. */
+const deviceCounts = new Int32Array(DEVICE_COUNT);
+
+function deviceKind(configId: number): number {
+  const cfg = throwableById(configId);
+  if (cfg === undefined) return DEVICE.Frag;
+  switch (cfg.kind as ThrowableKind) {
+    case ThrowableKind.Swarm:
+      return DEVICE.Swarm;
+    case ThrowableKind.LaserMine:
+      return DEVICE.Mine;
+    case ThrowableKind.Smoke:
+      return DEVICE.Smoke;
+    default:
+      return DEVICE.Frag;
+  }
+}
+
+/** The device's fuse in seconds, or 0 for one that has no clock (the mine). */
+function deviceFuseSeconds(configId: number): number {
+  const cfg = throwableById(configId);
+  return cfg === undefined ? 0 : cfg.fuseTicks / TICK_HZ;
+}
+
+/**
+ * A stable pseudo-random yaw per entity, radians.
+ *
+ * So two grenades thrown in the same second are not one grenade drawn twice,
+ * and so a canister that has come to rest is not lying at exactly the same
+ * angle as every other canister in the map. `hash32` rather than `Math.random`
+ * — this is not sim code, but a per-frame random would make a resting body
+ * jitter, which is a worse bug than the tidiness this avoids.
+ */
+function deviceYaw(eid: number): number {
+  return (hash32(eid, 0, 0x6d31) / 4294967296) * TAU;
+}
+
 /** How far a pickup bobs, metres, and how fast. A view effect — nothing replicated. */
 const PICKUP_BOB_METRES = 0.07;
 const PICKUP_BOB_HZ = 0.55;
@@ -89,7 +148,30 @@ const position = new Vector3();
 const quaternion = new Quaternion();
 const euler = new Euler(0, 0, 0, "YXZ");
 const scale = new Vector3(1, 1, 1);
+/** Device attitude scratch. `UP` is a cylinder's own axis — see the mine. */
+const spinQ = new Quaternion();
+const IDENTITY = new Quaternion();
+const UP = new Vector3(0, 1, 0);
+const TAU = 6.283185307179586;
 const hidden = new Vector3(0, 0, 0);
+
+/**
+ * The thrown-device meshes.
+ *
+ * An object rather than six more positional refs, for the reason `CombatMeshes`
+ * gives: a positional list of same-typed refs is a list where transposing two
+ * of them type-checks and silently draws the mine where the frag goes. This
+ * parameter list was already at the edge of that.
+ *
+ * `bodies` is indexed by `DEVICE`, so the array order IS the enum and adding a
+ * fifth shape is one entry in both.
+ */
+export interface DeviceMeshes {
+  bodies: readonly RefObject<InstancedMesh | null>[];
+  seekers: RefObject<InstancedMesh | null>;
+  /** The shared status lamp. One mesh, every kind — see the draw loop. */
+  lamps: RefObject<InstancedMesh | null>;
+}
 
 export function useGameFrame(
   capsules: RefObject<InstancedMesh | null>,
@@ -100,8 +182,7 @@ export function useGameFrame(
   targets: RefObject<InstancedMesh | null>,
   ammoPickups: RefObject<InstancedMesh | null>,
   healthPickups: RefObject<InstancedMesh | null>,
-  throwables: RefObject<InstancedMesh | null>,
-  seekers: RefObject<InstancedMesh | null>,
+  devices: DeviceMeshes,
   barrels: RefObject<InstancedMesh | null>,
   viewmodel: RefObject<Group | null>,
   muzzleLight: RefObject<PointLight | null>,
@@ -143,16 +224,14 @@ export function useGameFrame(
     const targetMesh = targets.current;
     const ammoMesh = ammoPickups.current;
     const healthMesh = healthPickups.current;
-    const throwableMesh = throwables.current;
-    const seekerMesh = seekers.current;
+    const seekerMesh = devices.seekers.current;
+    const lampMesh = devices.lamps.current;
     const barrelMesh = barrels.current;
     if (
       ammoMesh === null ||
       healthMesh === null ||
-      throwableMesh === null ||
       seekerMesh === null ||
       barrelMesh === null ||
-    
       capsuleMesh === null ||
       facingMesh === null ||
       propMesh === null ||
@@ -173,10 +252,13 @@ export function useGameFrame(
     let th = 0;
     let sk = 0;
     let br = 0;
+    let lamp = 0;
+    deviceCounts.fill(0);
     // Bob and spin are derived from the clock, not replicated: they are the
     // only thing that makes a small box on a dark floor catch the eye, and
     // sending a phase for them would be paying per tick for a sine wave.
-    const now = performance.now() / 1000;
+    const nowMs = performance.now();
+    const now = nowMs / 1000;
     const bob = Math.sin(now * PICKUP_BOB_HZ * Math.PI * 2) * PICKUP_BOB_METRES;
     const spin = now * PICKUP_SPIN_RAD_PER_SEC;
     for (const r of gameState.remotes.values()) {
@@ -256,22 +338,93 @@ export function useGameFrame(
         continue;
       }
 
-      // Thrown devices. One mesh for grenades, mines and canisters — they are
-      // the same body with different behaviour, and `configId` would only
-      // change the model, which there is not one of yet.
+      // Thrown devices. FOUR bodies now, one per kind, chosen off `configId`.
       //
-      // An ARMED device is drawn slightly larger and is the one that gets a
-      // beam: `THROWABLE_STATE.Armed` is replicated precisely because a client
-      // cannot derive it, and a mine that looked identical armed and unarmed
-      // would make the window to shoot it invisible.
+      // One box for all four was defensible while they were all new — the
+      // behaviour was the content and the mesh was a placeholder. It stopped
+      // being defensible the moment a player had all four on a belt: a frag, a
+      // swarm canister, a mine and a smoke pot do completely different things
+      // to the next ten seconds of your life, and telling them apart on the
+      // floor was reading a lump.
+      //
+      // Four instanced meshes is four draw calls against a budget of 200, and
+      // it is what a silhouette costs when the palette will not spend a hue on
+      // you. See `deviceKind` for the mapping and `Scene.tsx` for the shapes.
       if (r.archetype === ARCHETYPE.Throwable) {
         if (th >= MAX_THROWABLES) continue;
-        position.set(r.x, r.y, r.z);
-        quaternion.set(r.ox, r.oy, r.oz, r.ow);
+        const kind = deviceKind(r.configId);
+        const mesh = devices.bodies[kind]?.current;
+        if (mesh === undefined || mesh === null) continue;
+        const slot = deviceCounts[kind]!;
+        if (slot >= mesh.count) continue;
+
+        const stuck = (r.stateFlags & THROWABLE_STATE.Stuck) !== 0;
         const armed = (r.stateFlags & THROWABLE_STATE.Armed) !== 0;
-        matrix.compose(position, quaternion, scale.set(1, armed ? 1.15 : 1, 1));
-        throwableMesh.setMatrixAt(th, matrix);
-        th++;
+        const spent = (r.stateFlags & THROWABLE_STATE.Spent) !== 0;
+        position.set(r.x, r.y, r.z);
+
+        // Attitude, and each kind gets its own because each kind IS a different
+        // object. Everything here is a rate on a clock rather than a replicated
+        // orientation, except the mine — see below.
+        if (kind === DEVICE.Mine) {
+          // The mine is the one that uses its replicated orientation, because
+          // the orientation is the POINT: `alignYTo` put its local +Y on the
+          // surface it stuck to, and a cylinder's axis is +Y, so a puck lies
+          // flat on a floor, a wall or a ceiling for free.
+          //
+          // While it arms it spins about that normal — deploying — and stops
+          // dead when it goes live. That is the arming WINDOW made visible,
+          // which is the window an alert player has to shoot it in, and it was
+          // previously a 15% scale change nobody could see.
+          quaternion.set(r.ox, r.oy, r.oz, r.ow);
+          if (!armed) {
+            spinQ.setFromAxisAngle(UP, now * feel.view.mineDeployHz * TAU);
+            quaternion.multiply(spinQ);
+          }
+          matrix.compose(position, quaternion, scale.set(1, 1, 1));
+        } else if (stuck) {
+          // Landed and still. A canister lies down; it does not keep tumbling
+          // on the floor, and it does not stand to attention either.
+          euler.set(1.5707963267948966, deviceYaw(r.eid), 0, "YXZ");
+          quaternion.setFromEuler(euler);
+          matrix.compose(position, quaternion, scale.set(1, 1, 1));
+        } else {
+          // In flight: tumbling end over end, phased off the entity id so two
+          // grenades thrown together are not one grenade drawn twice.
+          const t = now * feel.view.deviceTumbleHz * TAU + deviceYaw(r.eid);
+          euler.set(t, t * 0.61, 0, "YXZ");
+          quaternion.setFromEuler(euler);
+          matrix.compose(position, quaternion, scale.set(1, 1, 1));
+        }
+        mesh.setMatrixAt(slot, matrix);
+        deviceCounts[kind] = slot + 1;
+
+        // The lamp. One shared mesh for every kind, because "is this thing
+        // live" is the same question whatever the thing is — and it is the
+        // question. A mine gets none: its tripwire and its own red emitter
+        // already say it, and a second light would be two answers.
+        if (kind !== DEVICE.Mine && lampMesh !== null && lamp < lampMesh.count) {
+          // Blinks faster as the fuse runs down. `spawnedAtMs` is this client's
+          // own estimate of the device's age — see the field's own note for
+          // exactly what that is and is not worth.
+          const age = (nowMs - r.spawnedAtMs) / 1000;
+          const fuse = deviceFuseSeconds(r.configId);
+          const t = fuse > 0 ? Math.min(1, age / fuse) : 1;
+          const hz =
+            feel.view.deviceBlinkStartHz +
+            (feel.view.deviceBlinkEndHz - feel.view.deviceBlinkStartHz) * t * t;
+          // A spent canister does not blink — it is done counting, it is
+          // burning. It gets a steady lamp instead, so "about to go off" and
+          // "already going off" are not the same signal.
+          const on = spent ? 1 : Math.sin(age * hz * TAU) > 0 ? 1 : 0;
+          matrix.compose(
+            position.set(r.x, r.y + THROWABLE_HALF * 1.1, r.z),
+            IDENTITY,
+            scale.setScalar(on * feel.view.deviceLampMetres),
+          );
+          lampMesh.setMatrixAt(lamp, matrix);
+          lamp++;
+        }
         continue;
       }
 
@@ -281,9 +434,15 @@ export function useGameFrame(
         // Spun on the clock rather than on a replicated orientation. A seeker
         // is 9 cm across and tumbling; a quaternion a tick for it would be
         // paying the wire for something nobody can resolve.
-        euler.set(now * 5.5, now * 3.1, 0, "YXZ");
+        //
+        // A HUNTING seeker spins visibly faster and is drawn bigger. The trail
+        // carries most of that tell (see `seekerHuntBurn`); this is the part
+        // that still reads when the trail is behind cover.
+        const hunting = (r.stateFlags & THROWABLE_STATE.Hunting) !== 0;
+        const rate = hunting ? 3 : 1;
+        euler.set(now * 5.5 * rate, now * 3.1 * rate, 0, "YXZ");
         quaternion.setFromEuler(euler);
-        matrix.compose(position, quaternion, scale.set(1, 1, 1));
+        matrix.compose(position, quaternion, scale.setScalar(hunting ? 1.5 : 1));
         seekerMesh.setMatrixAt(sk, matrix);
         sk++;
         continue;
@@ -362,9 +521,24 @@ export function useGameFrame(
       matrix.compose(position.set(0, -1000, 0), quaternion.identity(), hidden);
       healthMesh.setMatrixAt(j, matrix);
     }
-    for (let j = th; j < MAX_THROWABLES; j++) {
-      matrix.compose(position.set(0, -1000, 0), quaternion.identity(), hidden);
-      throwableMesh.setMatrixAt(j, matrix);
+    // Each device body parks its own tail, because each has its own counter.
+    for (let k = 0; k < DEVICE_COUNT; k++) {
+      const mesh = devices.bodies[k]?.current;
+      if (mesh === undefined || mesh === null) continue;
+      for (let j = deviceCounts[k]!; j < mesh.instanceMatrix.count; j++) {
+        matrix.compose(position.set(0, -1000, 0), quaternion.identity(), hidden);
+        mesh.setMatrixAt(j, matrix);
+      }
+      mesh.count = mesh.instanceMatrix.count;
+      mesh.instanceMatrix.needsUpdate = true;
+    }
+    if (lampMesh !== null) {
+      for (let j = lamp; j < lampMesh.instanceMatrix.count; j++) {
+        matrix.compose(position.set(0, -1000, 0), quaternion.identity(), hidden);
+        lampMesh.setMatrixAt(j, matrix);
+      }
+      lampMesh.count = lampMesh.instanceMatrix.count;
+      lampMesh.instanceMatrix.needsUpdate = true;
     }
     for (let j = sk; j < MAX_SEEKERS; j++) {
       matrix.compose(position.set(0, -1000, 0), quaternion.identity(), hidden);
@@ -383,7 +557,6 @@ export function useGameFrame(
     targetMesh.count = MAX_TARGETS;
     ammoMesh.count = MAX_PICKUPS;
     healthMesh.count = MAX_PICKUPS;
-    throwableMesh.count = MAX_THROWABLES;
     seekerMesh.count = MAX_SEEKERS;
     barrelMesh.count = MAX_PROPS;
     capsuleMesh.instanceMatrix.needsUpdate = true;
@@ -394,7 +567,6 @@ export function useGameFrame(
     targetMesh.instanceMatrix.needsUpdate = true;
     ammoMesh.instanceMatrix.needsUpdate = true;
     healthMesh.instanceMatrix.needsUpdate = true;
-    throwableMesh.instanceMatrix.needsUpdate = true;
     seekerMesh.instanceMatrix.needsUpdate = true;
     barrelMesh.instanceMatrix.needsUpdate = true;
 

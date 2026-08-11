@@ -38,7 +38,7 @@
  * coming off, and the dust, and none of the three existed.
  */
 
-import { ACCENT } from "@steel/shared";
+import { ACCENT, RAMP } from "@steel/shared";
 import { useLayoutEffect, useMemo, useRef } from "react";
 import type { InstancedMesh } from "three";
 import { AdditiveBlending, Color } from "three";
@@ -96,6 +96,7 @@ export function Combat() {
   const wires = useRef<InstancedMesh>(null);
   const wireDots = useRef<InstancedMesh>(null);
   const fronts = useRef<InstancedMesh>(null);
+  const smokePuffs = useRef<InstancedMesh>(null);
   useCombatFrame({
     flashes,
     tracers,
@@ -114,6 +115,7 @@ export function Combat() {
     wires,
     wireDots,
     fronts,
+    smokePuffs,
   });
 
   // One upload each, disposed with the component. Not module constants: a
@@ -216,6 +218,7 @@ export function Combat() {
       wires,
       wireDots,
       fronts,
+      smokePuffs,
     ]) {
       if (ref.current !== null) enableInstanceAlpha(ref.current);
     }
@@ -531,6 +534,28 @@ export function Combat() {
           map={textures.ring}
           transparent
           blending={AdditiveBlending}
+          depthWrite={false}
+          toneMapped={false}
+        />
+      </instancedMesh>
+
+      {/* SMOKE. The same pool and the same billboard as the dust below, and a
+          second mesh purely for the material — see `Dust.smoke`.
+
+          `ash` rather than the dust's near-`bone`, and that is the whole point
+          of the split: at a smoke screen's opacity the dust colour is a glowing
+          white cloud, which reads as fog lit from inside and is the brightest
+          thing in a frame whose palette is crushed at the dark end
+          (art-direction §2). Smoke should be the darkest large shape in the
+          room, not the lightest.
+
+          Sized off `MAX_DUST` because the two share that pool. */}
+      <instancedMesh ref={smokePuffs} args={[undefined, undefined, MAX_DUST]} frustumCulled={false}>
+        <planeGeometry args={[1, 1]} />
+        <meshBasicMaterial
+          map={textures.puff}
+          color={new Color(RAMP.ash)}
+          transparent
           depthWrite={false}
           toneMapped={false}
         />

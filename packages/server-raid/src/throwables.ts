@@ -354,6 +354,17 @@ export class Throwables {
     const fuse = Throwable.fuseTick[eid]!;
     if (fuse !== 0 && tick >= fuse) {
       this.detonate(f, tick);
+      // A frag IS its explosion and goes with it. A CANISTER outlives its own
+      // event: the cloud lasts sixteen seconds and a cloud with no source in it
+      // is a cloud nobody can locate, shoot at, or judge the age of. It burns
+      // for as long as the cloud it is feeding, and then it is rubbish on the
+      // floor and it goes.
+      if (cfg.kind === ThrowableKind.Smoke) {
+        Throwable.fuseTick[eid] = 0;
+        Throwable.flags[eid] = flags | THROWABLE_STATE.Spent;
+        Throwable.expiryTick[eid] = tick + cfg.smoke.lifeTicks;
+        return true;
+      }
       return false;
     }
     return true;
@@ -485,10 +496,13 @@ export class Throwables {
       }
     }
     Throwable.targetEid[eid] = bestEid;
+    // The one bit of the hunt that goes on the wire. See `THROWABLE_STATE`.
     if (bestEid === 0) {
+      Throwable.flags[eid] = Throwable.flags[eid]! & ~THROWABLE_STATE.Hunting;
       this.holdStation(f);
       return;
     }
+    Throwable.flags[eid] = Throwable.flags[eid]! | THROWABLE_STATE.Hunting;
 
     for (let i = 0; i < blastScratch.length; i++) {
       const t = blastScratch[i]!;

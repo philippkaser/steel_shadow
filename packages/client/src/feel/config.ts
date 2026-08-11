@@ -621,6 +621,18 @@ export interface ViewFeel {
   smokePuffFrac: number;
   /** Metres per second the cloud drifts upward. Smoke rises; a sphere does not. */
   smokeRiseMps: number;
+  /**
+   * Peak opacity of a smoke puff, and the last fraction of its life spent
+   * fading.
+   *
+   * A smoke grenade's entire function is that you cannot see through it, and
+   * it shared the impact dust's `life²` curve — a quarter opacity at the
+   * halfway point — so the cloud was a grey tint over a room everybody could
+   * still shoot across. It holds at `smokePuffOpacity` and fades over the last
+   * `smokeFadeFrac` of each puff's life. See `Dust.smoke`.
+   */
+  smokePuffOpacity: number;
+  smokeFadeFrac: number;
 
   // --- the mine's tripwire ---------------------------------------------------
   //
@@ -662,6 +674,35 @@ export interface ViewFeel {
   seekerPuffHz: number;
   seekerPuffSeconds: number;
   seekerPuffSize: number;
+  /**
+   * How much harder a HUNTING seeker burns — rate, speed and size together.
+   *
+   * A seeker holding the dome and a seeker that has decided about you are the
+   * same 15 cm sphere, and only the second one is a reason to move. Everything
+   * about the trail scales by one number so the difference reads at a glance
+   * rather than needing to be looked for. `THROWABLE_STATE.Hunting`.
+   */
+  seekerHuntBurn: number;
+  /** Metres across the lamp on a device. The one thing that says it is live. */
+  deviceLampMetres: number;
+  /**
+   * Blinks per second at the START of a fuse and at its END.
+   *
+   * A fixed blink says "this is a device"; an ACCELERATING one says how long
+   * you have, which is the only thing anybody wants to know about a live
+   * grenade. Interpolated on the client's own estimate of the device's age —
+   * see `deviceAge` in `useGameFrame` for what that estimate is worth.
+   */
+  deviceBlinkStartHz: number;
+  deviceBlinkEndHz: number;
+  /** Tumble rate in flight, turns per second, for a thrown body. */
+  deviceTumbleHz: number;
+  /** Rate a mine spins about its own normal while it arms. */
+  mineDeployHz: number;
+  /** Puffs a second a spent smoke canister vents from its own vents. */
+  ventPuffHz: number;
+  ventPuffSize: number;
+  ventPuffSeconds: number;
   /**
    * Metres across the charge orb gets at full charge.
    *
@@ -1083,13 +1124,37 @@ function viewFromWeapon(cfg: WeaponConfig): ViewFeel {
     seekerPuffHz: 6,
     seekerPuffSeconds: 0.55,
     seekerPuffSize: 0.13,
+    seekerHuntBurn: 2.4,
+
+    deviceLampMetres: 0.055,
+    deviceBlinkStartHz: 1.6,
+    deviceBlinkEndHz: 11,
+    deviceTumbleHz: 2.2,
+    mineDeployHz: 1.4,
+    ventPuffHz: 14,
+    ventPuffSize: 0.35,
+    ventPuffSeconds: 1.1,
 
     smokeSeconds: 16,
-    smokePuffHz: 22,
-    smokePuffSeconds: 2.6,
+    // 32 Hz × 3.4 s is ~109 puffs alive, plus ~15 from the canister venting,
+    // against a `MAX_DUST` of 220 that impacts also draw from.
+    //
+    // This number is a TRADE and it has only been judged under a software
+    // rasteriser, so it is flagged rather than settled. The first opaque pass
+    // was 40 Hz, which put ~150 in the pool and left one grenade owning most of
+    // it; 26 Hz with bigger puffs freed the pool and went visibly thinner,
+    // because a wider puff of the same soft falloff covers more area at lower
+    // density. Every one of these is a large alpha-blended billboard, so this
+    // is the one effect in the game where OVERDRAW is the cost that matters
+    // rather than instance count — and nobody has measured it on a real GPU at
+    // 1440p yet. Check the perf HUD before raising it.
+    smokePuffHz: 32,
+    smokePuffSeconds: 3.4,
     smokeGrowSeconds: 0.8,
-    smokePuffFrac: 0.62,
+    smokePuffFrac: 0.72,
     smokeRiseMps: 0.12,
+    smokePuffOpacity: 0.92,
+    smokeFadeFrac: 0.35,
     chargeMetres: 0.3,
     chargeRingMetres: 1.1,
     chargeRingWidth: 0.55,

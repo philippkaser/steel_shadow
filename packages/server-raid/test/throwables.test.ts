@@ -447,3 +447,104 @@ describe("the swarm's dome", () => {
     for (const p of after) expect(p.y).toBeLessThan(1.6);
   });
 });
+
+/**
+ * A mine on a WALL arms exactly like one on the floor.
+ *
+ * "The laser doesn't activate when placed on a wall" — split into its two
+ * halves, because they live in different processes. This is the server half:
+ * does `THROWABLE_STATE.Armed` ever get set. The client half is whether the
+ * wire is DRAWN, which is `updateMineBeams` and a raycast.
+ */
+describe("a wall mine arms", () => {
+  const cfg = throwableByKey("lasermine");
+  const WALL_ONLY: Aabb[] = [
+    { minX: -50, minY: -1, minZ: -50, maxX: 50, maxY: 0, maxZ: 50 },
+    { minX: 6, minY: 0, minZ: -50, maxX: 7, maxY: 6, maxZ: 50 },
+  ];
+
+  test("Armed is set on a wall as it is on a floor", () => {
+    const { throwables } = harness([], WALL_ONLY);
+    throwables.spawn(cfg, 1, 0, 1.6, 0, 1, 0, 0, 1, 255);
+    run(throwables, cfg.mine.armTicks + 40);
+    const eid = positions(throwables)[0]!.eid;
+    const flags = Throwable.flags[eid]!;
+    expect((flags & THROWABLE_STATE.Stuck) !== 0).toBe(true);
+    expect((flags & THROWABLE_STATE.Armed) !== 0).toBe(true);
+  });
+
+  /**
+   * And it sits far enough off the surface that a ray along the normal does
+   * not immediately hit the thing it is stuck to. That is the client's whole
+   * derivation of the wire's LENGTH, and a zero-length wire is not drawn.
+   */
+  test("it rests clear of the surface, so a ray along the normal escapes", () => {
+    const { throwables } = harness([], WALL_ONLY);
+    throwables.spawn(cfg, 1, 0, 1.6, 0, 1, 0, 0, 1, 255);
+    run(throwables, 90);
+    const p = positions(throwables)[0]!;
+    // The sweep expands boxes by the body radius, so a resting centre sits one
+    // radius plus the skin off the face.
+    expect(6 - p.x).toBeGreaterThan(cfg.body.radius * 0.9);
+  });
+});
+
+/**
+ * The two state bits added for §30's per-kind visuals.
+ *
+ * Both ride in `stateFlags`, which is already replicated for every throwable —
+ * so neither costs a byte, and both answer a question the client cannot derive.
+ */
+describe("what the wire says about a device", () => {
+  test("a spent smoke canister outlives its own cloud", () => {
+    const cfg = throwableByKey("smoke");
+    const { log, throwables } = harness([]);
+    throwables.spawn(cfg, 1, 0, 1.2, 0, 0, -1, 0, 1, cfg.fuseTicks);
+    run(throwables, cfg.fuseTicks + 3);
+    // The cloud has been announced and the canister is still there, marked.
+    expect(log.explosions.length).toBe(1);
+    expect(throwables.count).toBe(1);
+    const eid = positions(throwables)[0]!.eid;
+    expect((Throwable.flags[eid]! & THROWABLE_STATE.Spent) !== 0).toBe(true);
+
+    // It pops exactly once, however long it sits.
+    run(throwables, 200, cfg.fuseTicks + 4);
+    expect(log.explosions.length).toBe(1);
+    expect(throwables.count).toBe(1);
+
+    // And it does not become litter for the rest of the raid.
+    run(throwables, cfg.smoke.lifeTicks + 10, cfg.fuseTicks + 4);
+    expect(throwables.count).toBe(0);
+  });
+
+  test("a seeker says whether it is hunting, and stops saying so when it loses", () => {
+    const cfg = throwableByKey("swarm");
+    const prey: BlastTarget = { eid: 20, x: 60, y: 1, z: 0, alive: true };
+    const { throwables } = harness([prey], [
+      { minX: -80, minY: -1, minZ: -80, maxX: 80, maxY: 0, maxZ: 80 },
+    ]);
+    throwables.spawn(cfg, 1, 0, 1.2, 0, 0, -1, 0, 1, cfg.fuseTicks);
+    let tick = run(throwables, cfg.fuseTicks + 2);
+    tick = run(throwables, cfg.swarm.armTicks + 40, tick);
+
+    const hunting = () =>
+      positions(throwables).filter(
+        (p) => (Throwable.flags[p.eid]! & THROWABLE_STATE.Hunting) !== 0,
+      ).length;
+
+    // Sixty metres away is far outside `acquireRadiusM`: nobody is hunting.
+    expect(hunting()).toBe(0);
+
+    // Walk into the middle of the dome. Everything alive acquires.
+    prey.x = 0;
+    prey.z = 0;
+    tick = run(throwables, 3, tick);
+    expect(hunting()).toBeGreaterThan(0);
+
+    // Walk back out. The bit CLEARS — a seeker that latched on forever would
+    // be a permanent alarm rather than a tell.
+    prey.x = 60;
+    tick = run(throwables, 3, tick);
+    expect(hunting()).toBe(0);
+  });
+});

@@ -248,6 +248,26 @@ export const THROWABLE_STATE = {
   Stuck: 1 << 0,
   /** Live: a mine's beam is up, a seeker is hunting. */
   Armed: 1 << 1,
+  /**
+   * Its event has already happened and the body is outliving it.
+   *
+   * Only the smoke canister. A grenade that vanishes at the instant its cloud
+   * appears is a cloud with no source, and the canister lying there venting is
+   * both the honest picture and a thing the enemy can shoot at, walk to, or
+   * read the age of. Nothing else uses this: a frag IS its explosion.
+   */
+  Spent: 1 << 2,
+  /**
+   * A seeker that has somebody.
+   *
+   * `Throwable.targetEid` is server-only and does not need to be on the wire —
+   * WHO it is chasing is nobody else's business and the position already shows
+   * it. Whether it is chasing at all is a different question, and it is the one
+   * the person being chased has to be able to answer: a seeker that hangs on
+   * the dome and one that has decided about you look identical at 15 cm across.
+   * One bit in a byte that is already replicated.
+   */
+  Hunting: 1 << 3,
 } as const;
 
 /** Bit positions in the replicated `stateFlags` byte. Wire-visible — append only. */

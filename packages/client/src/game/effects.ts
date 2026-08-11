@@ -329,6 +329,32 @@ export interface Dust {
   life: number;
   decayPerSec: number;
   size: number;
+  /**
+   * This puff belongs to a SMOKE CLOUD rather than to an impact.
+   *
+   * The same pool, the same billboard, the same texture — and a different job,
+   * which the render layer has to be told about because it is expressed
+   * entirely in alpha. Impact dust is a hint that something was struck: it
+   * puffs to full at once and thins on a `life²` curve, because a wall chip
+   * that hung around opaque would be a wall chip you could hide behind.
+   *
+   * A smoke grenade is the opposite. Its whole function is that you CANNOT see
+   * through it, and `life²` gets a puff to a quarter opacity halfway through
+   * its life, so a cloud built out of impact dust is a grey tint over a room
+   * everybody can still shoot across. It holds near-full and then goes.
+   *
+   * One boolean and one pool, drawn into two MESHES — exactly the shape
+   * `Debris.blood` already has, and for the same reason. The pool is shared
+   * because a puff is a puff and the emitters, the growth and the billboard are
+   * identical; the meshes are separate because the two want different VALUES
+   * and an `InstancedMesh` has one material.
+   *
+   * That value difference is not a detail. Impact dust is rock catching light,
+   * near-`bone`, and at a smoke screen's opacity that same colour is a glowing
+   * white cloud — fog lit from inside, and the brightest thing in a frame whose
+   * whole palette is crushed at the dark end (art-direction §2). Smoke is `ash`.
+   */
+  smoke: boolean;
 }
 
 /**
@@ -452,7 +478,10 @@ function makeTracer(): Tracer {
 }
 
 function makeBurst(): Burst {
-  return { active: false, x: 0, y: 0, z: 0, nx: 0, ny: 1, nz: 0, life: 0, decayPerSec: 1, size: 1 };
+  return {
+    active: false, x: 0, y: 0, z: 0, nx: 0, ny: 1, nz: 0,
+    life: 0, decayPerSec: 1, size: 1,
+  };
 }
 
 function makeDebris(): Debris {
@@ -472,7 +501,10 @@ function makeDebris(): Debris {
 }
 
 function makeDust(): Dust {
-  return { active: false, x: 0, y: 0, z: 0, nx: 0, ny: 1, nz: 0, life: 0, decayPerSec: 1, size: 1 };
+  return {
+    active: false, x: 0, y: 0, z: 0, nx: 0, ny: 1, nz: 0,
+    life: 0, decayPerSec: 1, size: 1, smoke: false,
+  };
 }
 
 function makeBeam(): Beam {
@@ -869,6 +901,8 @@ export class Effects {
       p.ny = ny;
       p.nz = nz;
       p.size = metal ? v.impactDustMetalMult : 1;
+      // Dust off a wall thins; it is a hint, not a screen. See `Dust.smoke`.
+      p.smoke = false;
       if (burn) p.size *= v.burnSmokeMult;
       p.life = 1;
       p.decayPerSec =
@@ -997,6 +1031,9 @@ export class Effects {
       p.ny = 1;
       p.nz = 0;
       p.size = radius * v.blastSmokePerMetre * (0.55 + t * 0.75);
+      // Debris dust off a blast, not a smoke SCREEN — it has to clear fast
+      // enough that the thing you just blew up is visible again.
+      p.smoke = false;
       p.life = 1;
       p.decayPerSec =
         1 / Math.max(0.001, v.blastSmokeSeconds * (0.6 + t * 0.7) * (0.8 + u * 0.4));
@@ -1255,8 +1292,17 @@ export class Effects {
    * throws half as many particles at 30 fps as at 60 and the trail silently
    * thins out on the machine having the worst time.
    */
-  seekerTrail(eid: number, x: number, y: number, z: number, dt: number): void {
+  seekerTrail(eid: number, x: number, y: number, z: number, dt: number, hunting: boolean): void {
     const v = feel.view;
+    // A hunting seeker burns harder, and that is the whole of the tell.
+    //
+    // It is not decoration: a seeker holding station and a seeker that has
+    // decided about YOU are the same 15 cm sphere, and the second one is the
+    // only reason to move. `THROWABLE_STATE.Hunting` is one bit in a byte that
+    // was already on the wire; this is what it buys. Everything about the
+    // trail multiplies up together rather than one thing changing, so the
+    // difference reads at a glance instead of needing to be looked for.
+    const burn = hunting ? v.seekerHuntBurn : 1;
     let t = this.seekerTrails.get(eid);
     if (t === undefined) {
       t = { x, y, z, sparkCredit: 0, puffCredit: 0, seen: this.frameStamp };
@@ -1286,7 +1332,7 @@ export class Effects {
     t.y = y;
     t.z = z;
 
-    t.sparkCredit += v.seekerTrailHz * dt;
+    t.sparkCredit += v.seekerTrailHz * burn * dt;
     while (t.sparkCredit >= 1) {
       t.sparkCredit -= 1;
       const k = this.debrisSeed++;
@@ -1298,18 +1344,18 @@ export class Effects {
       d.x = x;
       d.y = y;
       d.z = z;
-      const s = v.seekerTrailSpeed * (0.5 + u3);
+      const s = v.seekerTrailSpeed * burn * (0.5 + u3);
       // Scattered off the axis, or the trail is a line of dots on one ray.
       d.vx = bx * s + (u1 - 0.5) * s * 0.5;
       d.vy = by * s + (u2 - 0.5) * s * 0.5;
       d.vz = bz * s + (u3 - 0.5) * s * 0.5;
       d.blood = false;
-      d.size = v.seekerTrailSize * (0.7 + u1 * 0.7);
+      d.size = v.seekerTrailSize * burn * (0.7 + u1 * 0.7);
       d.life = 1;
       d.decayPerSec = 1 / Math.max(0.001, v.seekerTrailSeconds * (0.6 + u2 * 0.8));
     }
 
-    t.puffCredit += v.seekerPuffHz * dt;
+    t.puffCredit += v.seekerPuffHz * burn * dt;
     while (t.puffCredit >= 1) {
       t.puffCredit -= 1;
       const k = this.debrisSeed++;
@@ -1326,8 +1372,56 @@ export class Effects {
       p.ny = by;
       p.nz = bz;
       p.size = v.seekerPuffSize * (0.7 + u * 0.6);
+      // A wisp behind a seeker, not a curtain.
+      p.smoke = false;
       p.life = 1;
       p.decayPerSec = 1 / Math.max(0.001, v.seekerPuffSeconds * (0.7 + u * 0.6));
+    }
+  }
+
+  /**
+   * A spent smoke canister venting. Called once per frame while it burns.
+   *
+   * Shares the seeker's per-entity clock table, because it is the same shape of
+   * thing: a named entity emitting on a rate for as long as the server keeps
+   * reporting it. The puffs go UP and OUT rather than backward — a canister on
+   * the floor is not travelling — and they are the cloud's own smoke, so they
+   * carry `smoke: true` and hold their opacity.
+   *
+   * This is what the canister is FOR, now that it outlives its own pop
+   * (`THROWABLE_STATE.Spent`). A cloud with a visible source is a cloud you can
+   * locate the edge of, walk around, and judge the age of; the cloud alone is
+   * weather.
+   */
+  ventTrail(eid: number, x: number, y: number, z: number, dt: number): void {
+    const v = feel.view;
+    let t = this.seekerTrails.get(eid);
+    if (t === undefined) {
+      t = { x, y, z, sparkCredit: 0, puffCredit: 0, seen: this.frameStamp };
+      this.seekerTrails.set(eid, t);
+    }
+    t.seen = this.frameStamp;
+    t.puffCredit += v.ventPuffHz * dt;
+    while (t.puffCredit >= 1) {
+      t.puffCredit -= 1;
+      const k = this.debrisSeed++;
+      const u1 = hash32(k, eid, 0x3b0d) / 4294967296;
+      const u2 = hash32(k, eid, 0x8e27) / 4294967296;
+      const p = this.take(this.dust);
+      p.active = true;
+      const theta = u1 * 6.283185307179586;
+      p.x = x + Math.cos(theta) * 0.12;
+      p.y = y + 0.06;
+      p.z = z + Math.sin(theta) * 0.12;
+      // Straight up: the render layer clears a puff along its normal by its own
+      // radius, and a canister's plume leaves the top.
+      p.nx = 0;
+      p.ny = 1;
+      p.nz = 0;
+      p.size = v.ventPuffSize * (0.7 + u2 * 0.7);
+      p.smoke = true;
+      p.life = 1;
+      p.decayPerSec = 1 / Math.max(0.001, v.ventPuffSeconds * (0.7 + u1 * 0.6));
     }
   }
 
@@ -1387,6 +1481,8 @@ export class Effects {
       p.ny = 0;
       p.nz = 0;
       p.size = s.radius * v.smokePuffFrac * (0.7 + h3 * 0.6);
+      // The one place this is true. A cloud you can see through is not smoke.
+      p.smoke = true;
       p.life = 1;
       p.decayPerSec = 1 / Math.max(0.001, v.smokePuffSeconds * (0.7 + h1 * 0.6));
     }

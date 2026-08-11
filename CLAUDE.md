@@ -12,7 +12,7 @@ on its own camera layer, bloom that can only see accents, ordered dither, grain
 and a NEAREST upscale. No TAA. The palette is data with the contrast tables
 asserted, `tools/measure_reference.py` makes art-direction §10's method
 runnable, and the colour budget is **counted** — live in the look HUD and
-offline by driving a real browser through the dev room. 650 tests.
+offline by driving a real browser through the dev room. 654 tests.
 
 **M2 is not finished** for the same shape of reason M1 was not: art-direction
 §11 asks for "one image that would be accepted as the target frame" and there
@@ -77,6 +77,16 @@ orb and the arcs had been invisible since M1. §29.1. Two more bugs fell out of
 the same pass: the client derived the mine's beam direction by the CONJUGATE
 rotation (correct on floors, mirrored on walls), and `beamHoldSeconds` was spent
 in render seconds, so every beam strobed below 25 fps.
+
+**§30 gives each device its own body and its own way of moving.** One box for
+four throwables stopped being defensible the moment a player carried all four,
+and the palette will not spend a hue on a grenade — so the separation is
+silhouette: a faceted ball, a hex canister, a flat puck that lies on whatever it
+stuck to and spins while it arms, a tall can that stays lying there VENTING for
+the life of its cloud (`THROWABLE_STATE.Spent`). Smoke is no longer see-through:
+it had inherited the impact dust's `life²` fade, which is a quarter opacity at
+the halfway point. And a seeker now says whether it is HUNTING you — one more
+bit in a byte that was already on the wire, and it clears when it loses you.
 
 Read `README.md` for how to run it.
 
@@ -421,6 +431,11 @@ These are the ones that get violated by accident. Several should be CI checks
   zero at its own boundary is drawing its own geometry — a hard-edged rectangle
   around every spark. And clamp before casting: a negative alpha rounds into a
   `Uint8Array` as 255, which is the same square at full opacity.
+- **Sharing a POOL is not sharing a LOOK.** Smoke was drawn as impact dust,
+  which fades on `life²` — a quarter opacity at the halfway point, right for a
+  wall chip and fatal for a screen you are meant to hide behind. Same emitter,
+  same billboard, same texture, different curve and different value: one
+  boolean, two meshes, exactly as `Debris.blood` already works.
 - **A width below one pixel of the internal target is a width of ZERO.** The
   mine's tripwire measured 64 lit pixels at 3.5 cm, 64 at 9 cm and 2192 at
   15 cm: a cliff, not a curve. §27.3 found the same on the ARC-90 at 0.38 m.
@@ -606,7 +621,7 @@ device is predicted.
 | **M-4 SPLIT** | frag · 120 damage inside 2.2 m, nothing past 6.5 m, 1.5 s fuse. The only one that COOKS: hold `G` and the fuse runs down in your hand, including all the way to zero. |
 | **HK-2 SWARM** | seven seekers that fan out on impact and climb to a 3.4 m DOME around it, held on a golden-angle hemisphere. They hang there until somebody comes within 7 m, then chase at a finite turn rate and go off at 1.1 m. The grenade itself never explodes, and the exhaust trails are what draw the dome — the area denial has to be a thing you can see and decide about. |
 | **TW-1 PICKET** | a mine that STICKS where it lands — `body.sticky`, so a wall hit stops it dead at the height it hit rather than letting it slide to the floor. Arms after 0.8 s and shines a thin red tripwire along the surface normal: up off a floor, across a room off a wall. Its own line, not the ARC-90's column (§29.7). It trips for its owner too; a trap you can stand behind is cover. |
-| **VL-9 CURTAIN** | smoke. No damage worth the name; the cloud is the event. |
+| **VL-9 CURTAIN** | smoke. No damage worth the name; the cloud is the event, and it is OPAQUE — you cannot shoot through it. The canister outlives its own pop and lies there venting for the life of the cloud, so the cloud has a source you can locate and shoot at. |
 
 Explosive barrels are physics props with health that explode when destroyed, and
 they chain — not as a feature, but because a blast damages props and a barrel at

@@ -14,7 +14,7 @@
 
 import { useFrame } from "@react-three/fiber";
 import { MOVE, RAMP, mapById } from "@steel/shared";
-import { useRef } from "react";
+import { useMemo, useRef } from "react";
 import type {
   DirectionalLight,
   Group,
@@ -76,8 +76,17 @@ function RemotesAndProps() {
   const healthPickups = useRef<InstancedMesh>(null);
   const viewmodel = useRef<Group>(null);
   const muzzleLight = useRef<PointLight>(null);
-  const throwables = useRef<InstancedMesh>(null);
+  const fragBodies = useRef<InstancedMesh>(null);
+  const swarmBodies = useRef<InstancedMesh>(null);
+  const mineBodies = useRef<InstancedMesh>(null);
+  const smokeBodies = useRef<InstancedMesh>(null);
+  const deviceLamps = useRef<InstancedMesh>(null);
   const seekers = useRef<InstancedMesh>(null);
+  /** Indexed by `DEVICE` — the array order IS the enum. See `useGameFrame`. */
+  const deviceBodies = useMemo(
+    () => [fragBodies, swarmBodies, mineBodies, smokeBodies],
+    [],
+  );
   const barrels = useRef<InstancedMesh>(null);
   useGameFrame(
     capsules,
@@ -88,8 +97,7 @@ function RemotesAndProps() {
     targets,
     ammoPickups,
     healthPickups,
-    throwables,
-    seekers,
+    { bodies: deviceBodies, seekers, lamps: deviceLamps },
     barrels,
     viewmodel,
     muzzleLight,
@@ -178,22 +186,101 @@ function RemotesAndProps() {
         />
       </instancedMesh>
 
-      {/* Thrown devices. A small dark canister with a bright band — legible as
-          an object on the floor without spending any of the accent budget,
-          which art-direction reserves for five things and a grenade is not one
-          of them. */}
+      {/* Thrown devices — FOUR bodies, one per kind.
+
+          All four were one box, which was fine while the behaviour was the
+          content and the mesh was a placeholder. It stopped being fine the
+          moment a player carried all four: a frag, a swarm canister, a mine
+          and a smoke pot do completely different things to the next ten
+          seconds, and telling them apart on a dark floor was reading a lump.
+
+          The palette will not spend a hue on a grenade — art-direction
+          reserves colour for five things and this is none of them — so the
+          separation has to be SILHOUETTE, and silhouette is what these are:
+          faceted ball, hex canister, flat puck, tall can. Legible at the
+          320×180 internal target, which is where a 16 cm object lives or dies.
+
+          Four instanced draws against a budget of 200. See `DEVICE` for the
+          order, which is the array order `useGameFrame` indexes. */}
+      {/* M-4 SPLIT — a faceted ball. The one that is unmistakably a grenade. */}
       <instancedMesh
-        ref={throwables}
+        ref={fragBodies}
         args={[undefined, undefined, MAX_THROWABLES]}
         frustumCulled={false}
       >
-        <boxGeometry args={[THROWABLE_HALF * 2, THROWABLE_HALF * 2.6, THROWABLE_HALF * 2]} />
+        <icosahedronGeometry args={[THROWABLE_HALF * 1.05, 0]} />
         <meshStandardMaterial
           color={RAMP.gunmetal}
           emissive={new Color(RAMP.iron)}
-          roughness={0.45}
-          metalness={0.5}
+          roughness={0.5}
+          metalness={0.45}
         />
+      </instancedMesh>
+      {/* HK-2 SWARM — a hex canister, wider than it is tall. It is a container
+          for seven other things and it should look like one. */}
+      <instancedMesh
+        ref={swarmBodies}
+        args={[undefined, undefined, MAX_THROWABLES]}
+        frustumCulled={false}
+      >
+        <cylinderGeometry args={[THROWABLE_HALF, THROWABLE_HALF, THROWABLE_HALF * 2.1, 6]} />
+        <meshStandardMaterial
+          color={RAMP.steel}
+          emissive={new Color(RAMP.iron)}
+          roughness={0.35}
+          metalness={0.6}
+        />
+      </instancedMesh>
+      {/* TW-1 PICKET — a flat puck, and the geometry does real work here: a
+          cylinder's axis is +Y and `alignYTo` puts the body's +Y on the
+          surface normal, so it lies flat on a floor, a wall or a ceiling with
+          no extra rotation anywhere. Wider than the others because a mine is a
+          thing you are meant to spot before you cross it. */}
+      <instancedMesh
+        ref={mineBodies}
+        args={[undefined, undefined, MAX_THROWABLES]}
+        frustumCulled={false}
+      >
+        <cylinderGeometry args={[THROWABLE_HALF * 1.5, THROWABLE_HALF * 1.15, THROWABLE_HALF * 0.7, 8]} />
+        <meshStandardMaterial
+          color={RAMP.gunmetal}
+          emissive={new Color(RAMP.iron)}
+          roughness={0.4}
+          metalness={0.55}
+        />
+      </instancedMesh>
+      {/* VL-9 CURTAIN — a tall thin can, the classic smoke pot. It outlives
+          its own pop now (`THROWABLE_STATE.Spent`) and lies on the floor
+          venting for the whole life of the cloud. */}
+      <instancedMesh
+        ref={smokeBodies}
+        args={[undefined, undefined, MAX_THROWABLES]}
+        frustumCulled={false}
+      >
+        <cylinderGeometry args={[THROWABLE_HALF * 0.62, THROWABLE_HALF * 0.62, THROWABLE_HALF * 2.9, 8]} />
+        <meshStandardMaterial
+          color={RAMP.iron}
+          emissive={new Color(RAMP.gunmetal)}
+          roughness={0.6}
+          metalness={0.3}
+        />
+      </instancedMesh>
+
+      {/* The status lamp. One mesh for every kind, because "is this live" is
+          the same question whatever the device is — and on a dark floor it is
+          THE question. Blinks faster as a fuse runs down; steady on a canister
+          that is already venting.
+
+          LUMINANCE, not accent. art-direction's five places do not include a
+          grenade, and this is a bright dot rather than a hue. `toneMapped` off
+          so it survives the grade at the value it was authored at. */}
+      <instancedMesh
+        ref={deviceLamps}
+        args={[undefined, undefined, MAX_THROWABLES]}
+        frustumCulled={false}
+      >
+        <sphereGeometry args={[1, 6, 4]} />
+        <meshBasicMaterial color={RAMP.bone} toneMapped={false} />
       </instancedMesh>
 
       {/* Swarm seekers. Deliberately SMALLER than the thing that spawned them
