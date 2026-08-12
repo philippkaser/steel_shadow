@@ -206,3 +206,27 @@ describe("completion", () => {
     expect(commonPrefix(["Range", "Ramp"])).toBe("Ra");
   });
 });
+
+describe("tp carries the station's facing", () => {
+  test("because the server cannot make it stick", () => {
+    // A command carries ABSOLUTE angles, so `Room.teleportClient` sets a
+    // station's yaw and loses it on the next tick — `tp` moved you without
+    // turning you, in every map, since the console was built. The console
+    // already resolved the station by name out of map data both sides hold,
+    // so it knows the answer without anything new on the wire.
+    const ctx = { map: DEV_ROOM, devHonoured: true };
+    const stations = DEV_ROOM.stations!;
+    const target = stations.find((s) => s.yaw !== 0)!;
+    const action = parseCommand(`tp ${target.name}`, ctx);
+    expect(action.kind).toBe("send");
+    expect(action).toMatchObject({ cmd: DevCmd.Teleport, aimYaw: target.yaw });
+  });
+
+  test("and nothing else sets an aim", () => {
+    const ctx = { map: DEV_ROOM, devHonoured: true };
+    for (const line of ["god", "noclip", "give kr7", "hp 50", "cores 3"]) {
+      const a = parseCommand(line, ctx);
+      if (a.kind === "send") expect(a.aimYaw).toBeUndefined();
+    }
+  });
+});

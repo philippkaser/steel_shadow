@@ -410,6 +410,32 @@ export class GameClient {
     this.connection.sendDev(cmd, arg);
   }
 
+  /**
+   * Point the player's aim, in radians. The console's `tp` uses it.
+   *
+   * ── Why a teleport's FACING is the client's job ─────────────────────────────
+   *
+   * `Room.teleportClient` sets `Rotation.yaw` server-side and it survives for
+   * exactly one tick: a command carries ABSOLUTE angles (the M1 deviation), so
+   * the client's own aim arrives on the next tick and the server adopts it. The
+   * station's yaw was therefore overwritten before any snapshot could carry it,
+   * and `tp <station>` moved you without ever turning you — in every map, since
+   * the console was built.
+   *
+   * That is not a bug in the deviation, it is the deviation being right: the
+   * client owns the aim. So the client is where a teleport's facing has to be
+   * applied, and the console — which already resolved the station by name out
+   * of map data both sides hold — is the thing that knows what it should be.
+   *
+   * Every station in SPIRE exists to stand somewhere and look at something.
+   * Eight screenshots taken from eight of them were all at yaw 0, which is how
+   * a vault four metres in front of a camera came to look missing.
+   */
+  setAim(yaw: number, pitch = 0): void {
+    this.input.yaw = yaw;
+    this.input.pitch = pitch;
+  }
+
   /** Dev flags the server says are active on us. Read by the dev overlay. */
   get devFlags(): number {
     return this.prediction.state.devFlags;

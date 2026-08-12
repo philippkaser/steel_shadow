@@ -173,6 +173,10 @@ export function Console({ client, mapId, honoured, onOpenChange, showHint = true
         // The echo is local and immediate; the SERVER's answer arrives as a
         // reply and is what actually says whether it worked.
         clientRef.current?.sendDev(action.cmd, action.arg);
+        // A teleport's FACING is the client's, because the aim is. See
+        // `GameClient.setAim` — the server sets a station's yaw and loses it on
+        // the next command, so `tp` moved you without turning you.
+        if (action.aimYaw !== undefined) clientRef.current?.setAim(action.aimYaw);
         return;
     }
   };

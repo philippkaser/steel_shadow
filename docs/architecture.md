@@ -3309,3 +3309,292 @@ exactly that.
 - The frag and swarm bodies are primitives chosen for silhouette, not models.
   They are legible, which is the bar for a greybox; they are not art.
 - The lamp's blink is approximate for a cooked frag — §30.4.
+
+---
+
+## 31. M3 — the raid, and the three floors nobody could reach
+
+M3 is the brief's loop made real: insert at a staggered edge spawn, twelve
+minutes, three doors known at the start and a fourth at T-4:00, vaults with
+data cores in them, corporate security in the corridors, and one life. Die and
+your kit stays where you fell until the raid ends; get out and you keep what you
+were carrying.
+
+Everything is session-local, as the brief scopes it. There is no database, no
+stash and no meta service — a raid ends, a result is shown, and twenty seconds
+later everybody is re-inserted into a fresh one.
+
+### 31.1 The map came with three prerequisites
+
+The headline is SPIRE: ninety-six metres by sixty-four, four levels, one atrium
+open the whole way up, 188 axis-aligned boxes and two draw calls. It is a
+greybox and it is meant to be. What was not expected is that none of it could be
+built until three things underneath it were fixed.
+
+**The solver had no step-up.** Nothing had noticed for three milestones, and the
+reason is worth writing down: a shooting range is one storey tall, and the
+greybox's "steps" are 0.8 m boxes, which is just under a jump. On a map whose
+headline feature is four floors that stops being viable immediately — sliding
+removes the entire velocity component going into a surface, and a twelve
+centimetre kerb has the same normal a wall does, so fifteen metres of climb is
+nineteen jumps.
+
+`moveAndSlide` now runs the solver twice when a step is blocked and keeps
+whichever went further along the floor plane: slide normally, then sweep up by
+`stepHeight`, slide again from there with the vertical velocity removed, then
+sweep back down. Three properties make that shape worth the extra sweeps rather
+than a special case inside the slide loop. It cannot climb anything the raised
+hull would not fit through, because step two is the same collision code and not
+a relaxation of it. It costs one comparison when nothing is in the way. And a
+step that would end in mid-air is REJECTED at step three, so walking off a ledge
+is still walking off a ledge rather than a hop over it.
+
+**`sweepBox` did not report a flush contact.** It compared entry times with `>`,
+so a hull resting EXACTLY on a face entered at t = 0, tied, and came back as no
+hit at all — after which the caller moved into the surface and depenetration
+shoved it out again on the next tick, forever. That was invisible for three
+milestones because the outcome of the oscillation is "you stand still against
+the wall", which is what walking into a wall looks like anyway.
+
+It stops being invisible the moment there are stairs. The slide loop parks a
+blocked player flush against the thing it stopped them at — that is what being
+blocked means — so a flush hull is the state every walk into a step arrives in,
+and a flush hull produced no CONTACT, so the step-up above was never offered the
+one case it exists for. `>=` reports the tie as the real hit it is. A hull
+genuinely inside a box still reports nothing, because every axis's entry time is
+negative there, so depenetration keeps its job.
+
+One existing test moved by a tick: a player now leaves a ledge as soon as their
+hull genuinely clears it rather than one tick later. The coyote-time test walked
+a fixed six steps and had been landing exactly inside the window; it walks until
+airborne now, which is what it was always trying to say.
+
+**`StaticAabbWorld` was brute force.** M0's comment said it would become a grid
+"when the map grows", and twenty boxes became a hundred and eighty. The grid
+buckets INDICES rather than boxes and merges the touched cells' lists in
+ascending order, with a stamp array rejecting duplicates — so `query` returns
+exactly what brute force returned, in exactly that order. That is not tidiness:
+the order decides which surface wins a tie, and a tie resolved differently on
+the two sides is a desync. Boxes too large to bucket (the floor) go in a
+spanning list tested on every query, which is what they cost before.
+
+### 31.2 The reachability test found six floors nobody could reach
+
+Every geometric test in `maps.test.ts` before M3 checked a POINT: this spawn is
+clear, that target is above the floor, that pickup is not inside a wall. All of
+them passed on the first draft of SPIRE, in which the upper three levels were
+perfectly well formed and completely cut off.
+
+Three separate mistakes, each invisible to a point check:
+
+1. **A missing spread operator.** `push(slabWithHole(...))` pushed an ARRAY into
+   the box list instead of four boxes. The entire service block had no floors at
+   levels 1 and 2. TypeScript would have caught it — `push` is `(...b: Aabb[])`
+   — and did not, because the same call site was correct three lines below and
+   the type error was reported against a file nobody re-ran `tsc` on until later.
+2. **A flight pointing the wrong way.** The roof staircase climbed AWAY from the
+   well, which put its bottom step in mid-air over a ten-metre drop. A flight
+   starts on a floor, and at L2 the floor is everywhere the well is not.
+3. **A roof hatch sized by the treads.** The obvious rule — cut a hole over
+   every tread whose top is above the slab's underside — is wrong by two treads,
+   because the step-up's first move is to LIFT the hull and the lift is what
+   hits the ceiling. A player standing 1.9 m below a slab with a 1.8 m hull
+   cannot climb. Chasing that two treads at a time got it wrong twice; the
+   answer is to open the roof over the whole flight, which is what a stairwell
+   is anyway.
+
+So `maps.test.ts` now walks. It floods outward from the spawns using the real
+`moveAndSlide` with the same step height prediction runs, and asserts that the
+reachable set contains every extraction zone, every vault, every pickup and
+every dev station. It is slower than the rest of the file put together and it is
+the only test in it that would have failed on any of the three faults above.
+
+`flightTo` exists for the same reason: it places a flight by where it ARRIVES
+rather than where it starts, so the call site names the landing edge and the
+`steps × run` subtraction happens once, in one place, correctly.
+
+### 31.3 What is map data and what is replicated
+
+The rule from `MapWeaponRack` decides all of it: a thing is map data when both
+sides already have everything they need the moment `S_WELCOME` names the map,
+and replicated when it can CHANGE in a way two clients could disagree about.
+
+| | where it lives | why |
+|---|---|---|
+| Extraction zones | map data | Where they are never changes. Which are OPEN is one byte at 1 Hz. |
+| Vaults | replicated entities | They can be emptied, and two clients must not disagree about whether one still holds anything. |
+| Bodies | replicated entities | Same, plus they appear mid-raid. |
+| Patrol routes | map data | Enemies are placed by the level; a rectangle of random points is what you use when nobody has decided. |
+| The raid clock | derived | A pure function of a tick and the start tick, sent as state rather than derived on the client — see below. |
+
+The raid SEED is deliberately not sent. "Predict the rule, not the result" is
+the right instinct and it does not apply here: the client gains nothing from
+deriving which door opens at T-4:00, because the answer changes once, twelve
+minutes apart, and arrives in a 1 Hz message that is already being sent. The
+seed it would need is also the one M4 derives loot from, and handing that out is
+how a client knows what is in a vault before it opens one.
+
+### 31.4 Channels, and the one rule that matters about them
+
+Extracting, cracking a vault and stripping a body are one mechanism with three
+durations. All three are SERVER-OWNED and none is predicted, because not one of
+them is a function of the local command stream: extraction depends on a zone
+being open, cracking on a vault still holding something, looting on a body still
+being there. The client draws the bar from the local block; authority decides
+whether it fills.
+
+**A channel advances once per TICK, not once per command.** The rack edge and
+the throw edge live inside the command loop because both are edges on a command,
+and a client draining a backlog of three has three chances to have pressed the
+button. A channel is the opposite: it is a duration, and running it in the loop
+would let a client that hitched and sent four commands at once extract in six
+seconds instead of eight. Same family as `beamHoldSeconds` being spent in render
+seconds (§29.8) — a duration consumed at anything other than its own rate stops
+being the duration it says it is.
+
+**Taking damage does not interrupt an extraction.** The brief says extraction
+must be "uninterrupted", and the obvious reading — any hit resets it — makes a
+single drone plink a permanent denial of a door, which turns the fourth zone
+from a decision into a lottery. What extraction already costs is the right cost:
+eight seconds standing still, in one of four places everybody knows, with
+`STATE.Extracting` replicated to every client. Leaving interrupts. Dying
+interrupts. **This is a design call and it is the one in M3 most worth
+arguing with.**
+
+**Interaction has one resolver.** By M3 there are three things `F` can be
+pressed at, and the obvious implementation is three range checks on the client
+to draw a prompt and three more on the server to honour the key — six
+definitions of "close enough" for three things. Worse, three separate checks
+cannot answer the question that actually matters, which is not "am I near a
+vault" but "what would F do RIGHT NOW", and both sides have to agree. So
+`interactionAt` returns at most one answer and nearest wins.
+
+### 31.5 An extracted player is a flag, not a removal
+
+The obvious implementation of "they left" is to destroy the entity and zero the
+connection's `eid`. That cannot be done: an eid of zero already means
+"unassigned" in half a dozen places, and recycling it for "left successfully"
+would have a live connection treated as a joining one.
+
+So extraction sets `ClientConn.extracted`, the room skips those clients in the
+handful of loops that iterate players (blast targets, drone targets, hitbox
+history), and the snapshot builder drops them from `currentStates` — which
+removes them from every other client's view through the ordinary removal path
+that already existed. They are out of the world without being out of the
+process, which is what they need to be, because they are still connected
+watching the result.
+
+### 31.6 A guard is a route of one node plus a leash
+
+M1's drones flew to random points inside a rectangle, which is right for a
+shooting range and wrong for a raid in two ways. The rectangle is not the room,
+so a random point is inside a wall often enough that the give-up rule became
+load-bearing; and a patrol nobody authored cannot be designed against, when
+which corridors are dangerous IS the level design.
+
+Routes are map data now, and the waypoints are THREE-dimensional. M1's `{x, z}`
+plus "hold a fixed height above whatever is underneath" is exactly right in a
+room with one floor and useless in a map with four: a route crossing the bridge
+would fly to the right coordinates on the atrium floor nine metres below it. A
+drone in pursuit climbs to its target for the same reason — without it, a player
+who walks up one flight of stairs is permanently safe.
+
+A route of ONE node is a guard post, and that is not a special case: a drone
+that has arrived at its only waypoint holds station on it. What makes a guard a
+guard is `leashMetres`, which lives on the ROUTE rather than in the enemy
+config — what a drone IS belongs in `config/enemies/`, and how far it may follow
+you is a level-design decision that belongs next to the vault.
+
+`vault_guard` is a JSON file and nothing else, which is §8's promise holding for
+the second time. The only code the second enemy type cost was a table mapping
+entity id to config, which existed because `M1_DRONE` had been read directly
+wherever a drone's health, hitbox or damage was needed — correct for exactly as
+long as there is one of them, and the same coincidence §24 found between
+`M1_WEAPON.hitbox` and `HUMANOID_STD`.
+
+### 31.7 What the HUD spends its boldness on
+
+The brief is unusually specific: "Ammo and the raid timer are the loudest things
+on screen", and "**Spend your boldness on the extraction timer** — the 8-second
+channel is the most tense moment in the game and the UI should make it feel that
+way."
+
+So there are two loud things and nothing competes with them. The clock is top
+centre at a size nothing else approaches; it changes WEIGHT under a minute and
+pulses on the second under thirty. The channel is centre screen under the
+crosshair at a quarter of the frame's width, deliberately in the way, and it
+counts DOWN in seconds rather than filling a percentage — "three seconds" is a
+decision about whether to hold and "71%" is trivia.
+
+Neither uses colour. `ACCENT.coreGreen` appears exactly once in the whole
+renderer, on the vault glow, on `ACCENT_LAYER`, and it is legal because
+art-direction's fifth place is data cores and those are data cores. Extraction
+pads get luminance and MOTION instead: a closed pad is a scuff, an open one is a
+lit ring, one somebody is channelling on pulses on the channel's own clock. A
+door is not one of the five, and "but it is important" is the argument that
+turns five colours into seven.
+
+### 31.8 Two things only a browser could tell us
+
+**Teleporting between two extraction pads kept the first one's progress.** A
+zone has no entity, so `channelTargetEid` is 0 for every extraction, and the
+channel's identity check could not tell two of them apart — five seconds of DOCK
+finished as five seconds of ROOF and the HUD said DOCK the whole way. The zone
+id is part of the identity now. Only reachable by dev teleport on this map,
+because SPIRE's pads do not overlap, and there is now a test asserting they
+never will.
+
+**`tp <station>` moved you and never turned you.** Every station in every map
+carries a yaw whose entire job is "stand here and look at THAT", and not one of
+them had done anything since the console was built. `Room.teleportClient` sets
+`Rotation.yaw` server-side and it survives exactly one tick: a command carries
+ABSOLUTE angles — the M1 deviation — so the client's own aim arrives on the next
+tick and authority adopts it, as designed.
+
+That is not a bug in the deviation, it is the deviation being right, and it puts
+the fix on the client: the console already resolved the station by name out of
+map data both sides hold, so it knows the yaw without anything new going on the
+wire, and `GameClient.setAim` applies it next to the `sendDev`. A
+position-discontinuity heuristic was tried first and could not work — by the
+time a snapshot carries the teleport, the yaw in it is already the client's own.
+
+The cost of not having noticed: eight screenshots of SPIRE taken from eight
+stations were all at yaw 0, which is how a vault four metres in front of a
+camera came to look missing, and how half an hour went into looking for a
+rendering bug that was not there.
+
+**`check:frame` had the dev room's stations hardcoded.** That is the rule about
+nothing hardcoding which map it is on, in the tooling rather than the game. It
+takes the map's own stations now — and it turns on god mode, because a raid map
+SHOOTS BACK. Without it the tester died somewhere around the sixth station and
+every later capture was of a corpse's camera, with no symptom except the firing
+capture reporting that it had fired no rounds.
+
+Measured on SPIRE at 1280×720: every station inside the colour budget, the vault
+glow at 0.08% where it is closest, against a 3% target and a 5% hard fail.
+Measured tick cost with 8 players all firing: median 0.195 ms, p99 1.3 ms,
+against a 5 ms budget.
+
+### 31.9 What M3 does not settle
+
+- **Damage does not interrupt extraction.** §31.4. The one design call here most
+  worth arguing with.
+- **Weapons are not lootable.** A body yields cores, ammunition and packs.
+  Taking a gun off one needs somewhere to put the gun you are holding, and that
+  is an inventory screen rather than a keypress; M4 has the screen.
+- **Area-of-interest culling is still not built.** §5.3 calls it "the only
+  anti-wallhack a browser client gets" and scopes it to M3, and `inInterestSet`
+  still returns true for everything. The budget holds without it, which is
+  exactly why it did not get built, and that is not a good reason. SPIRE is the
+  first map with sightlines worth culling.
+- **Drones are still not solid to player movement** (§15, and M1's open
+  deviation). Unchanged.
+- **No fall damage.** A fourteen-metre drop off the roof is free, which makes
+  every vertical commitment one-way in only one direction. That is deliberate
+  for now — it makes disengaging always available — but it is a design decision
+  nobody has signed off.
+- **The result screen is a placeholder for a lobby.** M3 re-inserts everybody
+  into a fresh raid after twenty seconds because there is nowhere else to send
+  them. M4's meta service is where that goes.
+- **Smoke still does not block AI perception** (§28.6, §30.6). Unchanged, and
+  now there are guards worth blinding.

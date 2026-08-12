@@ -43,7 +43,27 @@ import {
 
 /** What running a line produced. */
 export type ConsoleAction =
-  | { kind: "send"; cmd: number; arg: number; echo: string }
+  | {
+      kind: "send";
+      cmd: number;
+      arg: number;
+      echo: string;
+      /**
+       * Where to point the player's aim, radians, once the command has gone.
+       *
+       * Only `tp` sets it, and it is here rather than on the server because a
+       * command carries ABSOLUTE angles — the M1 deviation — so the client's
+       * own aim arrives on the next tick and overwrites anything authority set.
+       * `Room.teleportClient` had been setting a station's yaw for one tick and
+       * losing it ever since the console was built, which meant `tp` moved you
+       * and never turned you.
+       *
+       * The console is the right place for it: it already resolved the station
+       * by name out of map data both sides hold, so it knows the answer without
+       * anything new going on the wire.
+       */
+      aimYaw?: number;
+    }
   | { kind: "print"; lines: string[] }
   | { kind: "error"; text: string }
   | { kind: "close" };
@@ -186,11 +206,15 @@ export const COMMANDS: readonly CommandSpec[] = [
       if (name === undefined) return err("tp <station>. try: " + names.join(", "));
       const picked = pick("station", name, names);
       if (isAction(picked)) return picked;
+      const index = names.indexOf(picked);
       return {
         kind: "send",
         cmd: DevCmd.Teleport,
-        arg: names.indexOf(picked),
+        arg: index,
         echo: `tp ${picked}`,
+        // A station's yaw is the whole reason it is a station and not a
+        // coordinate: it says stand HERE and look at THAT.
+        aimYaw: ctx.map.stations?.[index]?.yaw,
       };
     },
   },

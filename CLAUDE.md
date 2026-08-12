@@ -4,7 +4,23 @@ Browser-based PvPvE extraction shooter. Monochrome cyberpunk, hi-fi pixel art,
 brutal gunplay, permanent gear loss. 8 players, one dense vertical map, 12-minute
 raid timer.
 
-**Current state: M2's systems are in; the frame is not signed off.** M0's
+**Current state: M3 is in — the raid is playable end to end.** Insert on SPIRE,
+twelve minutes, three doors and a fourth at T-4:00, three vaults with data cores
+and a guard on each, four patrols, one life. Die and your kit stays where you
+fell until the raid ends; extract and you keep what you were carrying. It is all
+session-local, as the brief scopes it — no database, no stash, and twenty
+seconds after the clock runs out everybody is re-inserted into a fresh raid.
+`docs/architecture.md` §31 is the whole of it, including the three floors nobody
+could reach. 733 tests.
+
+M3 came with three prerequisites nobody had budgeted, all in the solver: it had
+no STEP-UP (so a four-storey map could only be climbed by jumping nineteen
+times), `sweepBox` did not report a FLUSH CONTACT (so the step-up it was given
+was never offered the one case it exists for), and `StaticAabbWorld` was still
+brute force (M0 said it would become a grid "when the map grows"; twenty boxes
+became a hundred and eighty). All three are §31.1.
+
+**Before that: M2's systems are in; the frame is not signed off.** M0's
 netcode and the whole of M1 (see below), plus **M2's look**: the scene renders
 to an integer-divisor low-res target and comes back through spatial GTAO with a
 fixed rotation, the measured split-tone grade, depth haze, an accent composite
@@ -125,6 +141,7 @@ Do not relitigate these silently. If you think one is wrong, say so and wait.
 | React's role | **View layer only. Zero React state in the game loop.** |
 | Recoil | Spray and cone move the **bullet**, on both sides, from command-stream state. Camera kick is a **client view effect** that reaches the server through the angles a command already carries. No server→client angle push. |
 | Services | Two. Raid server (stateless, one per match) + meta service (accounts, stash, loadouts). **The raid server never writes to the database.** |
+| Raid rules | A property of the MAP (`GameMap.mode`), not of the server. The console switches between a raid and a shooting range in one keystroke; the rules follow the geometry. |
 
 ---
 
@@ -446,6 +463,35 @@ These are the ones that get violated by accident. Several should be CI checks
   family as `x -= x*rate*dt`: a duration consumed at frame rate stops existing
   on a machine having a bad time. Clamp the bite, and let an explicit end be
   what ends the thing.
+- **A staircase is only a staircase if the solver can step up.** Sliding removes
+  the whole velocity component going into a surface, so a 12 cm kerb stops a
+  walking player exactly as dead as a wall does. `moveAndSlide` runs the solver
+  twice on a blocked step and keeps whichever went further along the floor — it
+  cannot climb anything the raised hull would not fit through, and it REJECTS a
+  step that would end in mid-air, so walking off a ledge is still walking off a
+  ledge. `stepHeight` is 0 for anything that is not a person; a drone that could
+  step up would climb the air.
+- **A hull resting EXACTLY on a face is a contact.** `sweepBox` compared entry
+  times with `>`, so a flush hull tied at t=0 and was reported as no hit — the
+  caller then walked into the surface and depenetration shoved it back out,
+  forever. Invisible for three milestones because the outcome is "you stand
+  still against the wall", which is what walking into a wall looks like. Fatal
+  the moment there are stairs: the slide loop PARKS a blocked player flush
+  against the step, so a flush hull is the state every climb begins in.
+- **A hole cut for a staircase is sized by the climber's HEAD, not the treads.**
+  The step-up's first move is to lift the hull, so a player 1.9 m below a slab
+  with a 1.8 m hull cannot climb — two treads before the treads themselves would
+  foul it. Open the shaft over the whole flight; that is what a stairwell is.
+- **Place a flight by where it ARRIVES.** `steps × run` subtracted in your head
+  at each call site is the arithmetic that put six floors out of reach. A
+  staircase that stops forty centimetres short of its slab is a hole you fall
+  down and one that overshoots is a step embedded in concrete. `flightTo` in
+  `map/spire.ts`.
+- **A geometric point check cannot find an unreachable floor.** Every spawn,
+  target and pickup assertion passed on a draft of SPIRE whose upper three levels
+  were perfectly formed and completely cut off. `maps.test.ts` floods outward
+  from the spawns with the REAL movement solver and asserts every door, vault,
+  pickup and station is in the reachable set.
 - **A thrown body does not use the player's gravity.** `MOVE.gravity` is tuned
   so a jump peaks at the right height; borrowing it for a grenade cut a level
   throw to eight metres. Throwables carry their own, and a test reads the
@@ -454,6 +500,50 @@ These are the ones that get violated by accident. Several should be CI checks
   The mine's wire direction used `2(xy + wz)` / `2(yz − wx)` — the transpose,
   i.e. the conjugate rotation. A floor mine's orientation is the identity, so
   it was right in every case anyone checked and mirrored on every wall.
+
+### The raid
+
+- **The rules follow the GEOMETRY, not a server flag.** `GameMap.mode` decides
+  whether a map respawns you, runs a clock and has doors, because `map dev_room`
+  in the console has to switch all three at once and both maps are alive in the
+  same process within one keystroke of each other. It also means the client —
+  which is told a map id and nothing else — knows which HUD to draw.
+- **A channel advances once per TICK, never once per command.** An edge belongs
+  in the command loop, because a client draining a backlog of three has three
+  chances to have pressed the button. A DURATION does not: the same client would
+  extract in six seconds instead of eight. Same family as a grace period spent
+  in render seconds.
+- **A channel's identity includes everything that could make it a different
+  channel.** Cracking half of one vault and finishing another is the obvious
+  case; the one that shipped is subtler — a zone has no entity, so every
+  extraction had target id 0 and two pads were indistinguishable. Five seconds
+  of DOCK completed as five seconds of ROOF.
+- **One resolver for the interact key.** Three range checks on the client to
+  draw a prompt and three on the server to honour it is six definitions of
+  "close enough", and none of them can answer the question that matters — not
+  "am I near a vault" but "what would F do RIGHT NOW". `interactionAt` returns
+  at most one answer and nearest wins.
+- **A thing is map data when both sides have it at the handshake, and
+  replicated when it can be EMPTIED.** Zones and routes are map data; vaults and
+  bodies are entities, because two clients disagreeing about whether a vault
+  still holds anything is two clients disagreeing about whether the last four
+  seconds were worth spending.
+- **"Extracted" is a flag, not a removal.** An eid of 0 already means
+  "unassigned"; recycling it for "left successfully" would have a live
+  connection treated as a joining one. The room skips them and the snapshot
+  builder drops them, which removes them from everyone's view through the
+  removal path that already existed.
+- **A teleport's FACING belongs to the client, because the aim does.** A command
+  carries absolute angles, so anything authority sets `Rotation.yaw` to survives
+  exactly one tick before the client's own aim overwrites it. `tp <station>`
+  therefore moved you without ever turning you, in every map, since the console
+  was built — and a station's yaw is the whole reason it is a station and not a
+  coordinate. The console knows the answer already (it resolved the name out of
+  map data) so nothing goes on the wire: `GameClient.setAim`.
+- **A dev tool on a raid map needs god mode.** `check:frame` measures the LOOK;
+  being killed by a vault guard is noise in that measurement, and the failure
+  was silent — the tester died around the sixth station and every later capture
+  was of a corpse's camera.
 
 ### Netcode
 
@@ -591,7 +681,20 @@ bun run check        # types, module boundaries, config ids, bandwidth budget
 bun run ids:sync     # append ids for new config files
 bun run check:palette  # re-derive art-direction §5 from reference/ (needs Pillow)
 bun run check:frame    # drive a browser, measure real frames against the budget
+STEEL_FRAME_MAP=spire bun run check:frame   # …from the raid map's stations
 ```
+
+### The maps
+
+| | mode | what it is |
+|---|---|---|
+| `spire` | raid | **The game.** 96 × 64 m, four levels, one atrium open the whole way up. Three extractions known at insert plus two candidates for the fourth, three vaults at three depths of commitment, seven authored routes. `map/spire.ts` explains what each piece of the layout is trying to do. |
+| `m0_room` | sandbox | The greybox the netcode was proved in. Respawn, no clock, no doors. |
+| `dev_room` | sandbox | The measuring instrument: stations, targets, the armoury, the physics bay. |
+
+A raid map's rules come from `GameMap.mode`, not from a server flag — so the
+console can switch between a raid and a shooting range in one keystroke and the
+rules follow the geometry.
 
 ### The weapons, and what each is for
 
@@ -641,6 +744,8 @@ bindings any more.**
 give <weapon>   equip a weapon into whichever hand its config names
 map <name>      switch map — everyone is re-inserted
 tp <station>    teleport to one of this map's stations
+raid <seconds>  wind the raid clock — `raid 241` is a second before the fourth door
+cores <n>       put data cores in your own bag
 noclip god freeze  step [ticks]  drones <n>  hp <n>  reset  help
 ```
 
@@ -663,7 +768,8 @@ production"** — a deployment that forgets an env var has to fail closed.
 Raid server env: `PORT`, `STEEL_SEED`, `STEEL_PROPS` (sandbox crate count,
 default 24), `STEEL_DRONES` (default 0 — see the M2 polish notes), `STEEL_SNAPSHOT_LOSS` (default 0.02
 outside production), `STEEL_DEV=1` (dev mode), `STEEL_MAP` (defaults to
-`dev_room` in dev mode and `m0_room` otherwise), `STEEL_FEEL_LAB` (follows
+`dev_room` in dev mode and **`spire`** otherwise — as of M3 the raid map is the
+game; `map m0_room` still switches to the greybox live), `STEEL_FEEL_LAB` (follows
 `STEEL_DEV` unless set). Client query params: `?raid=ws://…`, `?loss=`,
 `?lab=1` (feel lab + look lab), `?dev=0`/`?dev=1` (override the dev panel, which
 otherwise follows the server), `?debug=1` (exposes `window.__steel`,
@@ -753,9 +859,11 @@ Four calls made while building M1. None contradicts a non-negotiable.
 - **Drones are not solid to player movement.** Option 1 of `architecture.md` §15,
   which that section calls "cheapest and correct by construction". Solid drones
   need the per-command collision bounds §15 scopes into M3. **Still open.**
-- **Players respawn.** M1 is a shooting range with netcode attached and tuning a
-  gun means dying a few hundred times. M3 deletes it: an extraction shooter takes
-  your kit and sends you to the menu.
+- **Players respawn.** *Resolved in M3, and it went the way this predicted —
+  but only on the sandbox maps.* An extraction shooter takes your kit, so a
+  raid map does not respawn you and your kit stays where you fell. The dev room
+  and the greybox keep respawning, because tuning a gun still means dying a few
+  hundred times. The rules follow `GameMap.mode`.
 
 Blocking M1 **sign-off**: audio samples (layered transient/body/tail +
 round-robins, plus 3–4 impulse responses). The viewmodel is no longer blocking —

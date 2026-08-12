@@ -7,7 +7,29 @@ See `instructions.md` for the brief, `CLAUDE.md` for the working rules,
 `docs/architecture.md` for module boundaries and the wire format, and
 `docs/art-direction.md` for the measured palette.
 
-**Current milestone: M2 — the look.** The scene renders to a low-res target at
+**Current milestone: M3 — the raid, and it is playable end to end.** You insert
+at a staggered edge spawn on SPIRE with twelve minutes on the clock. Three
+extractions are known at insert and a fourth opens at T-4:00, announced to
+everyone. Data cores are in three vaults, each with a guard on it, and four
+patrols are between you and them. Standing in an extraction zone for eight
+seconds gets you out with what you are carrying; dying leaves it on the floor
+for whoever finds it, and there is no respawn. Everything is session-local —
+no database yet — so twenty seconds after the clock runs out, everybody is
+re-inserted into a fresh raid.
+
+```bash
+bun run dev                       # dev room; `map spire` in the console (`) to raid
+bun run --cwd packages/server-raid start    # a plain server: spire, no dev
+```
+
+The map is 96 × 64 m over four levels with an atrium open the whole way up, and
+it needed three things in the solver that nobody had budgeted: step-up (a
+four-storey map cannot be climbed by jumping nineteen times), a flush-contact
+fix without which step-up never fired, and a grid broadphase M0 had predicted
+would be needed "when the map grows". `docs/architecture.md` §31 is the
+post-mortem, including the three floors nobody could reach.
+
+**Underneath it: M2 — the look.** The scene renders to a low-res target at
 an integer divisor of the output and comes back through spatial GTAO, the
 measured split-tone grade, depth haze, an accent composite, bloom, ordered
 dither and grain, then a NEAREST upscale. No TAA. M1's vertical slice is
@@ -434,8 +456,14 @@ bindings any more.**
 give <weapon>      equip a weapon into whichever hand its config names
 map <name>         switch map — everyone is re-inserted
 tp <station>       teleport to one of this map's stations
+raid <seconds>     wind the raid clock. `raid 241` is a second before the fourth door
+cores <n>          put data cores in your own bag
 noclip god freeze  step [ticks]   drones <n>   hp <n>   reset   help
 ```
+
+`raid` is the one M3 could not do without. Everything interesting about a raid
+happens at two moments twelve minutes apart, and without it the only way to see
+either is to wait.
 
 Prefixes resolve (`give arc`), tab completes, up and down are history, and the
 server's answer is printed — including a refusal, which is most of the point:
@@ -447,6 +475,30 @@ and press `F`; `tp armoury` puts you in front of the row. Racks are map data
 rather than replicated entities — a rack never moves and never runs out, so
 both sides already have everything they need — and the range check has one
 implementation, shared, so the prompt and the key can never disagree.
+
+## The raid
+
+`shared/src/map/spire.ts` explains what each piece of the layout is trying to
+do; the short version is that the loot is deeper than the doors, verticality is
+one-way in a hurry, and the three known extractions are as far apart as the map
+allows. The fourth is a coin flip between the middle of the atrium floor and the
+north gallery — the two most contested squares on the map, because T-4:00 is
+supposed to be bad news rather than a convenience.
+
+| | |
+|---|---|
+| **Clock** | 12 minutes. The fourth door opens at T-4:00 and is announced. |
+| **Extraction** | Stand in the zone for 8 seconds. Leaving resets it; being shot does not (`docs/architecture.md` §31.4 argues with itself about that). `STATE.Extracting` is replicated, so everybody can see you doing it. |
+| **Vaults** | Three, holding 2/2/4 data cores. Four seconds to crack, standing still, with a guard on each. |
+| **Death** | No respawn. Your cores, your spare ammunition and your packs stay where you fell until the raid ends. 1.5 seconds to strip a body. |
+| **Enemies** | Four patrols and three vault guards, on authored routes. A guard is a route of one node plus a leash — it will leave its post to shoot you and it will go back. |
+
+What M3 deliberately did not do: weapons are not lootable off a body (that needs
+somewhere to put the one you are holding, which is M4's inventory screen), there
+is no fall damage, and **area-of-interest culling still is not built** — which
+`docs/architecture.md` §5.3 scopes to M3 and calls the only anti-wallhack a
+browser client gets. The bandwidth budget holds without it, which is exactly why
+it did not get built, and that is not a good reason.
 
 ## Deliberate friction
 
