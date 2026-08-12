@@ -22,6 +22,9 @@ import {
   RANGE_MARKS,
   SPRAY_DISTANCE_M,
   StaticAabbWorld,
+  TICK_DT,
+  moveAndSlide,
+  probeGround,
   createDir3,
   aimDirection,
   idOf,
@@ -253,4 +256,160 @@ describe("the registry", () => {
   test("the greybox is still map 1, because ids are forever", () => {
     expect(GREYBOX_M0.id).toBe(1);
   });
+});
+
+/**
+ * Can a player actually WALK there?
+ *
+ * ── Why this is a flood fill and not a set of assertions ────────────────────
+ *
+ * Every other test in this file checks a point: this spawn is clear, that
+ * target is above the floor. None of them can catch the failure that actually
+ * matters on a vertical map, which is a floor that is perfectly well formed and
+ * that nobody can reach — a staircase forty centimetres short of the slab it
+ * arrives on, a flight whose bottom step hangs over a ten-metre drop, a roof
+ * hatch sized by the treads instead of by the climber's head. SPIRE had all
+ * three, and every point assertion in this file passed on all of them.
+ *
+ * So this walks. It floods outward from the spawns using the REAL movement
+ * solver — the same `moveAndSlide` with the same step height prediction runs —
+ * and asks whether the set it reaches contains every door, every vault and
+ * every pickup. It is slower than the rest of the file put together and it is
+ * worth it: it is the only test here that would have failed on any of the six
+ * floors that shipped unreachable in the first draft.
+ */
+describe("everywhere a raid map asks you to go is walkable", () => {
+  /** Metres of travel per probe. About a quarter of a second at walking pace. */
+  const TICKS_PER_PROBE = 8;
+  /** Quantisation of the visited set. Coarse enough to terminate, fine enough
+   *  that a one-metre ledge is not smoothed away. */
+  const CELL_M = 1;
+  const CELL_Y = 0.5;
+
+  const DIRS: [number, number][] = [];
+  for (let i = 0; i < 8; i++) DIRS.push([Math.cos((i * Math.PI) / 4), Math.sin((i * Math.PI) / 4)]);
+
+  function reachableFrom(map: GameMap): Map<string, { x: number; y: number; z: number }> {
+    const world = mapWorldById(map.id);
+    const hull = { radius: MOVE.hullRadius, height: MOVE.hullHeight };
+
+    function walk(x: number, y: number, z: number, dx: number, dz: number) {
+      let vy = 0;
+      let grounded = true;
+      for (let t = 0; t < TICKS_PER_PROBE; t++) {
+        vy -= MOVE.gravity * TICK_DT;
+        const r = moveAndSlide(
+          x, y, z,
+          dx * MOVE.maxGroundSpeed, vy, dz * MOVE.maxGroundSpeed,
+          TICK_DT, hull, world, 0,
+          grounded ? MOVE.stepHeight : 0,
+        );
+        x = r.x; y = r.y; z = r.z; vy = r.vy;
+        grounded = r.grounded || probeGround(x, y, z, MOVE.groundProbe, hull, world, 0);
+        if (grounded && vy < 0) vy = 0;
+      }
+      return { x, y, z, grounded };
+    }
+
+    const key = (x: number, y: number, z: number) =>
+      `${Math.round(x / CELL_M)},${Math.round(y / CELL_Y)},${Math.round(z / CELL_M)}`;
+    const seen = new Map<string, { x: number; y: number; z: number }>();
+    const queue: { x: number; y: number; z: number }[] = [];
+    const visit = (p: { x: number; y: number; z: number }) => {
+      const k = key(p.x, p.y, p.z);
+      if (seen.has(k)) return;
+      seen.set(k, p);
+      queue.push(p);
+    };
+    for (const s of map.spawns) visit({ x: s.x, y: s.y, z: s.z });
+
+    while (queue.length > 0) {
+      const p = queue.pop()!;
+      for (const [dx, dz] of DIRS) {
+        const r = walk(p.x, p.y, p.z, dx, dz);
+        // Ending in mid-air is not a place you can stand, so it is not a place
+        // to keep exploring from.
+        if (!r.grounded) continue;
+        visit({ x: r.x, y: r.y, z: r.z });
+      }
+    }
+    return seen;
+  }
+
+  /** Is anything reachable within `tol` metres on the floor plane and a metre
+   *  vertically? A player does not have to stand on the exact centimetre. */
+  function near(
+    seen: Map<string, { x: number; y: number; z: number }>,
+    x: number,
+    y: number,
+    z: number,
+    tol: number,
+  ): boolean {
+    for (const p of seen.values()) {
+      if (Math.abs(p.y - y) > 1.0) continue;
+      const dx = p.x - x;
+      const dz = p.z - z;
+      if (dx * dx + dz * dz <= tol * tol) return true;
+    }
+    return false;
+  }
+
+  for (const map of ALL_MAPS.filter((m) => (m.extractZones?.length ?? 0) > 0)) {
+    describe(map.name, () => {
+      const seen = reachableFrom(map);
+
+      test("the spawns lead somewhere at all", () => {
+        // A sanity floor: eight spawns that reach thirty cells between them
+        // means the flood is broken, not that the map is small.
+        expect(seen.size).toBeGreaterThan(1000);
+      });
+
+      test("every level of the map is reachable", () => {
+        // The specific failure this catches: the first draft's upper three
+        // floors were fully formed and completely cut off, and nothing else in
+        // this file noticed.
+        const levels = new Set<number>();
+        for (const p of seen.values()) levels.add(Math.round(p.y / 4.8));
+        expect(levels.size).toBeGreaterThanOrEqual(4);
+      });
+
+      test("every extraction zone can be walked to", () => {
+        for (const zone of map.extractZones ?? []) {
+          expect({ zone: zone.name, reachable: near(seen, zone.x, zone.y, zone.z, 2.5) }).toEqual({
+            zone: zone.name,
+            reachable: true,
+          });
+        }
+      });
+
+      test("every vault can be walked to", () => {
+        for (const vault of map.vaults ?? []) {
+          expect({ vault: vault.name, reachable: near(seen, vault.x, vault.y, vault.z, 3) }).toEqual(
+            { vault: vault.name, reachable: true },
+          );
+        }
+      });
+
+      test("every pickup can be walked to", () => {
+        for (const p of map.pickups ?? []) {
+          expect({ at: `${p.x},${p.z}`, reachable: near(seen, p.x, p.y - 0.5, p.z, 2.5) }).toEqual({
+            at: `${p.x},${p.z}`,
+            reachable: true,
+          });
+        }
+      });
+
+      test("every dev station can be walked to", () => {
+        // A station is a place somebody will want to stand and look at
+        // something. One you can only reach by teleporting is one whose
+        // surroundings nobody has ever had to make sense of.
+        for (const s of map.stations ?? []) {
+          expect({ station: s.name, reachable: near(seen, s.x, s.y, s.z, 2.5) }).toEqual({
+            station: s.name,
+            reachable: true,
+          });
+        }
+      });
+    });
+  }
 });

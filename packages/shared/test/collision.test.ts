@@ -7,6 +7,11 @@ import {
   type Aabb,
   type Hull,
 } from "../src/sim/collision.ts";
+import { SPIRE } from "../src/map/spire.ts";
+import { mapWorldById } from "../src/map/registry.ts";
+// `box` is declared locally below — this file predates the map helpers.
+import { stairs } from "../src/map/types.ts";
+import { MOVE, TICK_DT } from "../src/sim/constants.ts";
 
 const hull: Hull = { radius: 0.36, height: 1.8 };
 
@@ -150,5 +155,187 @@ describe("oriented cube bounds", () => {
       expect(out.z).toBeGreaterThanOrEqual(0.28 - 1e-9);
       expect(out.x).toBeLessThanOrEqual(0.28 * Math.sqrt(3) + 1e-9);
     }
+  });
+});
+
+describe("the static broadphase grid", () => {
+  /** Brute force, which is what `StaticAabbWorld.query` used to be. */
+  function brute(boxes: readonly Aabb[], q: number[]): Aabb[] {
+    const [minX, minY, minZ, maxX, maxY, maxZ] = q as [
+      number, number, number, number, number, number,
+    ];
+    return boxes.filter(
+      (b) =>
+        b.maxX > minX && b.minX < maxX &&
+        b.maxY > minY && b.minY < maxY &&
+        b.maxZ > minZ && b.minZ < maxZ,
+    );
+  }
+
+  test("returns exactly what brute force returned, in exactly that order", () => {
+    // THE property the grid must not break. `query`'s order decides which
+    // surface wins a tie, and a tie resolved differently on the two sides is a
+    // desync — so the grid buckets INDICES and merges them ascending rather
+    // than walking cells and appending. Checked against the raid map, which is
+    // the one with enough boxes for the grid to matter.
+    const world = mapWorldById(SPIRE.id) as StaticAabbWorld;
+    const boxes = SPIRE.boxes;
+    // Deterministic pseudo-random probes — no Math.random in a test that has
+    // to be reproducible from a failure message.
+    let s = 12345;
+    const next = () => {
+      s = (Math.imul(s, 1664525) + 1013904223) >>> 0;
+      return s / 4294967296;
+    };
+    for (let i = 0; i < 4000; i++) {
+      const q = [
+        next() * 120 - 60,
+        next() * 26 - 4,
+        next() * 90 - 45,
+        0, 0, 0,
+      ];
+      q[3] = q[0]! + next() * 9;
+      q[4] = q[1]! + next() * 9;
+      q[5] = q[2]! + next() * 9;
+      const out: Aabb[] = [];
+      world.query(q[0]!, q[1]!, q[2]!, q[3]!, q[4]!, q[5]!, out);
+      const want = brute(boxes, q);
+      expect(out.length).toBe(want.length);
+      for (let j = 0; j < out.length; j++) expect(out[j]).toBe(want[j]!);
+    }
+  });
+
+  test("a box straddling several cells is returned once, not once per cell", () => {
+    // The obvious grid walks cells and appends whatever each holds, which emits
+    // a long box as many times as it has cells — and every caller of `query`
+    // then sweeps against it repeatedly.
+    const long = box(-40, 0, -1, 40, 1, 1);
+    const world = new StaticAabbWorld([long]);
+    const out: Aabb[] = [];
+    world.query(-50, -1, -5, 50, 5, 5, out);
+    expect(out.length).toBe(1);
+  });
+
+  test("an empty world answers nothing rather than throwing", () => {
+    const out: Aabb[] = [];
+    new StaticAabbWorld([]).query(-1, -1, -1, 1, 1, 1, out);
+    expect(out.length).toBe(0);
+  });
+
+  test("a query entirely outside the map's bounds finds nothing", () => {
+    const out: Aabb[] = [];
+    mapWorldById(SPIRE.id).query(500, 500, 500, 520, 520, 520, out);
+    expect(out.length).toBe(0);
+  });
+});
+
+describe("step-up", () => {
+  const STEPS = 8;
+  const RUN = 0.6;
+  /** Where the flight tops out. The landing starts here, flush. */
+  const TOP_X = 2 + STEPS * RUN;
+
+  /**
+   * Ground, a flight of `stairs()`, and a LANDING it arrives on.
+   *
+   * The landing is not decoration. Without it the flight ends in mid-air, and a
+   * player who walks the full length of the test simply strolls off the top
+   * and falls back to the floor — which is correct behaviour and looks exactly
+   * like a step-up that never worked. A staircase leads somewhere.
+   */
+  function flight(rise: number): StaticAabbWorld {
+    return new StaticAabbWorld([
+      box(-50, -1, -50, 50, 0, 50),
+      ...stairs({ x: 2, z: 0, axis: "+x", rise, run: RUN, steps: STEPS, width: 4 }),
+      box(TOP_X, 0, -2, TOP_X + 12, rise * STEPS, 2),
+    ]);
+  }
+
+  /** Walk +x for `ticks`, the way `stepCharacter` does. */
+  function walk(world: StaticAabbWorld, ticks: number, stepHeight: number = MOVE.stepHeight) {
+    let x = 0;
+    let y = 0.05;
+    let z = 0;
+    let vy = 0;
+    for (let i = 0; i < ticks; i++) {
+      vy -= MOVE.gravity * TICK_DT;
+      const grounded = probeGround(x, y, z, MOVE.groundProbe, hull, world, 0);
+      const r = moveAndSlide(
+        x, y, z, MOVE.maxGroundSpeed, vy, 0, TICK_DT, hull, world, 0,
+        grounded ? stepHeight : 0,
+      );
+      x = r.x; y = r.y; z = r.z; vy = r.vy;
+      if (r.grounded && vy < 0) vy = 0;
+    }
+    return { x, y };
+  }
+
+  test("a walking player climbs a staircase", () => {
+    // M3's whole map depends on this. Before it existed, every vertical face
+    // stopped a walking player dead — sliding removes the entire component
+    // going into the surface, and a 12 cm kerb has the same normal a wall does.
+    const end = walk(flight(0.4), 90);
+    expect(end.y).toBeCloseTo(0.4 * STEPS, 1);
+    expect(end.x).toBeGreaterThan(TOP_X);
+  });
+
+  test("and does NOT climb one taller than the step height", () => {
+    // The step is a rule, not a suggestion. A player who can walk up anything
+    // can walk up the outside of the building.
+    const end = walk(flight(MOVE.stepHeight + 0.15), 90);
+    expect(end.y).toBeLessThan(0.1);
+  });
+
+  test("with step-up disabled, the same flight is a wall", () => {
+    // Which is the state the solver was in for three milestones.
+    const end = walk(flight(0.4), 90, 0);
+    expect(end.y).toBeLessThan(0.1);
+  });
+
+  test("walking off a ledge is a fall, not a hop", () => {
+    // The step-up is rejected when it would end in mid-air. Without that
+    // rejection, every drop becomes a step onto nothing.
+    const world = new StaticAabbWorld([box(-50, -1, -50, 0, 0, 50)]);
+    let x = -1;
+    let y = 0.05;
+    let vy = 0;
+    for (let i = 0; i < 40; i++) {
+      vy -= MOVE.gravity * TICK_DT;
+      const r = moveAndSlide(
+        x, y, 0, MOVE.maxGroundSpeed, vy, 0, TICK_DT, hull, world, 0, MOVE.stepHeight,
+      );
+      x = r.x; y = r.y; vy = r.vy;
+    }
+    expect(x).toBeGreaterThan(0);
+    expect(y).toBeLessThan(-4);
+  });
+
+  test("a hull resting flush against a face still reports the contact", () => {
+    // The bug that made step-up useless: `sweepBox` compared entry times with
+    // `>`, so a hull sitting EXACTLY on a face entered at t=0, tied, and was
+    // reported as no hit at all. The slide loop parks a blocked player flush
+    // against the thing it stopped them at, so this is the state every walk
+    // into a step arrives in.
+    const world = new StaticAabbWorld([
+      box(-50, -1, -50, 50, 0, 50),
+      box(1, 0, -5, 5, 2, 5),
+    ]);
+    // Exactly against the face: the wall starts at x=1, the hull is 0.36 wide.
+    const r = moveAndSlide(1 - hull.radius, 0, 0, 1, 0, 0, TICK_DT, hull, world, 0, 0);
+    expect(r.contactCount).toBeGreaterThan(0);
+    expect(r.contacts[0]!.nx).toBe(-1);
+  });
+
+  test("a step-up cannot squeeze the hull under a ceiling it does not fit through", () => {
+    // Step-up lifts the hull before moving it, so a ceiling at head height
+    // blocks the climb — which is right, and is exactly what sized the raid
+    // map's roof hatch.
+    const world = new StaticAabbWorld([
+      box(-50, -1, -50, 50, 0, 50),
+      ...stairs({ x: 2, z: 0, axis: "+x", rise: 0.4, run: 0.6, steps: 8, width: 4 }),
+      box(2, hull.height + 0.2, -5, 20, hull.height + 1, 5),
+    ]);
+    const end = walk(world, 90);
+    expect(end.y).toBeLessThan(0.5);
   });
 });

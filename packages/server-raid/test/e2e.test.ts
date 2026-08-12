@@ -41,6 +41,13 @@ beforeAll(async () => {
       PORT: String(PORT),
       // Loss injection is a dev feature, not something this test should fight.
       STEEL_SNAPSHOT_LOSS: "0",
+      // The greybox, EXPLICITLY. A plain server starts on the raid map as of
+      // M3, and this test is about the netcode rather than about the raid — it
+      // walks a player in a straight line and reads their position back, which
+      // on `spire` would mean walking a player who is being shot at by four
+      // patrols and two guards. Naming the map also stops this test from
+      // silently changing meaning the next time the default does.
+      STEEL_MAP: "m0_room",
     },
     stdout: "pipe",
     stderr: "pipe",
