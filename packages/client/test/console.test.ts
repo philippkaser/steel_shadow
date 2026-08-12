@@ -218,15 +218,17 @@ describe("tp carries the station's facing", () => {
     const stations = DEV_ROOM.stations!;
     const target = stations.find((s) => s.yaw !== 0)!;
     const action = parseCommand(`tp ${target.name}`, ctx);
-    expect(action.kind).toBe("send");
-    expect(action).toMatchObject({ cmd: DevCmd.Teleport, aimYaw: target.yaw });
+    expect(action?.kind).toBe("send");
+    if (action?.kind !== "send") throw new Error("expected a send");
+    expect(action.cmd).toBe(DevCmd.Teleport);
+    expect(action.aimYaw).toBe(target.yaw);
   });
 
   test("and nothing else sets an aim", () => {
     const ctx = { map: DEV_ROOM, devHonoured: true };
     for (const line of ["god", "noclip", "give kr7", "hp 50", "cores 3"]) {
       const a = parseCommand(line, ctx);
-      if (a.kind === "send") expect(a.aimYaw).toBeUndefined();
+      if (a?.kind === "send") expect(a.aimYaw).toBeUndefined();
     }
   });
 });
