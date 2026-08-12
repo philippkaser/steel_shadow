@@ -953,6 +953,17 @@ export const DevCmd = {
    * someone dropped a JSON file in.
    */
   SetLoadout: 8,
+  /**
+   * Wind the raid clock to `arg` SECONDS remaining.
+   *
+   * The single most useful dev command M3 adds, and it is worth saying why:
+   * everything interesting about a raid happens at two moments twelve minutes
+   * apart, and without this the only way to see either is to wait. `raid 241`
+   * puts you one second before the fourth door opens.
+   */
+  SetRaidClock: 9,
+  /** Put `arg` data cores in your own bag, for testing the result screen. */
+  SetCores: 10,
 } as const;
 export type DevCmd = (typeof DevCmd)[keyof typeof DevCmd];
 

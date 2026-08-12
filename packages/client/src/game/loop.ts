@@ -56,7 +56,20 @@ import {
   readExplosion,
   readImpact,
   readShotFired,
+  readExtract,
+  readZoneOpen,
+  readLoot,
+  readRaidEnd,
+  CHANNEL,
+  INTERACT_KIND,
+  channelTicksFor,
+  createInteractTarget,
+  interactionAt,
+  zoneById,
   type BinaryReader,
+  type ContainerRef,
+  type LocalBlock,
+  type RaidState,
   type DecodedEvent,
   type DecodedSnapshot,
   type EntitySnapshot,
@@ -123,6 +136,12 @@ const decalPlacement = createDecalPlacement();
 const explosionEvent = { x: 0, y: 0, z: 0, radiusM: 0, kind: 0 };
 const hitConfirmEvent = { victim: 0, damage: 0, zone: 0, flags: 0 };
 const damageTakenEvent = { attacker: 0, damage: 0, dirYaw: 0 };
+const extractEvent = { zoneId: 0, phase: 0, progress: 0 };
+const zoneOpenEvent = { zoneId: 0, x: 0, y: 0, z: 0 };
+const lootEvent = { containerEid: 0, cores: 0, ammo: 0, packs: 0 };
+const raidEndEvent = { reason: 0, survived: 0, cores: 0, kills: 0 };
+/** Reused by the per-frame prompt. `interactionAt` writes into it. */
+const interactScratch = createInteractTarget();
 
 
 /**
@@ -252,6 +271,7 @@ export class GameClient {
         onReject: (reason) => this.opts.onStatus?.(`rejected (${reason})`),
         onStateChange: (s) => this.onTransportState(s),
         onEvent: (e, r) => this.onEvent(e, r),
+        onRaidState: (s) => this.onRaidState(s),
         onDevReply: (ok, text) => this.opts.onDevReply?.(ok, text),
       },
       opts.inputLossRate ?? 0,
@@ -287,14 +307,62 @@ export class GameClient {
    * broken when it correctly does nothing (`Room.serveWeaponRack` refuses the
    * same case, so that a rack cannot be leaned on as a free reload).
    */
-  private rackInReach(x: number, y: number, z: number): WeaponConfig | null {
-    if (this.map === null) return null;
-    const rack = rackAt(this.map, x, y, z);
-    if (rack === null) return null;
-    const cfg = weaponByKey(rack.weapon);
+  private rackInReach(weapon: string): WeaponConfig | null {
+    const cfg = weaponByKey(weapon);
     if (this.prediction.loadout.slots[cfg.slotKind]!.configId === cfg.id) return null;
     return cfg;
   }
+
+  /**
+   * What pressing F here would do, in words, or "".
+   *
+   * Through the SAME resolver the server honours the key with, over containers
+   * built from this client's own snapshot — so a prompt that appears and a key
+   * that does nothing is not a state this can reach. That was already the rule
+   * for racks (`sim/racks.ts`); M3 gives it two more things to be right about.
+   */
+  private promptAt(x: number, y: number, z: number): string {
+    if (this.map === null) return "";
+    const target = interactionAt(this.map, x, y, z, this.containerRefs(), interactScratch);
+    switch (target.kind) {
+      case INTERACT_KIND.Vault:
+        return `CRACK ${target.label}`;
+      case INTERACT_KIND.Body:
+        return `STRIP ${target.label}`;
+      case INTERACT_KIND.Rack:
+        return this.rackInReach(target.label)?.name ?? "";
+      default:
+        return "";
+    }
+  }
+
+  /**
+   * The containers this client can see, as `interactionAt` wants them.
+   *
+   * Built from the interpolated remotes rather than from a list of its own,
+   * because that IS the client's knowledge of the world — anything it cannot
+   * see it cannot interact with, which is the correct behaviour and falls out
+   * for free rather than needing a rule.
+   */
+  private containerRefs(): readonly ContainerRef[] {
+    const out = this.containerScratch;
+    out.length = 0;
+    for (const r of gameState.remotes.values()) {
+      if (r.archetype !== ARCHETYPE.Container && r.archetype !== ARCHETYPE.Loot) continue;
+      out.push({
+        eid: r.eid,
+        archetype: r.archetype,
+        x: r.x,
+        y: r.y,
+        z: r.z,
+        // `health` is "has anything left in it", exactly as it is for a pickup.
+        available: r.health > 0,
+        name: r.name,
+      });
+    }
+    return out;
+  }
+  private readonly containerScratch: ContainerRef[] = [];
 
   /** Copy the loadout into the render-facing state the HUD and viewmodel read. */
   private publishLoadout(): void {
@@ -724,9 +792,68 @@ export class GameClient {
         return;
       }
 
+      case EventId.EXTRACT: {
+        // Broadcast, deliberately: extracting is "the loudest thing you will
+        // ever do", so everybody hears it. It names the ZONE and not the
+        // player — see the event's note for why that distinction is the whole
+        // difference between tension and an ESP feed.
+        readExtract(reader, extractEvent);
+        const zone = this.map === null ? undefined : zoneById(this.map, extractEvent.zoneId);
+        if (zone === undefined) return;
+        effects.zoneActivity(zone.id, extractEvent.phase);
+        return;
+      }
+
+      case EventId.ZONE_OPEN: {
+        readZoneOpen(reader, zoneOpenEvent);
+        const zone = this.map === null ? undefined : zoneById(this.map, zoneOpenEvent.zoneId);
+        gameState.raid.announcedZone = zone?.name ?? "";
+        gameState.raid.announcedAt = performance.now();
+        // The mask in `S_RAID_STATE` carries the same fact a second later. This
+        // sets it NOW, because the banner and the lit pad should appear on the
+        // announcement rather than on the next 1 Hz packet.
+        gameState.raid.openZones |= 1 << zoneOpenEvent.zoneId;
+        return;
+      }
+
+      case EventId.LOOT: {
+        readLoot(reader, lootEvent);
+        effects.looted(lootEvent.cores);
+        return;
+      }
+
+      case EventId.RAID_END: {
+        readRaidEnd(reader, raidEndEvent);
+        const r = gameState.raid.result;
+        r.shown = true;
+        r.survived = raidEndEvent.survived !== 0;
+        r.reason = raidEndEvent.reason;
+        r.cores = raidEndEvent.cores;
+        r.kills = raidEndEvent.kills;
+        return;
+      }
+
       default:
         return;
     }
+  }
+
+  /**
+   * The 1 Hz raid clock.
+   *
+   * Straight into the render state. The HUD subscribes to it transiently, like
+   * everything else — a message that arrives once a second is still not
+   * something React should re-render for.
+   */
+  private onRaidState(s: RaidState): void {
+    const raid = gameState.raid;
+    raid.active = true;
+    raid.phase = s.phase;
+    raid.ticksRemaining = s.ticksRemaining;
+    raid.openZones = s.openZones;
+    raid.alive = s.alive;
+    raid.extracted = s.extracted;
+    raid.coresRemaining = s.coresRemaining;
   }
 
   private onSnapshot(
@@ -781,6 +908,7 @@ export class GameClient {
       local.throwCounts[i] = block.throwCounts[i] ?? 0;
     }
     local.cookTicks = block.cookTicks;
+    this.publishChannel(block);
     // Ammo comes from the PREDICTED loadout rather than straight off the block,
     // for the same reason the reload bar does: the block is the state at the
     // acked tick and the player has fired since. Reading it here would make the
@@ -794,6 +922,41 @@ export class GameClient {
     gameState.net.serverTick = decoded.header.serverTick;
     gameState.net.ackedClientTick = decoded.header.ackedClientTick;
     this.statsSnapshots++;
+  }
+
+  /**
+   * The channel bar, from the local block.
+   *
+   * Server-owned and not predicted, so this is a copy rather than a
+   * reconciliation: every one of the three depends on something the command
+   * stream does not imply — whether the zone is open, whether the vault still
+   * holds anything, whether the body is still there.
+   *
+   * The LABEL is resolved locally from the same map and snapshot data the
+   * prompt uses, because `channelTarget` is one byte and only has to be enough
+   * to name the thing (see the field's note in `protocol/messages.ts`).
+   */
+  private publishChannel(block: LocalBlock): void {
+    const raid = gameState.raid;
+    raid.cores = block.cores;
+    raid.channelKind = block.channelKind;
+    const total = channelTicksFor(block.channelKind);
+    raid.channelProgress = total > 0 ? Math.min(1, block.channelTicks / total) : 0;
+    if (block.channelKind === CHANNEL.Extract) {
+      raid.channelLabel =
+        (this.map === null ? undefined : zoneById(this.map, block.channelTarget))?.name ?? "";
+    } else if (block.channelKind !== CHANNEL.None) {
+      let label = "";
+      for (const r of gameState.remotes.values()) {
+        if ((r.eid & 0xff) === block.channelTarget) {
+          label = r.name;
+          break;
+        }
+      }
+      raid.channelLabel = label;
+    } else {
+      raid.channelLabel = "";
+    }
   }
 
   /**
@@ -1061,8 +1224,7 @@ export class GameClient {
     // welcome lands, and `mapById` throws on an id it does not know — an
     // unknown map is never a soft failure, which is right everywhere except in
     // a per-frame callback that runs before the handshake.
-    const rackCfg = this.rackInReach(b.x, b.y, b.z);
-    local.interactPrompt = rackCfg?.name ?? "";
+    local.interactPrompt = this.promptAt(b.x, b.y, b.z);
 
     // The amp, winding up in front of the muzzle. Placed here rather than in
     // the render layer because the muzzle position is a function of the EYE and

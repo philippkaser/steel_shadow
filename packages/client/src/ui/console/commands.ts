@@ -254,6 +254,28 @@ export const COMMANDS: readonly CommandSpec[] = [
     },
   },
   {
+    name: "raid",
+    usage: "<seconds>",
+    help: "wind the raid clock — `raid 241` is one second before the fourth door",
+    complete: null,
+    run: (args) => {
+      const n = int("seconds", args[0], 60);
+      if (isAction(n)) return n;
+      return { kind: "send", cmd: DevCmd.SetRaidClock, arg: n, echo: `raid ${n}s` };
+    },
+  },
+  {
+    name: "cores",
+    usage: "<count>",
+    help: "put data cores in your own bag",
+    complete: null,
+    run: (args) => {
+      const n = int("count", args[0], 1);
+      if (isAction(n)) return n;
+      return { kind: "send", cmd: DevCmd.SetCores, arg: n, echo: `cores ${n}` };
+    },
+  },
+  {
     name: "reset",
     usage: "",
     help: "put the targets, drones and crates back",

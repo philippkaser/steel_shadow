@@ -13,8 +13,8 @@
  */
 
 import { useFrame } from "@react-three/fiber";
-import { MOVE, RAMP, mapById } from "@steel/shared";
-import { useMemo, useRef } from "react";
+import { ACCENT, MOVE, RAMP, mapById } from "@steel/shared";
+import { useLayoutEffect, useMemo, useRef } from "react";
 import type {
   DirectionalLight,
   Group,
@@ -28,7 +28,9 @@ import { Combat } from "./Combat.tsx";
 import { Greybox } from "./Greybox.tsx";
 import { Viewmodel } from "./Viewmodel.tsx";
 import { WeaponRacks } from "./WeaponRacks.tsx";
+import { ExtractZones } from "./ExtractZones.tsx";
 import { PostStack } from "./post/PostStack.tsx";
+import { ACCENT_LAYER } from "./post/pipeline.ts";
 import { Perf } from "r3f-perf";
 
 /**
@@ -47,6 +49,7 @@ const PERF = new URLSearchParams(location.search).get("perf") === "1";
 import {
   DRONE_HEIGHT,
   MAX_DRONES,
+  MAX_CONTAINERS,
   MAX_PICKUPS,
   MAX_PROPS,
   MAX_REMOTES,
@@ -74,6 +77,9 @@ function RemotesAndProps() {
   const targets = useRef<InstancedMesh>(null);
   const ammoPickups = useRef<InstancedMesh>(null);
   const healthPickups = useRef<InstancedMesh>(null);
+  const vaults = useRef<InstancedMesh>(null);
+  const vaultCores = useRef<InstancedMesh>(null);
+  const bodies = useRef<InstancedMesh>(null);
   const viewmodel = useRef<Group>(null);
   const muzzleLight = useRef<PointLight>(null);
   const fragBodies = useRef<InstancedMesh>(null);
@@ -88,6 +94,20 @@ function RemotesAndProps() {
     [],
   );
   const barrels = useRef<InstancedMesh>(null);
+
+  /**
+   * The core glow is the ONLY thing in the scene graph on the accent layer.
+   *
+   * `layers.set` REPLACES rather than adds, so this mesh is drawn in the accent
+   * pass and nowhere else — which is what makes it a colour at all. The grade
+   * is a pure function of luminance, so anything left in the main buffer comes
+   * out grey however saturated its material is; CLAUDE.md: "the accents are a
+   * separate RENDER PASS, not a bright colour".
+   */
+  useLayoutEffect(() => {
+    vaultCores.current?.layers.set(ACCENT_LAYER);
+  }, []);
+
   useGameFrame(
     capsules,
     facings,
@@ -97,6 +117,9 @@ function RemotesAndProps() {
     targets,
     ammoPickups,
     healthPickups,
+    vaults,
+    vaultCores,
+    bodies,
     { bodies: deviceBodies, seekers, lamps: deviceLamps },
     barrels,
     viewmodel,
@@ -183,6 +206,49 @@ function RemotesAndProps() {
           emissive={new Color(RAMP.gunmetal)}
           roughness={0.4}
           metalness={0.1}
+        />
+      </instancedMesh>
+
+      {/* Vaults, and the cores inside them.
+
+          The vault BODY is luminance, like everything else in the world. The
+          glow is `ACCENT.coreGreen`, and this is the one place in the whole
+          renderer where that token is legal: art-direction's fifth colour is
+          data cores, and these are data cores. It sits on `ACCENT_LAYER`, which
+          is what makes it a colour at all — the grade is a pure function of
+          luminance, so an accent left in the main buffer comes out grey.
+
+          It is also the ONE thing on the map that draws you across open ground,
+          which is the entire reason the palette reserved a colour for it. An
+          emptied vault stops drawing its glow, so a cracked one reads as spent
+          from the far side of the atrium. */}
+      <instancedMesh ref={vaults} args={[undefined, undefined, MAX_CONTAINERS]} frustumCulled={false}>
+        <boxGeometry args={[1.1, 1.3, 0.7]} />
+        <meshStandardMaterial color={RAMP.gunmetal} roughness={0.65} metalness={0.45} />
+      </instancedMesh>
+      <instancedMesh
+        ref={vaultCores}
+        args={[undefined, undefined, MAX_CONTAINERS]}
+        frustumCulled={false}
+      >
+        <boxGeometry args={[0.5, 0.12, 0.06]} />
+        <meshBasicMaterial color={new Color(ACCENT.coreGreen)} toneMapped={false} />
+      </instancedMesh>
+
+      {/* Somebody's kit, on the floor where they fell.
+
+          Deliberately NOT a corpse mesh. A body lying on the ground is a
+          silhouette a player has to distinguish from a living one at range,
+          under a monochrome grade, which is precisely the thing CLAUDE.md says
+          the palette cannot help with. A low crate with a lid reads as a
+          container from any angle and never reads as a threat. */}
+      <instancedMesh ref={bodies} args={[undefined, undefined, MAX_CONTAINERS]} frustumCulled={false}>
+        <boxGeometry args={[0.8, 0.34, 0.55]} />
+        <meshStandardMaterial
+          color={RAMP.steel}
+          emissive={new Color(RAMP.iron)}
+          roughness={0.75}
+          metalness={0.2}
         />
       </instancedMesh>
 
@@ -446,6 +512,7 @@ export function Scene({ mapId }: { mapId: number }) {
       {/* Dev-room armoury. Built from map data, so a map without racks renders
           nothing and costs nothing. */}
       <WeaponRacks mapId={mapId} />
+      <ExtractZones mapId={mapId} />
       <Combat />
       <PostStack />
       {PERF && <Perf position="bottom-left" />}

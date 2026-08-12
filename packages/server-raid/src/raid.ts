@@ -166,7 +166,18 @@ export function stepChannel(
   // A different thing, or the same kind against a different target, is a fresh
   // channel. Carrying progress across would let a player crack half of one
   // vault, walk to another and finish it.
-  if (!had || p.channelKind !== wantKind || p.channelTargetEid !== wantTargetEid) {
+  //
+  // The ZONE has to be part of that identity and not just the entity id, which
+  // it was not until a dev teleport from one pad to another kept the first
+  // pad's progress AND its name — five seconds of DOCK finishing as five
+  // seconds of ROOF. A zone has no entity, so `wantTargetEid` is 0 for every
+  // extraction and the check above could not tell two of them apart.
+  if (
+    !had ||
+    p.channelKind !== wantKind ||
+    p.channelTargetEid !== wantTargetEid ||
+    p.channelZoneId !== wantZoneId
+  ) {
     p.channelKind = wantKind;
     p.channelTargetEid = wantTargetEid;
     p.channelZoneId = wantZoneId;

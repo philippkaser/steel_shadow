@@ -74,8 +74,19 @@ const DEV = process.env.STEEL_DEV === "1";
  * the only write path into sim config, and it is open in dev and nowhere else.
  */
 const FEEL_LAB = (process.env.STEEL_FEEL_LAB ?? (DEV ? "1" : "0")) === "1";
-/** Which map to start on. `m0_room` or `dev_room`. Dev starts in the dev room. */
-const MAP = process.env.STEEL_MAP ?? (DEV ? "dev_room" : "m0_room");
+/**
+ * Which map to start on.
+ *
+ * A plain server now starts on `spire`, because as of M3 that is the GAME — a
+ * twelve-minute raid with doors and vaults, rather than the room the netcode
+ * was proved in. `m0_room` is still a map and `map m0_room` still switches to
+ * it live; it just stopped being what a deployment serves by default.
+ *
+ * Dev still starts in the dev room, which CLAUDE.md settled and M3 does not
+ * reopen: the dev room is the measuring instrument, and `map spire` reaches the
+ * raid in one keystroke from inside it.
+ */
+const MAP = process.env.STEEL_MAP ?? (DEV ? "dev_room" : "spire");
 
 /** Dev-only, and only reachable when FEEL_LAB is on. See the /dev/feel route. */
 const CORS = {

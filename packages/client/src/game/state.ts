@@ -151,6 +151,52 @@ function emptySlot(): SlotRenderState {
   };
 }
 
+/**
+ * The raid, as the HUD needs it.
+ *
+ * Written from `S_RAID_STATE` at 1 Hz and from the local block at 30, and read
+ * by the HUD through the same transient-subscription route everything else
+ * takes. Nothing here is per-frame: the clock changes once a second and the
+ * channel is a number the bar interpolates from.
+ */
+export interface RaidRenderState {
+  /** True on a raid map. False in the dev room and the greybox. */
+  active: boolean;
+  /** `RAID_PHASE`. */
+  phase: number;
+  /** Ticks left on the clock. */
+  ticksRemaining: number;
+  /** Bit N is extraction zone N. */
+  openZones: number;
+  alive: number;
+  extracted: number;
+  coresRemaining: number;
+  /** Data cores this player is carrying. From the local block, every tick. */
+  cores: number;
+  /** `CHANNEL` — what the bar is for. */
+  channelKind: number;
+  /** How far through, 0..1. */
+  channelProgress: number;
+  /** What the channel is against: a zone name, a vault name, a victim's name. */
+  channelLabel: string;
+  /**
+   * The zone that opened most recently and when, for the announcement banner.
+   * `performance.now()`, so the banner can fade on the render clock — it is a
+   * view effect and nothing reads it back.
+   */
+  announcedZone: string;
+  announcedAt: number;
+  /** Set by `RAID_END`. The result screen reads it and nothing else does. */
+  result: {
+    /** True once the raid has ended FOR THIS PLAYER — extracted, or the clock. */
+    shown: boolean;
+    survived: boolean;
+    reason: number;
+    cores: number;
+    kills: number;
+  };
+}
+
 export interface NetStats {
   rttMs: number;
   snapshotHz: number;
@@ -233,6 +279,22 @@ export const gameState = {
     activeSlot: 0,
     slots: [emptySlot(), emptySlot()],
   } as LoadoutRenderState,
+  raid: {
+    active: false,
+    phase: 0,
+    ticksRemaining: 0,
+    openZones: 0,
+    alive: 0,
+    extracted: 0,
+    coresRemaining: 0,
+    cores: 0,
+    channelKind: 0,
+    channelProgress: 0,
+    channelLabel: "",
+    announcedZone: "",
+    announcedAt: 0,
+    result: { shown: false, survived: false, reason: 0, cores: 0, kills: 0 },
+  } as RaidRenderState,
   /** Owned by the interpolator; the render layer only reads it. */
   remotes: new Map<number, RemoteRenderState>() as ReadonlyMap<number, RemoteRenderState>,
   /** Transient combat effects. Owned by the loop; the render layer only reads. */

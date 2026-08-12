@@ -61,6 +61,7 @@ import {
   Rotation,
   STATE,
   TICK_HZ,
+  RAID,
   Team,
   Velocity,
   WeaponSlot,
@@ -180,8 +181,18 @@ import {
 /** Reused every tick — the tick allocates nothing. */
 const pickupGrant: PickupGrant = { ammoRounds: 0, packs: 0 };
 
-/** Brief: 12-minute raid timer. Not enforced until M3; the clock runs from M0. */
-export const RAID_DURATION_TICKS = 12 * 60 * TICK_HZ;
+/**
+ * Brief: 12-minute raid timer.
+ *
+ * An ALIAS as of M3, not a second definition. It was declared here in M0 with
+ * the note "not enforced until M3; the clock runs from M0", and M3 needed the
+ * same number on the client — so it moved to `shared/sim/raid.ts` and this is
+ * what is left. Two constants both meaning "how long a raid is" is the failure
+ * mode `shared/` exists to prevent, and it is worse here than most: the two
+ * would disagree by exactly the amount somebody edited one of them, and the
+ * symptom would be a clock that hits zero before the server thinks it has.
+ */
+export const RAID_DURATION_TICKS = RAID.durationTicks;
 
 /** Half-extent of a sandbox crate. Shared, because the client collides too. */
 const PROP_HALF = PROP.half;
@@ -1406,6 +1417,20 @@ export class Room {
         conn.loadoutKeys = keys;
         this.equipLoadoutFor(conn);
         return `${conn.name} loadout → ${keys.filter((k) => k !== "").join(" + ") || "(empty)"}`;
+      }
+      case DevCmd.SetRaidClock: {
+        if (!this.raid.active) return "not a raid map";
+        // Moving the START tick rather than a "remaining" field, because the
+        // remaining time is DERIVED from it everywhere — the zone mask, the
+        // phase, the 1 Hz packet. A second source of truth for the clock would
+        // be a clock that disagrees with the doors.
+        const seconds = Math.max(0, Math.min(12 * 60, arg));
+        this.raid.startTick = this.world.tick - (RAID.durationTicks - seconds * TICK_HZ);
+        return `raid clock → ${seconds}s`;
+      }
+      case DevCmd.SetCores: {
+        conn.cores = Math.max(0, Math.min(255, arg));
+        return `${conn.name} cores ${conn.cores}`;
       }
       default:
         return null;

@@ -9,6 +9,8 @@ import { Console, pushDevReply } from "./Console.tsx";
 import { FeelLab } from "./FeelLab.tsx";
 import { CombatHud } from "./hud/CombatHud.tsx";
 import { DeathScreen } from "./hud/DeathScreen.tsx";
+import { RaidHud } from "./hud/RaidHud.tsx";
+import { RaidResult } from "./hud/RaidResult.tsx";
 import { LookHud } from "./hud/LookHud.tsx";
 import { NetHud } from "./hud/NetHud.tsx";
 import { LookLab } from "./LookLab.tsx";
@@ -175,6 +177,8 @@ export function App() {
       {SHOW_HUD && <NetHud />}
       {SHOW_HUD && <CombatHud />}
       {SHOW_HUD && <DeathScreen />}
+      {SHOW_HUD && <RaidHud />}
+      {SHOW_HUD && <RaidResult />}
       {SHOW_HUD && (LOOK_HUD_OVERRIDE ?? showDev) && <LookHud />}
       {SHOW_HUD && FEEL_LAB && <FeelLab raidHttpUrl={RAID_HTTP} />}
       {/* The look lab shares the feel lab's leva panel — leva merges

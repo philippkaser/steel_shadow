@@ -530,9 +530,14 @@ export const SPIRE: GameMap = {
     { name: "roof", x: 40, y: LEVEL[3] + 0.05, z: 0, yaw: -1.5707963, note: "the ROOF extraction" },
     { name: "tunnel", x: 42, y: 0.05, z: 26, yaw: -1.5707963, note: "the TUNNEL dead end" },
     { name: "atrium", x: -8, y: 0.05, z: 0, yaw: -1.5707963, note: "the fourth-zone candidate" },
-    { name: "bridge", x: -14, y: LEVEL[2] + 0.05, z: 0, yaw: -1.5707963, note: "REGISTRY, in the open" },
-    { name: "coldstore", x: 41, y: 0.05, z: -22, yaw: 0, note: "COLDSTORE, behind its corridor" },
-    { name: "subcore", x: -44, y: LEVEL[1] + 0.05, z: -21, yaw: 3.14159, note: "SUBCORE, on the mezzanine" },
+    // The three vault stations stand OFF their vault and look AT it. A station
+    // whose note says "look at this" and which puts you inside the thing, or
+    // facing away from it, is a station that has to be corrected by hand every
+    // time it is used — which is what all three of these did.
+    // yaw = atan2(−dx, −dz) for the map's forward = (−sin yaw, −cos yaw).
+    { name: "bridge", x: -20, y: LEVEL[2] + 0.05, z: 0, yaw: -1.5707963, note: "REGISTRY, in the open" },
+    { name: "coldstore", x: 41, y: 0.05, z: -21, yaw: -0.4636, note: "COLDSTORE, behind its corridor" },
+    { name: "subcore", x: -44, y: LEVEL[1] + 0.05, z: -23, yaw: 0, note: "SUBCORE, on the mezzanine" },
     { name: "well", x: 32, y: 0.05, z: 0, yaw: 0, note: "the bottom of the stair well" },
   ],
 };

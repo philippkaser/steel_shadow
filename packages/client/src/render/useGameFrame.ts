@@ -55,6 +55,14 @@ export const MAX_TARGETS = 32;
 
 /** Hard cap on rendered pickups of each kind. */
 export const MAX_PICKUPS = 32;
+/**
+ * Hard cap on vaults and bodies drawn at once.
+ *
+ * Three vaults plus eight bodies is eleven on the worst raid SPIRE can produce,
+ * and a raid cannot produce more bodies than it has players. Sixteen leaves
+ * room for a map with more vaults without leaving room for a bug.
+ */
+export const MAX_CONTAINERS = 16;
 
 /**
  * Hard caps on thrown devices and on swarm seekers.
@@ -182,6 +190,9 @@ export function useGameFrame(
   targets: RefObject<InstancedMesh | null>,
   ammoPickups: RefObject<InstancedMesh | null>,
   healthPickups: RefObject<InstancedMesh | null>,
+  vaults: RefObject<InstancedMesh | null>,
+  vaultCores: RefObject<InstancedMesh | null>,
+  lootBodies: RefObject<InstancedMesh | null>,
   devices: DeviceMeshes,
   barrels: RefObject<InstancedMesh | null>,
   viewmodel: RefObject<Group | null>,
@@ -224,12 +235,18 @@ export function useGameFrame(
     const targetMesh = targets.current;
     const ammoMesh = ammoPickups.current;
     const healthMesh = healthPickups.current;
+    const vaultMesh = vaults.current;
+    const vaultCoreMesh = vaultCores.current;
+    const bodyMesh = lootBodies.current;
     const seekerMesh = devices.seekers.current;
     const lampMesh = devices.lamps.current;
     const barrelMesh = barrels.current;
     if (
       ammoMesh === null ||
       healthMesh === null ||
+      vaultMesh === null ||
+      vaultCoreMesh === null ||
+      bodyMesh === null ||
       seekerMesh === null ||
       barrelMesh === null ||
       capsuleMesh === null ||
@@ -253,6 +270,9 @@ export function useGameFrame(
     let sk = 0;
     let br = 0;
     let lamp = 0;
+    let vt = 0;
+    let vc = 0;
+    let bd = 0;
     deviceCounts.fill(0);
     // Bob and spin are derived from the clock, not replicated: they are the
     // only thing that makes a small box on a dark floor catch the eye, and
@@ -300,6 +320,54 @@ export function useGameFrame(
         mesh.setMatrixAt(slot, matrix);
         if (ammo) pa++;
         else ph++;
+        continue;
+      }
+
+      /**
+       * Vaults, and the cores glowing through the seam of an unopened one.
+       *
+       * `health === 0` means emptied — the same convention a pickup uses — so a
+       * cracked vault keeps its body and loses its glow. That is the whole of
+       * the feedback and it is deliberately visible from across the atrium: the
+       * one thing a player needs to know at range is whether a vault is still
+       * worth crossing open ground for.
+       */
+      if (r.archetype === ARCHETYPE.Container) {
+        if (vt >= MAX_CONTAINERS) continue;
+        position.set(r.x, r.y + 0.65, r.z);
+        euler.set(0, r.yaw, 0, "YXZ");
+        quaternion.setFromEuler(euler);
+        matrix.compose(position, quaternion, scale.set(1, 1, 1));
+        vaultMesh.setMatrixAt(vt, matrix);
+        vt++;
+        if (r.health > 0 && vc < MAX_CONTAINERS) {
+          // On the FRONT face, at chest height, so it reads as light escaping a
+          // seam rather than as a decal on a box. Pulsed very slowly — a core
+          // is a power source, not an alarm.
+          const pulse = 0.9 + 0.1 * Math.sin(now * 1.7);
+          position.set(
+            r.x - Math.sin(r.yaw) * 0.36,
+            r.y + 0.78,
+            r.z - Math.cos(r.yaw) * 0.36,
+          );
+          matrix.compose(position, quaternion, scale.set(pulse, pulse, 1));
+          vaultCoreMesh.setMatrixAt(vc, matrix);
+          vc++;
+        }
+        continue;
+      }
+
+      // Somebody's kit. Stops being drawn once it has been stripped: an empty
+      // container that still looks like loot is a walk across the map for
+      // nothing, which the map is already asking enough of.
+      if (r.archetype === ARCHETYPE.Loot) {
+        if (bd >= MAX_CONTAINERS || r.health === 0) continue;
+        position.set(r.x, r.y + 0.17, r.z);
+        euler.set(0, deviceYaw(r.eid), 0, "YXZ");
+        quaternion.setFromEuler(euler);
+        matrix.compose(position, quaternion, scale.set(1, 1, 1));
+        bodyMesh.setMatrixAt(bd, matrix);
+        bd++;
         continue;
       }
 
@@ -555,6 +623,12 @@ export function useGameFrame(
     droneMesh.count = MAX_DRONES;
     coreMesh.count = MAX_DRONES;
     targetMesh.count = MAX_TARGETS;
+    vaultMesh.count = vt;
+    vaultMesh.instanceMatrix.needsUpdate = true;
+    vaultCoreMesh.count = vc;
+    vaultCoreMesh.instanceMatrix.needsUpdate = true;
+    bodyMesh.count = bd;
+    bodyMesh.instanceMatrix.needsUpdate = true;
     ammoMesh.count = MAX_PICKUPS;
     healthMesh.count = MAX_PICKUPS;
     seekerMesh.count = MAX_SEEKERS;

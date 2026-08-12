@@ -16,7 +16,9 @@ import {
   createDecodedEventBatch,
   createDecodedSnapshot,
   readEventBatch,
+  createRaidState,
   readDevReply,
+  readRaidState,
   readSnapshot,
   readWelcome,
   seqNewerThan,
@@ -28,6 +30,7 @@ import {
   type DecodedEvent,
   type DecodedSnapshot,
   type EntitySnapshot,
+  type RaidState,
   type Welcome,
   type WireCommand,
 } from "@steel/shared";
@@ -47,6 +50,8 @@ export interface ConnectionCallbacks {
    * reader from `shared/protocol/events.ts` or ignores it.
    */
   onEvent(event: DecodedEvent, reader: BinaryReader): void;
+  /** The 1 Hz raid clock and door state. Only sent on a raid map. */
+  onRaidState(state: RaidState): void;
   /** A `C_DEV` came back with something to say. Dev console only. */
   onDevReply?(ok: boolean, text: string): void;
 }
@@ -59,6 +64,7 @@ export class Connection {
   private readonly writer = new BinaryWriter(MAX_PACKET_BYTES);
   private readonly decoded: DecodedSnapshot = createDecodedSnapshot();
   private readonly decodedEvents = createDecodedEventBatch();
+  private readonly raidState = createRaidState();
 
   /**
    * Highest event sequence processed.
@@ -236,6 +242,11 @@ export class Connection {
         // number, but a sustained change should show up within a second.
         this.rttMs = this.rttMs === 0 ? rtt : this.rttMs * 0.8 + rtt * 0.2;
         this.transport.rttMs = this.rttMs;
+        return;
+      }
+
+      case MsgId.S_RAID_STATE: {
+        this.cb.onRaidState(readRaidState(this.reader, this.raidState));
         return;
       }
 

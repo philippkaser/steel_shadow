@@ -116,6 +116,7 @@ describe("Connection against a live raid server", () => {
         onReject: () => {},
         onStateChange: () => {},
       onEvent: () => {},
+      onRaidState: () => {},
       },
       0,
     );
@@ -180,6 +181,7 @@ describe("Connection against a live raid server", () => {
         onReject: () => {},
         onStateChange: () => {},
       onEvent: () => {},
+      onRaidState: () => {},
       },
       0,
     );

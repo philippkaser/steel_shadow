@@ -79,6 +79,9 @@ export const MAX_SMOKE = 4;
 
 /** Hoisted so the hot path is a compare against a number, not a property read. */
 const EXPLOSION_KIND_ARC = EXPLOSION_KIND.Arc;
+
+/** How long the core counter stays lit after looting some. Seconds. */
+const CORE_FLASH_SECONDS = 0.9;
 const EXPLOSION_KIND_SMOKE = EXPLOSION_KIND.Smoke;
 /**
  * The shooter id the local player's own beam carries.
@@ -1584,6 +1587,40 @@ export class Effects {
     if (killed) this.killmarker = feel.view.killmarkerSeconds;
   }
 
+  /**
+   * Somebody started or stopped extracting at a zone.
+   *
+   * A per-zone lamp, held while the channel runs, so an extraction is visible
+   * from across the map — which is the entire design of the thing: eight
+   * seconds, in one of four known places, and everyone can see it.
+   *
+   * NOT a particle pool. There are at most five zones and their state is one
+   * number each, so a map keyed on zone id is cheaper than anything and the
+   * render layer reads it directly.
+   */
+  zoneActivity(zoneId: number, phase: number): void {
+    // `EXTRACT_PHASE.Begin` is 0. Anything else — abort or complete — ends it.
+    if (phase === 0) this.zoneActive.set(zoneId, 1);
+    else this.zoneActive.delete(zoneId);
+  }
+
+  /** Zone ids with somebody currently channelling on them. */
+  readonly zoneActive = new Map<number, number>();
+
+  /**
+   * Cores just went into the player's bag.
+   *
+   * A flash on the counter and nothing else. The LOOT event is sent only to the
+   * taker, so this is one of the few pieces of feedback that is allowed to be
+   * loud without being an information leak.
+   */
+  looted(cores: number): void {
+    if (cores > 0) this.coreFlash = 1;
+  }
+
+  /** Decays to zero; the HUD reads it. */
+  coreFlash = 0;
+
   tookDamage(dirYaw: number): void {
     const m = this.take(this.damageMarks as unknown as { active: boolean; life: number }[]) as
       unknown as DamageMark;
@@ -1722,6 +1759,10 @@ export class Effects {
     if (this.hitmarker > 0) this.hitmarker = Math.max(0, this.hitmarker - dt);
     if (this.killmarker > 0) this.killmarker = Math.max(0, this.killmarker - dt);
     if (this.hurtFlash > 0) this.hurtFlash = Math.max(0, this.hurtFlash - dt);
+    // Linear, over `coreFlashSeconds` — not `x -= x * rate * dt`, which removes
+    // all of x on any frame longer than 1/rate and so silently stops existing
+    // on a machine having a bad time. See `feel/smoothing.ts`.
+    if (this.coreFlash > 0) this.coreFlash = Math.max(0, this.coreFlash - dt / CORE_FLASH_SECONDS);
   }
 
   reset(): void {
@@ -1746,6 +1787,8 @@ export class Effects {
     this.hitmarker = 0;
     this.killmarker = 0;
     this.hurtFlash = 0;
+    this.zoneActive.clear();
+    this.coreFlash = 0;
     this.shotsFired = 0;
     this.hitsConfirmed = 0;
     this.arcsSpawned = 0;

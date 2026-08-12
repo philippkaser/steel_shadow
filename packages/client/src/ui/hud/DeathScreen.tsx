@@ -65,16 +65,29 @@ export function DeathScreen() {
       const remaining = Math.max(0, RESPAWN_TICKS - elapsed);
       const seconds = remaining / TICK_HZ;
 
-      setText(timer.current, remaining === 0 ? "REDEPLOYING" : `${seconds.toFixed(1)}s`);
+      // ── M3 changed the copy, exactly as this file said it would ──────────
+      //
+      // On a raid map there is no respawn: the countdown would tick to zero and
+      // nothing would happen, which is worse than no countdown at all. What
+      // replaces it is the only fact that matters, which is where your kit is.
+      const raid = gameState.raid.active;
+      setText(
+        timer.current,
+        raid ? "YOUR KIT IS WHERE YOU FELL" : remaining === 0 ? "REDEPLOYING" : `${seconds.toFixed(1)}s`,
+      );
       setText(
         killer.current,
         local.lastAttackerName === "" ? "" : `BY ${local.lastAttackerName.toUpperCase()}`,
       );
 
-      const filled = Math.ceil((remaining / RESPAWN_TICKS) * SEGMENTS);
+      const filled = raid ? 0 : Math.ceil((remaining / RESPAWN_TICKS) * SEGMENTS);
       for (let i = 0; i < SEGMENTS; i++) {
         const seg = segments.current[i];
         if (seg === null || seg === undefined) continue;
+        // Hidden entirely in a raid rather than drawn empty: an empty progress
+        // bar reads as "nearly there", which is the opposite of the truth.
+        const want = raid ? "none" : "block";
+        if (seg.style.display !== want) seg.style.display = want;
         const on = i < filled ? RAMP.bone : RAMP.iron;
         if (seg.style.background !== on) seg.style.background = on;
       }

@@ -35,6 +35,7 @@
 
 import { mkdirSync, writeFileSync } from "node:fs";
 import { chromium } from "playwright";
+import { mapByName } from "../packages/shared/src/index.ts";
 
 const URL_BASE = process.env.STEEL_URL ?? "http://localhost:3000";
 const OUT = process.env.STEEL_SHOT_DIR ?? "/tmp/steel-frames";
@@ -50,10 +51,15 @@ const OUT = process.env.STEEL_SHOT_DIR ?? "/tmp/steel-frames";
  * this tool is about to measure untrue. Names also survive a station being
  * reordered, which an index does not.
  */
-const STATIONS = ["hub", "range", "spray", "movement", "physics", "netcode"];
+const MAP = process.env.STEEL_FRAME_MAP ?? "dev_room";
+const STATIONS = (mapByName(MAP).stations ?? []).map((s) => s.name);
+if (STATIONS.length === 0) {
+  console.error(`map "${MAP}" declares no stations to measure from`);
+  process.exit(1);
+}
 
 const browser = await chromium.launch({
-  executablePath: "/opt/pw-browsers/chromium-1194/chrome-linux/chrome",
+  executablePath: process.env.STEEL_CHROMIUM ?? "/opt/pw-browsers/chromium-1194/chrome-linux/chrome",
   args: [
     "--use-gl=angle",
     "--use-angle=swiftshader",
@@ -120,6 +126,21 @@ async function console_(page, line) {
   await page.keyboard.press("Escape");
   await page.waitForTimeout(200);
 }
+
+// Onto the map being measured, if it is not the one the server started on.
+// Hardcoding the dev room was fine while it was the only map with stations;
+// M3 added one whose whole point is that it looks different, and a look check
+// that can only see the room the tooling lives in is a look check for the
+// tooling. Same rule as `S_WELCOME.mapId`: nothing hardcodes which map it is on.
+await console_(page, `map ${MAP}`);
+await page.waitForTimeout(2500);
+// God mode, because a raid map SHOOTS BACK. The dev room does not, so this was
+// never needed until M3 — and the failure was quiet in the worst way: the
+// tester died somewhere around the sixth station, every later capture was of a
+// corpse's camera, and the only symptom was the firing capture reporting that
+// it had fired no rounds. What is being measured here is the LOOK, and being
+// killed by a vault guard is noise in that measurement.
+await console_(page, "god");
 
 const rows = [];
 for (const station of STATIONS) {
