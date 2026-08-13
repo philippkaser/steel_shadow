@@ -75,6 +75,12 @@ export interface BlastTarget {
   x: number;
   y: number;
   z: number;
+  /**
+   * Half the thing's standing height, metres. A blast does not need it; the
+   * mine's tripwire does, and the difference is not cosmetic — see
+   * `Throwables.mineTripped`.
+   */
+  halfHeight: number;
   alive: boolean;
 }
 
@@ -153,6 +159,68 @@ interface Flight {
 const GOLDEN_ANGLE = Math.PI * (3 - Math.sqrt(5));
 
 const blastScratch: BlastTarget[] = [];
+
+/**
+ * Squared distance between the beam segment and a VERTICAL segment.
+ *
+ * The beam is `(bx,by,bz)` + `(dx,dy,dz)·t` for t in [0, range], with the
+ * direction already unit length. The target is `(tx,ty,tz)` upward by
+ * `height` — a person's axis, which is always vertical because a person is
+ * always upright in this game.
+ *
+ * The general form (Ericson, *Real-Time Collision Detection* §5.1.9) clamps
+ * both parameters and then re-clamps the first, which is the part everyone
+ * leaves out and the part that matters at the ends of a segment — a mine 20 cm
+ * from the floor has a beam whose near end is exactly where people walk.
+ * Specialised to a vertical second segment only in that `v = (0,1,0)`, which
+ * makes three dot products into single components and nothing else.
+ */
+function segmentDistSq(
+  bx: number,
+  by: number,
+  bz: number,
+  dx: number,
+  dy: number,
+  dz: number,
+  range: number,
+  tx: number,
+  ty: number,
+  tz: number,
+  height: number,
+): number {
+  const rx = bx - tx;
+  const ry = by - ty;
+  const rz = bz - tz;
+  // a = d·d = 1 (unit direction). b = d·v = dy. c = d·r. e = v·v = 1. f = v·r.
+  const b = dy;
+  const c = dx * rx + dy * ry + dz * rz;
+  const f = ry;
+  const denom = 1 - b * b;
+
+  // Parallel (a mine on a perfectly flat wall shining along a person's axis is
+  // impossible, but a ceiling mine shines straight DOWN and is exactly this).
+  let s = denom > 1e-8 ? (b * f - c) / denom : 0;
+  if (s < 0) s = 0;
+  else if (s > range) s = range;
+
+  let t = b * s + f;
+  if (t < 0) {
+    t = 0;
+    s = -c;
+    if (s < 0) s = 0;
+    else if (s > range) s = range;
+  } else if (t > height) {
+    t = height;
+    s = b * height - c;
+    if (s < 0) s = 0;
+    else if (s > range) s = range;
+  }
+
+  const cx = rx + dx * s;
+  const cy = ry + dy * s - t;
+  const cz = rz + dz * s;
+  return cx * cx + cy * cy + cz * cz;
+}
 
 /**
  * Every live device in the raid, and the tick that advances them.
@@ -560,6 +628,27 @@ export class Throwables {
    * `beamRadiusM` is how thick the tripwire is, and it is a config number
    * because it is the difference between a mine that is fair and one that is
    * a coin toss.
+   *
+   * ── Why the player is a SEGMENT and not a point ─────────────────────────
+   *
+   * It used to be a point at centre of mass, and that is the bug behind "laser
+   * mines don't work on walls". A player is 1.8 m tall and a tripwire is 0.35 m
+   * thick, so a point model only ever tests one height of them — and which
+   * height that is decides whether the mine works at all:
+   *
+   *   · On a FLOOR the beam runs straight up, so the body's whole height lies
+   *     ALONG the beam. `along` absorbs it, the perpendicular distance is the
+   *     horizontal miss distance, and walking over it trips it every time. The
+   *     point model is accidentally right, which is why this shipped.
+   *   · On a WALL the beam runs horizontally at whatever height it stuck at,
+   *     so the body's height is entirely PERPENDICULAR to it. A mine 1.5 m up a
+   *     wall measured 0.6 m from a standing player's chest and never fired.
+   *     The mine armed, the wire drew, the player walked through it, nothing
+   *     happened — a trap that visibly does nothing is worse than no trap.
+   *
+   * So the test is segment-to-segment: the beam against the target's vertical
+   * axis. It costs a dozen lines once and it is right at every mounting angle,
+   * including the ceiling and the ramps, which a taller radius would not be.
    */
   private mineTripped(f: Flight): boolean {
     const { eid, cfg } = f;
@@ -583,15 +672,12 @@ export class Throwables {
       if (!t.alive) continue;
       // Its own owner trips it too. A mine that recognised its thrower would be
       // a mine you could stand behind, which is not a trap, it is cover.
-      const px = t.x - ox;
-      const py = t.y - oy;
-      const pz = t.z - oz;
-      const along = px * dx + py * dy + pz * dz;
-      if (along < 0 || along > range) continue;
-      const cx = px - dx * along;
-      const cy = py - dy * along;
-      const cz = pz - dz * along;
-      if (cx * cx + cy * cy + cz * cz <= r * r) return true;
+      // The target's vertical axis, foot to crown.
+      const bottom = t.y - t.halfHeight;
+      const height = t.halfHeight * 2;
+      if (segmentDistSq(ox, oy, oz, dx, dy, dz, range, t.x, bottom, t.z, height) <= r * r) {
+        return true;
+      }
     }
     void eid;
     return false;

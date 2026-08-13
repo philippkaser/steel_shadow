@@ -37,6 +37,7 @@
 
 import { accentShare } from "@steel/shared";
 import {
+  AlwaysDepth,
   type Camera,
   ClampToEdgeWrapping,
   Color,
@@ -143,6 +144,14 @@ export class PostPipeline {
   exactDivision = true;
 
   private readonly depth: DepthTexture;
+  /**
+   * The accent target's own depth, filled from `depth` by one fullscreen pass.
+   *
+   * Its own, and not a second reference to `depth`, for the reason on the
+   * accent target's construction: in three r180 a depth texture belongs to
+   * exactly one render target.
+   */
+  private readonly accentDepth: DepthTexture;
   private readonly baseRT: WebGLRenderTarget;
   private readonly accentRT: WebGLRenderTarget;
   private readonly aoRT: WebGLRenderTarget;
@@ -177,6 +186,8 @@ export class PostPipeline {
   private readonly quadCamera = new OrthographicCamera(-1, 1, 1, -1, 0, 1);
   private readonly quadScene = new Scene();
 
+  /** True when the depth copy could not find a framebuffer. See `copyDepthInto`. */
+  depthCopyFailed = false;
   private frame = 0;
   private readbackBuffer: Uint8Array | null = null;
   /** Last measured accent share, or null if the meter has never run. */
@@ -209,16 +220,32 @@ export class PostPipeline {
       depthBuffer: true,
       depthTexture: this.depth,
     });
+    // The accent pass depth-tests against the geometry the base pass drew, so a
+    // tracer behind a wall is hidden by the wall. It gets its OWN depth, which
+    // `DEPTH_COPY_FRAG` fills from the base pass's each frame.
+    //
+    // SHARING one `DepthTexture` between the two targets is the obvious
+    // implementation, it is what shipped, and in three r180 it silently does
+    // nothing: a `DepthTexture` carries a single `renderTarget` back-reference
+    // and attaching it to a second target reassigns it, so the base target
+    // quietly stops owning the depth it writes. The accent pass then tested
+    // against a buffer nothing had written and every accent in the game drew
+    // straight through walls — muzzle flashes, tracers, beams, mine tripwires
+    // and, most visibly, the vault core glows.
+    //
+    // It measured as 16 green pixels of a vault glow sitting on a wall with the
+    // vault nine metres above and behind it, and as ZERO with `look.bypass` on
+    // — the same scene through an ordinary depth buffer. That gap was the whole
+    // bug: the geometry was right and the attachment was not.
+    this.accentDepth = new DepthTexture(1, 1);
+    this.accentDepth.type = UnsignedIntType;
     this.accentRT = new WebGLRenderTarget(1, 1, {
       type: hdr,
       minFilter: NearestFilter,
       magFilter: NearestFilter,
       depthBuffer: true,
+      depthTexture: this.accentDepth,
     });
-    // The accent pass depth-tests against the geometry the base pass drew, so a
-    // tracer behind a wall is hidden by the wall. Sharing the texture object is
-    // what shares the attachment.
-    this.accentRT.depthTexture = this.depth;
 
     this.aoRT = new WebGLRenderTarget(1, 1, {
       type: UnsignedByteType,
@@ -397,11 +424,10 @@ export class PostPipeline {
     }
 
     // ── 3. accents ─────────────────────────────────────────────────────────
-    // Colour is cleared, depth is NOT: the accent pass tests against the
-    // geometry the base pass already drew, which is what hides a tracer behind
-    // a wall. Its materials write no depth, so base depth survives for the haze
-    // term in the composite.
-    camera.layers.set(ACCENT_LAYER);
+    // Colour AND depth are cleared, then the base pass's depth is COPIED in, so
+    // the accent render below is an ordinary depth-tested one and a tracer
+    // behind a wall is hidden by the wall. Its materials write no depth, so the
+    // copied depth survives for anything downstream that wants it.
     gl.autoClear = false;
     gl.setRenderTarget(this.accentRT);
     // Cleared to BLACK, explicitly, and the renderer's own clear colour put
@@ -416,7 +442,9 @@ export class PostPipeline {
     gl.getClearColor(this.previousClear);
     const previousClearAlpha = gl.getClearAlpha();
     gl.setClearColor(BLACK, 0);
-    gl.clear(true, false, false);
+    gl.clear(true, true, false);
+    this.copyDepthInto(gl, this.accentRT);
+    camera.layers.set(ACCENT_LAYER);
     gl.render(scene, camera);
     gl.setClearColor(this.previousClear, previousClearAlpha);
     camera.layers.enableAll();
@@ -557,6 +585,63 @@ export class PostPipeline {
     this.lastAccentShare = accentShare(this.readbackBuffer, 4);
   }
 
+  /**
+   * Copy the base pass's DEPTH into another target's depth attachment.
+   *
+   * `glBlitFramebuffer` with `DEPTH_BUFFER_BIT` — the operation WebGL2 provides
+   * for exactly this and the only one that does it without a shader, a readback
+   * or a second scene render.
+   *
+   * ── Why this is not "just share the depth texture" ──────────────────────────
+   *
+   * Sharing is what shipped and in three r180 it silently does nothing: a
+   * `DepthTexture` holds ONE `renderTarget` back-reference, so attaching it to a
+   * second target reassigns it and the base target quietly stops owning the
+   * depth it writes. The accent pass then tested against a buffer nothing had
+   * written, and every accent in the game drew through walls — muzzle flashes,
+   * tracers, beams, mine tripwires and, most visibly, the vault core glows.
+   *
+   * A fullscreen `gl_FragDepth` pass was tried second and is the tidier idea on
+   * paper. It is not used because it could not be made to write anything at all
+   * through three's material path, and a fix whose mechanism cannot be observed
+   * is not a fix.
+   *
+   * ── The cost of reaching into `properties` ──────────────────────────────────
+   *
+   * `__webglFramebuffer` is three's internal handle and this is the only place
+   * in the codebase that touches one. It is guarded: if either handle is missing
+   * the copy is skipped, which degrades to the OLD behaviour (accents through
+   * walls) rather than to a crash or a black frame. `postStats` reports it so
+   * the failure is visible rather than silent, which is the property the
+   * original bug did not have.
+   */
+  private copyDepthInto(gl: WebGLRenderer, target: WebGLRenderTarget): void {
+    const ctx = gl.getContext() as WebGL2RenderingContext;
+    const props = (gl as unknown as {
+      properties: { get: (o: object) => { __webglFramebuffer?: WebGLFramebuffer | null } };
+    }).properties;
+    const src = props.get(this.baseRT).__webglFramebuffer;
+    const dst = props.get(target).__webglFramebuffer;
+    if (src === undefined || src === null || dst === undefined || dst === null) {
+      this.depthCopyFailed = true;
+      return;
+    }
+    this.depthCopyFailed = false;
+    const prevRead = ctx.getParameter(ctx.READ_FRAMEBUFFER_BINDING) as WebGLFramebuffer | null;
+    ctx.bindFramebuffer(ctx.READ_FRAMEBUFFER, src);
+    ctx.bindFramebuffer(ctx.DRAW_FRAMEBUFFER, dst);
+    ctx.blitFramebuffer(
+      0, 0, this.width, this.height,
+      0, 0, this.width, this.height,
+      ctx.DEPTH_BUFFER_BIT,
+      ctx.NEAREST,
+    );
+    ctx.bindFramebuffer(ctx.READ_FRAMEBUFFER, prevRead);
+    // Hand the binding back to three, which caches which target it thinks is
+    // bound and would otherwise draw the accent pass into the base buffer.
+    gl.setRenderTarget(target);
+  }
+
   private blit(gl: WebGLRenderer, pass: Pass, target: WebGLRenderTarget | null): void {
     if (this.quadScene.children[0] !== pass.mesh) {
       this.quadScene.clear();
@@ -582,6 +667,7 @@ export class PostPipeline {
       rt.dispose();
     }
     this.depth.dispose();
+    this.accentDepth.dispose();
     for (const pass of [this.aoPass, this.bloomPass, this.compositePass, this.finalPass]) {
       pass.material.dispose();
       pass.mesh.geometry.dispose();

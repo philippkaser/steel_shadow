@@ -97,9 +97,9 @@ describe("the frag", () => {
   });
 
   test("hurts by distance, and not at all through a wall", () => {
-    const near: BlastTarget = { eid: 10, x: 1, y: 1, z: 0, alive: true };
-    const far: BlastTarget = { eid: 11, x: 4.5, y: 1, z: 0, alive: true };
-    const behindWall: BlastTarget = { eid: 12, x: 8, y: 1, z: 0, alive: true };
+    const near: BlastTarget = { eid: 10, x: 1, y: 1, z: 0, halfHeight: 0.9, alive: true };
+    const far: BlastTarget = { eid: 11, x: 4.5, y: 1, z: 0, halfHeight: 0.9, alive: true };
+    const behindWall: BlastTarget = { eid: 12, x: 8, y: 1, z: 0, halfHeight: 0.9, alive: true };
     const { log, throwables } = harness([near, far, behindWall]);
     // Dropped at the origin — aimed straight down — so it lands at a known
     // place rather than four metres downrange.
@@ -139,7 +139,7 @@ describe("the swarm", () => {
   });
 
   test("a seeker chases a target that comes close, and goes off on it", () => {
-    const prey: BlastTarget = { eid: 20, x: 2, y: 1, z: 0, alive: true };
+    const prey: BlastTarget = { eid: 20, x: 2, y: 1, z: 0, halfHeight: 0.9, alive: true };
     const { log, throwables } = harness([prey]);
     throwables.spawn(cfg, 1, 0, 1.2, 0, 0, -1, 0, 1, cfg.fuseTicks);
     let tick = run(throwables, cfg.fuseTicks + 2);
@@ -178,7 +178,7 @@ describe("the laser mine", () => {
 
   test("is inert while arming and lethal after", () => {
     // Standing directly over where it lands, in the beam from the first tick.
-    const walker: BlastTarget = { eid: 30, x: 0, y: 1, z: 0, alive: true };
+    const walker: BlastTarget = { eid: 30, x: 0, y: 1, z: 0, halfHeight: 0.9, alive: true };
     const { log, throwables } = harness([walker]);
     throwables.spawn(cfg, 1, 0, 1.2, 0, 0, -1, 0, 1, cfg.fuseTicks);
     // Landing takes a few ticks; arming takes `armTicks` after that. Well
@@ -192,10 +192,47 @@ describe("the laser mine", () => {
 
   test("ignores somebody who is not in the beam", () => {
     // Ten metres to the side of a mine on the floor, whose beam points UP.
-    const bystander: BlastTarget = { eid: 31, x: 10, y: 1, z: 0, alive: true };
+    const bystander: BlastTarget = { eid: 31, x: 10, y: 1, z: 0, halfHeight: 0.9, alive: true };
     const { log, throwables } = harness([bystander]);
     throwables.spawn(cfg, 1, 0, 1.2, 0, 0, -1, 0, 1, cfg.fuseTicks);
     run(throwables, cfg.mine.armTicks + 60);
+    expect(log.explosions.length).toBe(0);
+  });
+
+  /**
+   * The wall case, which shipped broken.
+   *
+   * A mine stuck 1.5 m up a wall shines its beam horizontally at 1.5 m. The old
+   * test measured the target as a POINT at centre of mass — 0.9 m for a
+   * standing player — so the perpendicular distance was 0.6 m against a 0.35 m
+   * wire and the mine did nothing at all. It armed, it drew its wire, the
+   * player walked through it, and nothing happened.
+   *
+   * Both heights are asserted deliberately: 1.5 m is above the centre of mass
+   * and 0.35 m is below it, so a fix that merely moved the sample point would
+   * pass one and fail the other. A person is a segment.
+   */
+  for (const beamY of [1.5, 0.35]) {
+    test(`trips on a WALL mine at ${beamY} m, which a point test does not`, () => {
+      const walker: BlastTarget = { eid: 32, x: 3, y: 0.9, z: 0, halfHeight: 0.9, alive: true };
+      // Thrown flat into the wall at x = 6, so it sticks at the height it hit
+      // and its normal points back down −x, straight through the walker.
+      const { log, throwables } = harness([walker]);
+      throwables.spawn(cfg, 1, 0, beamY, 0, 1, 0, 0, 1, cfg.fuseTicks);
+      run(throwables, cfg.mine.armTicks + 90);
+      expect(log.explosions.length).toBe(1);
+      expect(log.damage.some((d) => d.eid === 32)).toBe(true);
+    });
+  }
+
+  test("still ignores somebody standing beside a wall mine's beam", () => {
+    // Same wall mine, but eight metres off the line it shines along. Guards the
+    // fix above: a segment test that had lost its perpendicular bound would
+    // trip on everybody in the room.
+    const aside: BlastTarget = { eid: 33, x: 3, y: 0.9, z: 8, halfHeight: 0.9, alive: true };
+    const { log, throwables } = harness([aside]);
+    throwables.spawn(cfg, 1, 0, 1.5, 0, 1, 0, 0, 1, cfg.fuseTicks);
+    run(throwables, cfg.mine.armTicks + 90);
     expect(log.explosions.length).toBe(0);
   });
 
@@ -211,7 +248,7 @@ describe("the smoke", () => {
   const cfg = throwableByKey("smoke");
 
   test("pops without hurting anybody, and says how big the cloud is", () => {
-    const close: BlastTarget = { eid: 40, x: 0.2, y: 1, z: 0, alive: true };
+    const close: BlastTarget = { eid: 40, x: 0.2, y: 1, z: 0, halfHeight: 0.9, alive: true };
     const { log, throwables } = harness([close]);
     throwables.spawn(cfg, 1, 0, 1.2, 0, 0, -1, 0, 1, cfg.fuseTicks);
     run(throwables, cfg.fuseTicks + 3);
@@ -519,7 +556,7 @@ describe("what the wire says about a device", () => {
 
   test("a seeker says whether it is hunting, and stops saying so when it loses", () => {
     const cfg = throwableByKey("swarm");
-    const prey: BlastTarget = { eid: 20, x: 60, y: 1, z: 0, alive: true };
+    const prey: BlastTarget = { eid: 20, x: 60, y: 1, z: 0, halfHeight: 0.9, alive: true };
     const { throwables } = harness([prey], [
       { minX: -80, minY: -1, minZ: -80, maxX: 80, maxY: 0, maxZ: 80 },
     ]);

@@ -49,6 +49,7 @@
 
 import {
   AIState,
+  DRONE_STATE,
   Health,
   MOVE,
   Position,
@@ -60,6 +61,7 @@ import {
   aimDirection,
   dsin,
   eyeHeight,
+  hash32,
   moveAndSlide,
   raycastWorld,
   type Aabb,
@@ -78,6 +80,12 @@ export const DroneBehaviour = {
 
 /** Collision hull. Narrow, because a drone that snags on doorframes reads as broken. */
 const DRONE_HULL: Hull = { radius: 0.3, height: 0.55 };
+
+/**
+ * Ticks a drone holds one orbit direction before reconsidering. Jittered to
+ * twice this, so the period is not learnable — see `DroneRuntime.strafeSign`.
+ */
+const STRAFE_HOLD_TICKS = 50;
 
 /** How close a drone tries to get before it stops closing. */
 const STANDOFF_M = 7.5;
@@ -155,6 +163,22 @@ interface DroneRuntime {
    * raid by anything except the walk back.
    */
   leashSq: number;
+  /**
+   * Which way round the standoff ring it is orbiting, +1 or −1, and when it
+   * next reconsiders.
+   *
+   * The strafe was a hardcoded `+1`. That is one line and it made every drone
+   * in the game orbit clockwise at a constant rate for the whole of its life,
+   * which is not "alive" — it is a target on a turntable, and a player who
+   * notices leads every drone the same way forever. A sign drawn per drone and
+   * flipped on a jittered timer costs the same tick and cannot be solved once.
+   *
+   * It also flips when the drone is knocked about (`staggerDrone`), which is
+   * the part that reads as a reaction rather than as noise: shoot it, and it
+   * breaks the other way.
+   */
+  strafeSign: number;
+  strafeFlipTick: number;
 }
 
 const runtimes = new Map<number, DroneRuntime>();
@@ -197,6 +221,17 @@ function isClear(world: CollisionWorld, x: number, y: number, z: number): boolea
 }
 
 /**
+ * Which way round the ring this drone starts orbiting, +1 or −1.
+ *
+ * Hashed rather than drawn from the runtime's `Rng`, so it is a pure function
+ * of the drone's identity and can be asserted without standing a room up. It
+ * is exported for that test and for nothing else.
+ */
+export function strafeSignFor(eid: number, seed: number): number {
+  return (hash32(eid, seed, 0x57a1) & 1) === 0 ? -1 : 1;
+}
+
+/**
  * Register a drone with an AUTHORED route.
  *
  * A route of one node is a guard post, and that is not a special case: a drone
@@ -234,6 +269,8 @@ export function spawnDroneRuntime(
     bestDistToWaypoint: Infinity,
     progressTick: 0,
     leashSq: leashMetres > 0 ? leashMetres * leashMetres : 0,
+    strafeSign: strafeSignFor(eid, seed),
+    strafeFlipTick: 0,
   });
 }
 
@@ -419,7 +456,14 @@ export function stepDrone(
       // away, not fleeing — but it stops closing and it stops being an easy
       // second target in the same place.
       if (shaken > cfg.stability.breakOffAbove) along = -1;
-      const strafe = along === 0 ? 1 : 0.35;
+      // Reconsider which way round the ring it is going. On a jittered timer,
+      // so two drones engaging the same player do not flip in lockstep and the
+      // period is not something a player can count.
+      if (tick >= rt.strafeFlipTick) {
+        if (rt.strafeFlipTick !== 0) rt.strafeSign = -rt.strafeSign;
+        rt.strafeFlipTick = tick + Math.round(rt.rng.range(STRAFE_HOLD_TICKS, STRAFE_HOLD_TICKS * 2));
+      }
+      const strafe = (along === 0 ? 1 : 0.35) * rt.strafeSign;
       desiredX = (dx / dist) * along + (-dz / dist) * strafe;
       desiredZ = (dz / dist) * along + (dx / dist) * strafe;
     }
@@ -624,13 +668,57 @@ export function staggerDrone(
   // rotors, and a purely horizontal knock reads as a shopping trolley.
   Velocity.y[eid] = Velocity.y[eid]! + (Math.abs(dirY) + st.knockUpFrac) * knock;
 
+  const wasStaggered = rt.instability > st.fireThreshold;
   rt.instability += damage * st.instabilityPerDamage;
   if (rt.instability > 1) rt.instability = 1;
+
+  // Break the other way, ONCE, on the round that staggers it.
+  //
+  // This is the difference between a drone that is being shot and a drone that
+  // has noticed: the orbit it was on is the one the shooter was leading, so the
+  // burst that lands is what should invalidate the lead. Flipping on every hit
+  // would be a drone vibrating in place — at 620 RPM that is ten reversals a
+  // second, which averages to standing still. The threshold crossing happens
+  // once per stagger, which is once per burst that actually connects.
+  if (!wasStaggered && rt.instability > st.fireThreshold) {
+    rt.strafeSign = -rt.strafeSign;
+    // Cleared rather than extended, so the drone commits to the new direction
+    // for a full jittered hold from the next tick it steers on.
+    rt.strafeFlipTick = 0;
+  }
 }
 
 /** Instability of a drone, 0..1. Diagnostics and tests; nothing replicates it. */
 export function droneInstability(eid: number): number {
   return runtimes.get(eid)?.instability ?? 0;
+}
+
+/**
+ * What this drone is visibly doing, as `DRONE_STATE` bits.
+ *
+ * Derived rather than stored, from the state the flight step already keeps, so
+ * there is one source of truth for "is it winding up" and it is the same value
+ * the trigger reads. A second copy updated alongside would be a lamp that lies
+ * on exactly the ticks it matters.
+ */
+export function droneStateFlags(eid: number, tick: number): number {
+  const rt = runtimes.get(eid);
+  if (rt === undefined) return 0;
+  if (Health.current[eid]! === 0) return 0;
+
+  let flags = 0;
+  const engaged = AIState.behaviour[eid] === DroneBehaviour.Engage && AIState.targetEid[eid] !== 0;
+  if (engaged) flags |= DRONE_STATE.Alert;
+  // Too shaken to shoot. Read from the same threshold the trigger uses below,
+  // not from a number that looks like it.
+  if (rt.instability > rt.cfg.stability.fireThreshold) flags |= DRONE_STATE.Staggered;
+  else if (engaged) {
+    // Winding up is the gap between acquiring and being allowed to fire. It is
+    // the whole telegraph, and it was invisible until this bit existed.
+    if (tick < rt.readyTick) flags |= DRONE_STATE.WindingUp;
+    else if (rt.burstLeft > 0 || tick >= rt.nextShotTick) flags |= DRONE_STATE.Firing;
+  }
+  return flags;
 }
 
 /** Shortest signed difference between two angles, in (-π, π]. */

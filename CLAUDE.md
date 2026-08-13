@@ -11,7 +11,19 @@ fell until the raid ends; extract and you keep what you were carrying. It is all
 session-local, as the brief scopes it — no database, no stash, and twenty
 seconds after the clock runs out everybody is re-inserted into a fresh raid.
 `docs/architecture.md` §31 is the whole of it, including the three floors nobody
-could reach. 733 tests.
+could reach. 743 tests.
+
+**§32 is the polish pass on that raid, from the first play session.** Five
+faults, and none of them was the loop. Accents rendered THROUGH WALLS because
+the accent pass had its own empty depth buffer and had never been shown the
+world's — a vault core measured 64 lit pixels through a wall where the honest
+answer is zero. Laser mines did nothing on walls because `mineTripped` measured
+a 1.8 m player as a POINT, which is accidentally right on a floor (where the
+body lies ALONG the beam) and wrong at every other mounting angle. The drones
+were a capsule and a sphere with `metalness: 0.45` in a scene with no
+environment map, which renders as a black slab — and everything §19 built to
+make them readable was server-side and never replicated, so `stateFlags` was a
+byte of zeroes. The internal target went from 320×180 to 640×360.
 
 M3 came with three prerequisites nobody had budgeted, all in the solver: it had
 no STEP-UP (so a four-storey map could only be climbed by jumping nineteen
@@ -186,7 +198,11 @@ These are the ones that get violated by accident. Several should be CI checks
   someone" — the hitmarker and audio ping carry that.
 - Albedo is discarded by the grade. Spend texture budget on normal and roughness.
 - Internal resolution must stay an **integer divisor** of the output. `640×360` is
-  exact for 720p/1080p/1440p/4K; `853×480` and `426×240` are not.
+  exact for 720p/1080p/1440p/4K; `853×480` and `426×240` are not. It is `640×360`
+  now (`resolutionDivisor: 2`, up from 4). **480p is not available at 720p or
+  1080p output** — a non-divisor makes the NEAREST upscale take some output
+  pixels from one source texel and their neighbours from two, so the grid beats
+  against itself and crawls. The honest route to 480p is a 960×540 output.
 - **No TAA.** It smears pixel art. Accept aliasing; dithering is a feature.
 - **The accents are a separate RENDER PASS, not a bright colour.** The grade is a
   pure function of luminance, so anything in the buffer being graded comes out
@@ -203,6 +219,22 @@ These are the ones that get violated by accident. Several should be CI checks
   the renderer's clear colour, which is the scene background. The composite adds
   the accent target, so inheriting `void` applies a black-point lift to every
   pixel in the frame, after the black point.
+- **A separate render pass must be GIVEN the world's depth.** The accent target
+  had a depth attachment of its own and was cleared at the start of the pass, so
+  every accent in the game was depth-tested against an empty world — tracers,
+  the beam, the mine's wire and the vault cores occluded each other correctly
+  and were occluded by nothing else. Copy the base pass's depth in with a
+  WebGL2 `blitFramebuffer`. Three things make this harder than it sounds: a
+  `DepthTexture` **cannot** be shared between two render targets (in three r180
+  `DepthTexture.renderTarget` is a single back-reference, so the second
+  assignment silently steals it); a `gl_FragDepth` pass is not a substitute;
+  and with `GL_DEPTH_TEST` disabled, depth WRITES are discarded too, so
+  `depthWrite: true, depthTest: false` writes nothing at all. §32.1.
+- **In a scene with no IBL, metalness is a way to make something INVISIBLE.**
+  There is no environment map — §11's SSR and planar reflections were both cut
+  — so a metallic surface has almost nothing to reflect and three lights cannot
+  save it. The drone hull went in at 0.45 and rendered as a silhouette-shaped
+  hole with a lamp in it. The props next to it read as objects at 0.08.
 - **The world has to be dark enough for the accents to read.** §2's crushed dark
   end is a mechanism, not a preference: a flash added onto a mid-grey floor
   clamps to white and stops being colour. If the colour budget reads 0.00% while
@@ -262,6 +294,26 @@ These are the ones that get violated by accident. Several should be CI checks
   never turning. Bound the attempt on progress, not on arrival: proving a point
   is reachable is pathfinding, and abandoning one you are not getting closer to
   is four lines.
+- **An AI's internal state is worth bytes, because everything that makes an
+  enemy readable is internal.** §19 built a wind-up, an aim gate and a stagger
+  so a drone would be legible, and then replicated `stateFlags = 0` — so from
+  the outside a drone either was not shooting you or was. `DRONE_STATE` is four
+  bits in a byte that was already on the wire. Derive them from the state the
+  step already keeps rather than storing a copy: a second copy updated alongside
+  is a lamp that lies on exactly the ticks it matters.
+- **A constant in a steering vector is a solved problem.** The standoff strafe
+  was a hardcoded `+1`, so every drone in the game orbited clockwise at a fixed
+  rate for its whole life. A player who notices leads every drone the same way
+  forever. Draw the sign per enemy and flip it on a jittered timer — and flip it
+  when the thing is HIT, once per stagger rather than once per hit: at 620 RPM a
+  per-hit flip is ten reversals a second, which averages to standing still.
+- **A thin volume tested against a POINT is only correct in the axis the point
+  happens to lie on.** The laser mine's tripwire measured a 1.8 m player as a
+  point at centre of mass. On a floor the beam runs up, so the body lies ALONG
+  it and the test is accidentally right; on a wall the body's height is entirely
+  perpendicular and the mine never fired. A person is a SEGMENT. Test the two
+  segments, and test above and below centre of mass, or a "fix" that just moved
+  the sample point passes. §32.2.
 - **A fire mode that carries state across ticks pays for it on the wire.**
   §8 promised a new firing behaviour costs one `FireMode` value and one branch.
   That is true of the branch and false of the state: a burst's unspent rounds

@@ -628,6 +628,7 @@ export class Room {
         x: Position.x[client.eid]!,
         y: Position.y[client.eid]! + MOVE.hullHeight * 0.5,
         z: Position.z[client.eid]!,
+        halfHeight: MOVE.hullHeight * 0.5,
         alive: Health.current[client.eid]! > 0 && !this.isInvulnerable(client.eid),
       });
     }
@@ -638,6 +639,9 @@ export class Room {
         x: Position.x[eid]!,
         y: Position.y[eid]!,
         z: Position.z[eid]!,
+        // A drone's `Position` IS its centre; it hovers. `M1_DRONE`'s hitbox
+        // reference height is the whole machine, so half of it is the axis.
+        halfHeight: M1_DRONE.hitbox.referenceHeight * 0.5,
         alive: Health.current[eid]! > 0,
       });
     }
@@ -648,6 +652,7 @@ export class Room {
         x: Position.x[eid]!,
         y: Position.y[eid]! + MOVE.hullHeight * 0.5,
         z: Position.z[eid]!,
+        halfHeight: MOVE.hullHeight * 0.5,
         alive: Health.current[eid]! > 0,
       });
     }

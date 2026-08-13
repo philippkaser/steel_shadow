@@ -216,7 +216,27 @@ export interface LookStore {
 
 function defaults(): LookStore {
   return {
-    resolutionDivisor: 4,
+    /**
+     * 4 → 2. At the 1280×720 the frame check drives, that is 320×180 → 640×360.
+     *
+     * ── Why not 480p ────────────────────────────────────────────────────────
+     *
+     * "Up the resolution a bit, maybe 480p" is the ask, and 480p is the one
+     * number the rules forbid. art-direction §7 and CLAUDE.md both say the
+     * internal target must be an INTEGER DIVISOR of the output, and name the
+     * exact case: "640×360 is exact for 720p/1080p/1440p/4K; 853×480 and
+     * 426×240 are not." A non-divisor means the NEAREST upscale samples some
+     * output pixels from one source texel and their neighbours from two, so
+     * the pixel grid beats against itself and crawls under any camera motion —
+     * on a look whose whole premise is that pixels stay pixels.
+     *
+     * 640×360 is the legal step and it is a real one: four times the pixels,
+     * and it is the resolution art-direction anchors its own numbers on. If
+     * 480p specifically is wanted, the honest way there is to change the OUTPUT
+     * to something 480 divides into (960×540 at divisor 2 is 480×270), not to
+     * break the divisor rule.
+     */
+    resolutionDivisor: 2,
     pixelSnap: true,
     grade: {
       shadowTint: [...SHADOW_TINT] as [number, number, number],

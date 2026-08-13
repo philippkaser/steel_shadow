@@ -3598,3 +3598,216 @@ against a 5 ms budget.
   them. M4's meta service is where that goes.
 - **Smoke still does not block AI perception** (§28.6, §30.6). Unchanged, and
   now there are guards worth blinding.
+
+---
+
+## 32. The first play session on SPIRE, and five things it found
+
+M3 shipped playable and was then played, which is a different test. Six
+complaints came back and they resolve into five faults. Two are graphics bugs
+of the kind §21 and §29 have already made a habit of — nothing had ever
+LOOKED at the thing. One is a gameplay bug that was invisible because the
+feature it broke fails silently. One is a model that was never designed. One is
+a number that was set for a milestone that has since ended.
+
+None of them is a design disagreement, which is the encouraging part: the raid
+loop itself was not what came back.
+
+### 32.1 Accents rendered through walls, because the accent pass had no depth
+
+**"Lasers and glows show through walls."**
+
+They did, and the reason is structural rather than incidental. §21 established
+that accents are a separate RENDER PASS composited after the grade — the grade
+is a pure function of luminance, so anything inside it comes out grey, and a
+muzzle flash has to arrive afterwards. The pass renders `ACCENT_LAYER` to its
+own target and the composite adds it.
+
+What that target did not have was **the world's depth**. It was created with
+`depthBuffer: true` and therefore had a depth attachment, but that attachment
+belonged to the accent pass alone and was cleared at the start of it. The base
+pass had already drawn every wall in the map into a completely different
+buffer. So the tracers, the beam, the mine's tripwire, the muzzle flash and the
+vault cores were depth-tested against an empty world: they occluded each other
+correctly and were occluded by nothing else. Measured with a vault core four
+metres away and a wall in between: 240 lit pixels with line of sight, 64
+through the wall, where the honest answer is zero.
+
+The fix is to give the accent target its own `DepthTexture` and **copy the base
+pass's depth into it** before rendering, with a WebGL2 `blitFramebuffer`:
+
+```
+gl.clear(true, true, false);      // colour and stencil; NOT depth
+this.copyDepthInto(gl, this.accentRT);
+camera.layers.set(ACCENT_LAYER);
+gl.render(scene, camera);
+```
+
+Three things about that are worth writing down, because two attempts failed
+before this one:
+
+- **A `DepthTexture` cannot be shared between two render targets.** In three
+  r180 `DepthTexture.renderTarget` is a single back-reference, so assigning one
+  texture to both targets does not share it — the second assignment steals it,
+  and probing `depthTexture.renderTarget === accentRT` returns `true` while the
+  base pass silently writes somewhere else.
+- **A shader pass that writes `gl_FragDepth` is not a substitute.** One was
+  written; it ran thirty-two times a frame and drew literally nothing, with
+  `colorWrite` forced on and a red output to prove it. Which leads to the
+  third thing.
+- **With `GL_DEPTH_TEST` disabled, depth WRITES are discarded too.** This is
+  the part that is easy to get wrong from memory: `depthWrite: true,
+  depthTest: false` writes no depth at all. A pass that means "overwrite the
+  depth buffer unconditionally" needs `depthTest: true` with
+  `depthFunc: AlwaysDepth`.
+
+The blit is one call, needs no material, and costs nothing measurable. The
+accent materials write no depth of their own, so the copied depth survives the
+pass intact for anything downstream that wants it.
+
+`Pipeline.depthCopyFailed` is a public flag rather than a throw: a driver
+without a readable framebuffer handle should degrade to the old behaviour
+rather than take the frame down, and the look HUD can say so.
+
+### 32.2 Laser mines did nothing on walls, because a player was a POINT
+
+**"Laser grenades don't seem to work on walls."**
+
+They worked perfectly on floors and not at all on walls, and the whole of the
+difference is that `mineTripped` measured the target as a single point at
+centre of mass.
+
+The mine's beam runs along the surface normal of whatever it stuck to. On a
+floor that is straight up, so a 1.8 m player's entire height lies ALONG the
+beam: `along` absorbs it, the perpendicular distance is the horizontal miss
+distance, and walking over the mine trips it every time. The point model is
+accidentally right, which is why it shipped.
+
+On a wall the beam runs horizontally at whatever height it stuck at, so the
+body's height is entirely PERPENDICULAR to the beam. A mine 1.5 m up a wall
+measured 0.6 m to a standing player's chest against a 0.35 m wire and never
+fired. The mine armed, the wire drew, the player walked through it, and nothing
+happened — which is the worst failure mode a trap has, because it is
+indistinguishable from the trap being badly placed.
+
+It is a segment-to-segment test now: the beam against the target's vertical
+axis, `BlastTarget.halfHeight` carrying the height. The general clamped form
+(Ericson §5.1.9, including the second clamp of the first parameter that
+everyone leaves out) is a dozen lines and is right at every mounting angle,
+including the ceiling, which a fatter radius would not be.
+
+Two tests guard it, at 1.5 m and at 0.35 m — deliberately one above and one
+below a standing player's centre of mass, so a "fix" that merely moved the
+sample point passes one and fails the other. Both fail against the old code.
+
+**The general rule: a thin volume tested against a point is only correct in the
+axis the point happens to lie on.** The floor case hid the wall case for a
+whole milestone because it is the case anybody testing a mine tries first.
+
+### 32.3 The drones looked bad because two of them were one lozenge
+
+**"The bots are uninteresting and look bad."**
+
+The model was a capsule and a small sphere. In a monochrome frame at forty
+metres that is a lozenge: nothing about it says which way it is facing, that it
+is a machine, or that it is doing anything.
+
+It is four instanced meshes now — one draw call each, however many drones there
+are:
+
+| part | what it is for |
+|---|---|
+| hull | a flattened box. Hard edges and a long axis, so it has a front |
+| booms | two crossed bars above it that SPIN. The quadrotor read, and the state channel visible at range |
+| sensor head | forward-mounted sphere. This is the ×3 crit zone, drawn as its own object so aiming for it is a choice the player can see |
+| lamp | an unlit plate on the head's face. Its BRIGHTNESS is the drone's state |
+
+All four are luminance. art-direction §4 spends colour in five places and an
+enemy is not one of them.
+
+**The material was the actual bug, though.** The hull went in at
+`metalness: 0.45` and rendered as a black slab — there is no environment map in
+this scene (§11's SSR and planar reflections were both cut), so a metallic
+surface has almost nothing to reflect and three lights are not enough to save
+it. The drone was a silhouette-shaped hole with a lamp in it. At `0.1` it reads
+as an object, the same way the `#9a968c` props next to it always have. This is
+a small enough mistake to be worth stating as a rule: **in a scene with no IBL,
+metalness is a way to make something invisible.**
+
+The lamp is `DoubleSide` on purpose. §29.1 cost this project every full
+billboard in the game to one swapped argument pair, and a 13 cm plate is not
+worth a second chance to get a facing sign wrong — from behind, the head it is
+mounted on occludes it anyway, which is the answer single-sidedness would have
+given.
+
+### 32.4 …and they were uninteresting because everything they knew was secret
+
+The behaviour was not actually thin. §19 built a turn rate, an aim-tolerance
+gate on the trigger, a wind-up before the first round, and destabilisation from
+being hit, precisely so that an enemy would be readable.
+
+**The client was told none of it.** A drone replicated `stateFlags = 0`, with a
+comment saying "a drone has no crouch" — true, and beside the point. From the
+outside a drone was a machine that either was not shooting you or was.
+
+`DRONE_STATE` is four bits in that byte: `Alert`, `WindingUp`, `Firing`,
+`Staggered`. It costs **nothing** on the wire — the byte was already in the
+per-entity record and was always zero — and it is derived in `droneStateFlags`
+from the state the flight step already keeps, rather than stored, so there is
+one source of truth for "is it winding up" and it is the same value the trigger
+reads. A second copy updated alongside would be a lamp that lies on exactly the
+ticks it matters.
+
+The client spends it on three channels, on purpose, because they read at
+different ranges: the rotors are a silhouette change at forty metres, the lamp
+is a point of light at any range at all, and the shudder only reads up close
+where it matters that the round you just landed spoiled the shot. Nothing is a
+step function — the lamp is approached through `feel/smoothing.ts` (a lamp that
+snaps to full is a lamp you did not see change, which is the opposite of a
+telegraph) and the rotors accumulate an angle from a rate, so a rate change
+never jumps the blades.
+
+It is not an ESP feed: it says what a machine two metres away is visibly doing,
+and area-of-interest culling is what is meant to stop you learning it through a
+wall — the same rule that already governs position, and still not built (§31.9).
+
+**One behaviour change came with it.** The standoff strafe was a hardcoded
+`+1`. One line, and it meant every drone in the game orbited clockwise at a
+constant rate for the whole of its life — a target on a turntable, and a player
+who notices leads every drone the same way forever. It is a sign drawn per
+drone from `hash32(eid, seed)`, flipped on a jittered 50–100 tick timer so the
+period is not countable, and flipped again on the round that STAGGERS it.
+
+That last flip is once per stagger, not once per hit, and the difference
+matters: at 620 RPM a per-hit flip is ten reversals a second, which averages to
+standing still. Once per threshold crossing is once per burst that actually
+connects, and it reads as the drone breaking the other way because you hit it.
+
+### 32.5 The internal resolution, and why 480p is the one number we cannot have
+
+**"Up the game resolution a bit, maybe 480p."**
+
+`resolutionDivisor` was 4, which at 1280×720 is 320×180. It is 2 now — 640×360,
+four times the pixels, and the resolution art-direction anchors its own numbers
+on.
+
+480p specifically is the one number the rules forbid. art-direction §7 and
+CLAUDE.md both require the internal target to be an **integer divisor** of the
+output and name this exact case: "640×360 is exact for 720p/1080p/1440p/4K;
+853×480 and 426×240 are not." A non-divisor means the NEAREST upscale takes
+some output pixels from one source texel and their neighbours from two, so the
+pixel grid beats against itself and crawls under any camera motion — on a look
+whose entire premise is that pixels stay pixels.
+
+If 480p specifically is wanted, the honest route is to change the OUTPUT to
+something 480 divides into (960×540 at divisor 2 is 480×270), not to break the
+divisor rule.
+
+The divisor is worth its own note beyond the arithmetic. §27.3 and §30 both
+found effects that were **absent rather than subtle** because their width fell
+below one texel of the internal target — the ARC-90's glow at 0.38 m, the
+mine's tripwire, which measured 64 lit pixels at 3.5 cm and 64 again at 9 cm
+before jumping to 2192 at 15 cm. Doubling the internal resolution halves the
+metres-per-texel, so several things that were tuned against a 320×180 target
+now have twice the room they were tuned in. That is a reason to re-look at
+them, not a reason to hold the change.

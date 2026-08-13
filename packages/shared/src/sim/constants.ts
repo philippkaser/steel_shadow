@@ -284,6 +284,46 @@ export const THROWABLE_STATE = {
   Hunting: 1 << 3,
 } as const;
 
+/**
+ * A drone's replicated `stateFlags`. Wire-visible — append only.
+ *
+ * ── Why an enemy's state is worth bytes when nothing else's is ──────────────
+ *
+ * M1's drones replicated `stateFlags = 0` and the comment said "a drone has no
+ * crouch", which was true and missed the point. Everything that makes a drone
+ * READABLE — that it has seen you, that it is about to shoot, that the round
+ * you just landed has spoiled its aim — was server-side and invisible, so from
+ * the outside a drone was a machine that either was not shooting you or was.
+ * §19 built the wind-up, the aim tolerance and the stagger precisely so that an
+ * enemy would be readable, and then told the client none of it.
+ *
+ * These four bits are the cheapest possible fix: the byte is already in the
+ * per-entity record and was always zero, so this costs nothing on the wire at
+ * all. What the client does with them is a lamp, a rotor speed and an attitude
+ * — see `render/useGameFrame.ts`.
+ *
+ * It is deliberately NOT an ESP feed. It says what a machine two metres away is
+ * visibly doing, and area-of-interest culling is what stops you learning it
+ * through a wall — the same rule that already governs position.
+ */
+export const DRONE_STATE = {
+  /** Has a target it can see. Hunting rather than patrolling. */
+  Alert: 1 << 0,
+  /**
+   * Committed to shooting and counting down to it.
+   *
+   * The telegraph. `EnemyConfig.weapon.windUpTicks` has existed since M1 as
+   * "the half second that stops a drone rounding a corner and killing you
+   * before you have seen it", and until now the player had no way to know it
+   * was happening — which made it a delay rather than a tell.
+   */
+  WindingUp: 1 << 1,
+  /** Actually firing. */
+  Firing: 1 << 2,
+  /** Knocked about enough that its trigger is blocked. Shooting first pays. */
+  Staggered: 1 << 3,
+} as const;
+
 /** Bit positions in the replicated `stateFlags` byte. Wire-visible — append only. */
 export const STATE = {
   Grounded: 1 << 0,

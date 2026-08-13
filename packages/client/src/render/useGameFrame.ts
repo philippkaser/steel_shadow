@@ -21,6 +21,7 @@
 import { useFrame } from "@react-three/fiber";
 import {
   ARCHETYPE,
+  DRONE_STATE,
   M1_DRONE,
   MOVE,
   PROP_KIND,
@@ -33,8 +34,9 @@ import {
 } from "@steel/shared";
 import type { RefObject } from "react";
 import type { Group, InstancedMesh, PerspectiveCamera, PointLight } from "three";
-import { Euler, Matrix4, Quaternion, Vector3 } from "three";
+import { Color, Euler, Matrix4, Quaternion, Vector3 } from "three";
 import { feel } from "../feel/config.ts";
+import { approach } from "../feel/smoothing.ts";
 import { gameState } from "../game/state.ts";
 import { renderFrame } from "./post/active.ts";
 
@@ -144,6 +146,65 @@ const DRONE_BANK_PER_MPS = 0.11;
 const DRONE_BANK_MAX = 0.42;
 const DRONE_PITCH_VISUAL = 0.55;
 
+/**
+ * The drone's readout: rotor speed, lamp brightness, and a shudder.
+ *
+ * `DRONE_STATE` is four bits in a byte that was already on the wire, and this
+ * is the whole of what the client does with them. It is deliberately three
+ * channels rather than one, because they are visible at different ranges: the
+ * rotors read as a silhouette change at forty metres, the lamp as a point of
+ * light at any range at all, and the shudder only up close where it matters
+ * that the round you just landed spoiled the shot.
+ *
+ * Nothing here is a step function. The lamp is APPROACHED at a rate through
+ * `feel/smoothing.ts`'s exponential — a lamp that snaps to full is a lamp you
+ * did not see change, which is the opposite of a telegraph — and the rotors
+ * accumulate an ANGLE from a rate, so a rate change never jumps the blades.
+ * Both are per-drone, keyed by eid, in `droneVis`.
+ */
+const ROTOR_IDLE_RAD_PER_SEC = 7.5;
+const ROTOR_ALERT_RAD_PER_SEC = 26;
+const ROTOR_SPIN_UP_PER_SEC = 3.2;
+/** Lamp levels, 0..1, multiplied into an unlit white plate. */
+const LAMP_PATROL = 0.16;
+const LAMP_ALERT = 0.42;
+const LAMP_WINDUP = 1;
+const LAMP_STAGGERED = 0.08;
+/** How fast the lamp reaches its level. The wind-up is 0.5 s; this must be inside it. */
+const LAMP_RISE_PER_SEC = 14;
+/**
+ * Wind-up pulses; firing flickers. Both are on the clock rather than on a
+ * replicated phase, for the reason the pickup bob is: a sine is not worth a
+ * byte a tick, and nothing about a drone's rotor position is a rule.
+ */
+const LAMP_WINDUP_HZ = 7;
+const LAMP_FIRE_HZ = 22;
+/** Radians of extra roll while staggered, and how fast it shakes. */
+const STAGGER_ROLL = 0.3;
+const STAGGER_HZ = 13;
+/** How far above the hull centre the rotor plane sits, metres. */
+const ROTOR_RISE = 0.135;
+/** How far forward of the hull centre the sensor head sits, metres. */
+const HEAD_FORWARD = 0.24;
+/** How far forward of the HEAD the lamp plate sits. Enough to clear the sphere. */
+const LAMP_FORWARD = 0.121;
+
+/**
+ * Per-drone view state that has to persist between frames.
+ *
+ * Keyed by eid and pruned against the live remote set each frame, because a
+ * raid that runs twelve minutes with drones dying and respawning would
+ * otherwise accumulate one entry per drone that ever existed. Two numbers each.
+ */
+interface DroneVis {
+  rotor: number;
+  rotorRate: number;
+  lamp: number;
+  seen: number;
+}
+const droneVis = new Map<number, DroneVis>();
+let droneVisStamp = 0;
+
 function clamp(v: number, lo: number, hi: number): number {
   return v < lo ? lo : v > hi ? hi : v;
 }
@@ -158,8 +219,15 @@ const euler = new Euler(0, 0, 0, "YXZ");
 const scale = new Vector3(1, 1, 1);
 /** Device attitude scratch. `UP` is a cylinder's own axis — see the mine. */
 const spinQ = new Quaternion();
+/** Rotor scratch. Separate from `spinQ` because both are live in the drone branch. */
+const rotorQ = new Quaternion();
+const rotorEuler = new Euler(0, 0, 0, "YXZ");
+/** Lamp brightness scratch. `setColorAt` copies, so one instance is enough. */
+const lampColor = new Color();
 const IDENTITY = new Quaternion();
 const UP = new Vector3(0, 1, 0);
+/** Local→world offset scratch, for parts mounted on a rotated body. */
+const offset = new Vector3();
 const TAU = 6.283185307179586;
 const hidden = new Vector3(0, 0, 0);
 
@@ -187,6 +255,8 @@ export function useGameFrame(
   props: RefObject<InstancedMesh | null>,
   drones: RefObject<InstancedMesh | null>,
   droneCores: RefObject<InstancedMesh | null>,
+  droneBooms: RefObject<InstancedMesh | null>,
+  droneLamps: RefObject<InstancedMesh | null>,
   targets: RefObject<InstancedMesh | null>,
   ammoPickups: RefObject<InstancedMesh | null>,
   healthPickups: RefObject<InstancedMesh | null>,
@@ -198,7 +268,7 @@ export function useGameFrame(
   viewmodel: RefObject<Group | null>,
   muzzleLight: RefObject<PointLight | null>,
 ): void {
-  useFrame(({ camera, gl, scene }) => {
+  useFrame(({ camera, gl, scene }, delta) => {
     const local = gameState.local;
 
     // Camera: first person, at the eye height of the current hull.
@@ -232,6 +302,8 @@ export function useGameFrame(
     const propMesh = props.current;
     const droneMesh = drones.current;
     const coreMesh = droneCores.current;
+    const boomMesh = droneBooms.current;
+    const lampPlateMesh = droneLamps.current;
     const targetMesh = targets.current;
     const ammoMesh = ammoPickups.current;
     const healthMesh = healthPickups.current;
@@ -254,6 +326,8 @@ export function useGameFrame(
       propMesh === null ||
       droneMesh === null ||
       coreMesh === null ||
+      boomMesh === null ||
+      lampPlateMesh === null ||
       targetMesh === null
     ) {
       renderFrame(gl, scene, camera);
@@ -371,14 +445,59 @@ export function useGameFrame(
         continue;
       }
 
-      // Drones: a chassis and a visibly smaller core. The core is the crit zone
-      // (×3 damage in the hitbox config) and it is drawn separately precisely
-      // so aiming at it is a decision the player can make rather than a number
-      // they read about. It is NOT accent-coloured — art-direction §4 spends
-      // the five colours elsewhere, and luminance carries this.
+      // Drones: a hull, a rotor cross, a sensor head and a lamp.
+      //
+      // The head is the crit zone (×3 damage in the hitbox config) and it is
+      // drawn separately precisely so aiming at it is a decision the player can
+      // make rather than a number they read about. None of it is
+      // accent-coloured — art-direction §4 spends the five colours elsewhere,
+      // and luminance carries this: a drone's whole readout is how bright its
+      // lamp is, how fast its rotors are turning, and whether it is shaking.
       if (r.archetype === ARCHETYPE.Drone) {
         if (d >= MAX_DRONES) continue;
         const dead = r.health === 0;
+        const flags = r.stateFlags;
+        const alert = !dead && (flags & DRONE_STATE.Alert) !== 0;
+        const winding = !dead && (flags & DRONE_STATE.WindingUp) !== 0;
+        const firing = !dead && (flags & DRONE_STATE.Firing) !== 0;
+        const staggered = !dead && (flags & DRONE_STATE.Staggered) !== 0;
+
+        // Per-drone view state. A dead drone spins DOWN rather than stopping,
+        // because a rotor that halts on the frame of death reads as the model
+        // being swapped rather than as a machine falling out of the air.
+        let vis = droneVis.get(r.eid);
+        if (vis === undefined) {
+          vis = { rotor: deviceYaw(r.eid), rotorRate: ROTOR_IDLE_RAD_PER_SEC, lamp: 0, seen: 0 };
+          droneVis.set(r.eid, vis);
+        }
+        vis.seen = droneVisStamp;
+        const rateTarget = dead
+          ? 0
+          : staggered
+            ? ROTOR_IDLE_RAD_PER_SEC * 0.55
+            : alert
+              ? ROTOR_ALERT_RAD_PER_SEC
+              : ROTOR_IDLE_RAD_PER_SEC;
+        vis.rotorRate = approach(vis.rotorRate, rateTarget, ROTOR_SPIN_UP_PER_SEC, delta);
+        vis.rotor += vis.rotorRate * delta;
+        if (vis.rotor > TAU) vis.rotor -= TAU;
+
+        // The lamp. Firing flickers on top of full; winding up pulses toward
+        // it. The pulse is the tell — it is the only thing that happens BEFORE
+        // the round, and `windUpTicks` has been half a second since M1 with
+        // nothing on screen to spend it on.
+        const lampTarget = dead
+          ? 0
+          : staggered
+            ? LAMP_STAGGERED
+            : firing
+              ? LAMP_WINDUP * (0.72 + 0.28 * Math.sin(now * LAMP_FIRE_HZ * TAU))
+              : winding
+                ? LAMP_WINDUP * (0.55 + 0.45 * Math.sin(now * LAMP_WINDUP_HZ * TAU))
+                : alert
+                  ? LAMP_ALERT
+                  : LAMP_PATROL;
+        vis.lamp = approach(vis.lamp, lampTarget, LAMP_RISE_PER_SEC, delta);
         // Pitch is drawn, not discarded. The server has been replicating it
         // since M1 and this used to pass a hard 0 for the X euler — two bytes a
         // tick a drone, paid for and thrown away, and a drone that noses down
@@ -394,14 +513,49 @@ export function useGameFrame(
               (-r.vx * Math.cos(r.yaw) + r.vz * Math.sin(r.yaw)) * DRONE_BANK_PER_MPS,
               -DRONE_BANK_MAX,
               DRONE_BANK_MAX,
-            );
+            ) + (staggered ? Math.sin(now * STAGGER_HZ * TAU) * STAGGER_ROLL : 0);
         euler.set(dead ? 0 : r.pitch * DRONE_PITCH_VISUAL, r.yaw, bank, "YXZ");
         quaternion.setFromEuler(euler);
-        matrix.compose(position.set(r.x, r.y + DRONE_HEIGHT * 0.42, r.z), quaternion, scale.set(1, 1, 1));
+        const hullY = r.y + DRONE_HEIGHT * 0.42;
+        matrix.compose(position.set(r.x, hullY, r.z), quaternion, scale.set(1, 1, 1));
         droneMesh.setMatrixAt(d, matrix);
 
-        matrix.compose(position.set(r.x, r.y + DRONE_HEIGHT * 0.55, r.z), quaternion, scale.set(1, 1, 1));
+        // Rotors. Two crossed bars in the hull's own frame, so they inherit
+        // pitch and bank for free and stay a rotor PLANE rather than a pair of
+        // sticks that keep pointing at the horizon while the machine tips.
+        offset.set(0, ROTOR_RISE, 0).applyQuaternion(quaternion);
+        position.set(r.x + offset.x, hullY + offset.y, r.z + offset.z);
+        for (let b = 0; b < 2; b++) {
+          rotorEuler.set(0, vis.rotor + b * (TAU / 4), 0, "YXZ");
+          rotorQ.setFromEuler(rotorEuler);
+          matrix.compose(position, rotorQ.premultiply(quaternion), scale.set(1, 1, 1));
+          boomMesh.setMatrixAt(d * 2 + b, matrix);
+        }
+
+        // The sensor head, forward-mounted. This is the crit zone AND the front
+        // of the silhouette — one object doing both is the point: the thing you
+        // shoot for is the thing that tells you which way it is looking.
+        offset.set(0, 0, -HEAD_FORWARD).applyQuaternion(quaternion);
+        matrix.compose(
+          position.set(r.x + offset.x, hullY + offset.y, r.z + offset.z),
+          quaternion,
+          scale.set(1, 1, 1),
+        );
         coreMesh.setMatrixAt(d, matrix);
+
+        // The lamp, on the face of the head. Scaled to nothing when dark rather
+        // than merely dimmed: an unlit plate at 0.16 grey is still a hard-edged
+        // rectangle in a monochrome frame, and a dead drone with a visible lamp
+        // is a drone the player keeps checking.
+        offset.set(0, 0, -(HEAD_FORWARD + LAMP_FORWARD)).applyQuaternion(quaternion);
+        const lampScale = vis.lamp < 0.02 ? 0 : 1;
+        matrix.compose(
+          position.set(r.x + offset.x, hullY + offset.y, r.z + offset.z),
+          quaternion,
+          scale.set(lampScale, lampScale, lampScale),
+        );
+        lampPlateMesh.setMatrixAt(d, matrix);
+        lampPlateMesh.setColorAt(d, lampColor.setScalar(vis.lamp));
         d++;
         continue;
       }
@@ -576,7 +730,17 @@ export function useGameFrame(
       matrix.compose(position.set(0, -1000, 0), quaternion.identity(), hidden);
       droneMesh.setMatrixAt(j, matrix);
       coreMesh.setMatrixAt(j, matrix);
+      lampPlateMesh.setMatrixAt(j, matrix);
+      boomMesh.setMatrixAt(j * 2, matrix);
+      boomMesh.setMatrixAt(j * 2 + 1, matrix);
     }
+    // Prune view state for drones that are no longer in the remote set. A raid
+    // is twelve minutes long and drones die; without this the map grows by one
+    // entry per drone that has ever existed.
+    if (droneVis.size > MAX_DRONES) {
+      for (const [eid, v] of droneVis) if (v.seen !== droneVisStamp) droneVis.delete(eid);
+    }
+    droneVisStamp++;
     for (let j = tg; j < MAX_TARGETS; j++) {
       matrix.compose(position.set(0, -1000, 0), quaternion.identity(), hidden);
       targetMesh.setMatrixAt(j, matrix);
@@ -622,6 +786,8 @@ export function useGameFrame(
     propMesh.count = MAX_PROPS;
     droneMesh.count = MAX_DRONES;
     coreMesh.count = MAX_DRONES;
+    boomMesh.count = MAX_DRONES * 2;
+    lampPlateMesh.count = MAX_DRONES;
     targetMesh.count = MAX_TARGETS;
     vaultMesh.count = vt;
     vaultMesh.instanceMatrix.needsUpdate = true;
@@ -638,6 +804,9 @@ export function useGameFrame(
     propMesh.instanceMatrix.needsUpdate = true;
     droneMesh.instanceMatrix.needsUpdate = true;
     coreMesh.instanceMatrix.needsUpdate = true;
+    boomMesh.instanceMatrix.needsUpdate = true;
+    lampPlateMesh.instanceMatrix.needsUpdate = true;
+    if (lampPlateMesh.instanceColor !== null) lampPlateMesh.instanceColor.needsUpdate = true;
     targetMesh.instanceMatrix.needsUpdate = true;
     ammoMesh.instanceMatrix.needsUpdate = true;
     healthMesh.instanceMatrix.needsUpdate = true;

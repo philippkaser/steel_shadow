@@ -37,6 +37,7 @@ import {
   writeSnapshotHeader,
   type EntitySnapshot,
 } from "@steel/shared";
+import { droneStateFlags } from "../ai/drone.ts";
 import type { ClientConn } from "./client.ts";
 import type { Room } from "../room.ts";
 
@@ -146,7 +147,10 @@ export function buildAndSendSnapshots(room: Room): void {
     s2.qvy = 0;
     s2.qvz = 0;
     s2.qOri = 0;
-    s2.stateFlags = 0;
+    // What it is visibly doing: alert, winding up, firing, staggered. The byte
+    // was always zero and is already in the record, so the whole telegraph is
+    // free — see `DRONE_STATE`.
+    s2.stateFlags = droneStateFlags(eid, tick);
     s2.health = Math.min(255, Health.current[eid]!);
     s2.archetype = ARCHETYPE.Drone;
     s2.configId = room.droneConfigOf(eid).id;

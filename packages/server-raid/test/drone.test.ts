@@ -16,6 +16,7 @@ import { describe, expect, test } from "bun:test";
 import {
   BUTTON,
   DEV_ROOM,
+  DRONE_STATE,
   GREYBOX_M0,
   Health,
   INTERP_BUFFER_TICKS,
@@ -32,7 +33,12 @@ import {
   quantizeYaw,
   type WireCommand,
 } from "@steel/shared";
-import { droneInstability, staggerDrone } from "../src/ai/drone.ts";
+import {
+  droneInstability,
+  droneStateFlags,
+  staggerDrone,
+  strafeSignFor,
+} from "../src/ai/drone.ts";
 import { ClientConn } from "../src/net/client.ts";
 import { Room } from "../src/room.ts";
 
@@ -284,6 +290,108 @@ describe("being shot destabilises it", () => {
     const suppressed = run(true);
     expect(undisturbed).toBeGreaterThan(0);
     expect(suppressed).toBeLessThan(undisturbed * 0.6);
+  });
+});
+
+describe("what it is doing is visible from outside", () => {
+  /**
+   * §19 built the wind-up, the aim gate and the stagger so a drone would be
+   * READABLE, and then replicated `stateFlags = 0` — so from the outside a
+   * drone either was not shooting you or was. These four bits are the fix, and
+   * the thing to assert about them is not that they exist but that they agree
+   * with the behaviour they describe: a lamp that lies on exactly the ticks it
+   * matters is worse than no lamp.
+   */
+  test("a patrolling drone is dark, and one that has seen you is not", () => {
+    const { room, conn, drone } = setUp();
+    // Facing away, so it has not acquired anybody: every bit clear.
+    park(conn, drone, 6, Math.PI);
+    for (let tick = 1; tick <= 4; tick++) {
+      park(conn, drone, 6, Math.PI);
+      conn.enqueueInput([cmd(0, 0, 0)], tick);
+      room.tick();
+    }
+    expect(droneStateFlags(drone, room.world.tick)).toBe(0);
+
+    // Let it come round and settle on the player. Alert has to light up.
+    let sawAlert = false;
+    for (let tick = 5; tick <= 200; tick++) {
+      park(conn, drone, 6, 0);
+      Rotation.yaw[drone] = last(drone);
+      conn.enqueueInput([cmd(0, 0, 0)], tick);
+      room.tick();
+      remember(drone);
+      if ((droneStateFlags(drone, room.world.tick) & DRONE_STATE.Alert) !== 0) sawAlert = true;
+    }
+    expect(sawAlert).toBe(true);
+  });
+
+  test("the wind-up is on screen before the first round is", () => {
+    // The telegraph, and the whole reason the byte is worth spending. If
+    // `WindingUp` never appears before the player takes damage then the half
+    // second `windUpTicks` buys is a delay rather than a tell.
+    const { room, conn, drone } = setUp();
+    const player = conn.eid;
+    const before = Health.current[player]!;
+    let windUpTick = -1;
+    let hurtTick = -1;
+    for (let tick = 1; tick <= 200; tick++) {
+      park(conn, drone, 6, 0);
+      Rotation.yaw[drone] = last(drone);
+      conn.enqueueInput([cmd(0, 0, 0)], tick);
+      room.tick();
+      remember(drone);
+      const f = droneStateFlags(drone, room.world.tick);
+      if (windUpTick < 0 && (f & DRONE_STATE.WindingUp) !== 0) windUpTick = tick;
+      if (hurtTick < 0 && Health.current[player]! < before) hurtTick = tick;
+      if (hurtTick >= 0) break;
+    }
+    expect(windUpTick).toBeGreaterThanOrEqual(0);
+    expect(hurtTick).toBeGreaterThan(windUpTick);
+  });
+
+  test("a stagger is visible, and it outranks firing", () => {
+    // Ordering matters: a drone whose trigger is blocked must not read as one
+    // that is shooting. `Staggered` is checked first in `droneStateFlags` for
+    // exactly that reason, and this is what would catch it being reordered.
+    const { room, conn, drone } = setUp();
+    for (let tick = 1; tick <= 60; tick++) {
+      park(conn, drone, 6, 0);
+      Rotation.yaw[drone] = last(drone);
+      conn.enqueueInput([cmd(0, 0, 0)], tick);
+      room.tick();
+      remember(drone);
+    }
+    staggerDrone(drone, 1, 0, 0, 60);
+    const f = droneStateFlags(drone, room.world.tick);
+    expect(f & DRONE_STATE.Staggered).not.toBe(0);
+    expect(f & DRONE_STATE.Firing).toBe(0);
+    expect(f & DRONE_STATE.WindingUp).toBe(0);
+  });
+
+  test("a dead drone says nothing at all", () => {
+    const { room, conn, drone } = setUp();
+    for (let tick = 1; tick <= 30; tick++) {
+      park(conn, drone, 6, 0);
+      Rotation.yaw[drone] = last(drone);
+      conn.enqueueInput([cmd(0, 0, 0)], tick);
+      room.tick();
+      remember(drone);
+    }
+    Health.current[drone] = 0;
+    expect(droneStateFlags(drone, room.world.tick)).toBe(0);
+  });
+
+  test("two drones do not orbit the same way", () => {
+    // The strafe sign was a hardcoded `+1`, so every drone in the game circled
+    // clockwise for its whole life and one lead solved all of them. Asserted
+    // across a spread of entity ids rather than on one pair, because a hash
+    // that happened to agree twice is not a bug.
+    const signs = new Set<number>();
+    for (let seed = 1; seed <= 24; seed++) {
+      signs.add(strafeSignFor(seed * 7 + 3, seed));
+    }
+    expect(signs.size).toBe(2);
   });
 });
 

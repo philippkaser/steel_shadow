@@ -22,7 +22,7 @@ import type {
   InstancedMesh,
   PointLight,
 } from "three";
-import { Color, Vector3 } from "three";
+import { Color, DoubleSide, Vector3 } from "three";
 import { look } from "../feel/look.ts";
 import { Combat } from "./Combat.tsx";
 import { Greybox } from "./Greybox.tsx";
@@ -74,6 +74,8 @@ function RemotesAndProps() {
   const props = useRef<InstancedMesh>(null);
   const drones = useRef<InstancedMesh>(null);
   const droneCores = useRef<InstancedMesh>(null);
+  const droneBooms = useRef<InstancedMesh>(null);
+  const droneLamps = useRef<InstancedMesh>(null);
   const targets = useRef<InstancedMesh>(null);
   const ammoPickups = useRef<InstancedMesh>(null);
   const healthPickups = useRef<InstancedMesh>(null);
@@ -114,6 +116,8 @@ function RemotesAndProps() {
     props,
     drones,
     droneCores,
+    droneBooms,
+    droneLamps,
     targets,
     ammoPickups,
     healthPickups,
@@ -146,27 +150,73 @@ function RemotesAndProps() {
         <meshStandardMaterial color="#9a968c" roughness={0.75} metalness={0.08} />
       </instancedMesh>
 
-      {/* Sentry drones: a chassis and a distinctly smaller core. The core is
-          the ×3 crit zone in the hitbox config, and it is a separate mesh so
-          that aiming for it is a choice the player can see rather than a number
-          in a config file. Both are luminance-only — art-direction §4 spends
-          the five colours elsewhere. */}
+      {/* Sentry drones.
+     
+          FOUR parts, because two was a featureless pill. A capsule and a small
+          sphere is a lozenge in the dark: nothing about it says which way it is
+          facing, that it is a machine, or that it is doing anything — and at
+          the ranges this map fights at, "there is a grey blob over there" is
+          the whole of what the player got.
+
+          What separates a machine from a lozenge is HARD EDGES and BOOMS. The
+          hull is a flattened box, the rotor booms are a cross of thin bars
+          above it that spin (fast when it is hunting you, idling otherwise),
+          the sensor head is forward-mounted so the silhouette has a front, and
+          the lamp is a small bright plate on that head.
+
+          All four are luminance. art-direction §4 spends colour in five places
+          and an enemy is not one of them, so what carries a drone's STATE is
+          brightness and motion — see the `DRONE_STATE` branch in
+          `useGameFrame.ts`. Four instanced meshes, four draw calls, however
+          many drones there are. */}
+      {/* Metalness stays LOW, and that is not a style choice. There is no
+          environment map in this scene — §11's SSR and planar reflections were
+          both cut — so a metallic surface has almost nothing to reflect and
+          renders as a black slab under three lights. At 0.45 the hull was
+          exactly that: a silhouette-shaped hole with a lamp in it, which is
+          what "the bots look bad" describes. `#9a968c` props next to it read as
+          objects at 0.08, so the drones do too. */}
       <instancedMesh ref={drones} args={[undefined, undefined, MAX_DRONES]} frustumCulled={false}>
-        <capsuleGeometry args={[0.3, DRONE_HEIGHT * 0.45, 4, 10]} />
-        <meshStandardMaterial color="#7c7c80" roughness={0.55} metalness={0.35} />
+        <boxGeometry args={[0.46, 0.2, 0.62]} />
+        <meshStandardMaterial color="#8d8d94" roughness={0.55} metalness={0.1} flatShading />
       </instancedMesh>
+      {/* The booms. One mesh, two instances per drone, crossed — so a drone
+          costs two instances here and reads as a quadrotor from any angle.
+          Darker than the hull, so the cross reads as a separate part rather
+          than as the hull having grown a fin. */}
+      <instancedMesh ref={droneBooms} args={[undefined, undefined, MAX_DRONES * 2]} frustumCulled={false}>
+        <boxGeometry args={[0.98, 0.04, 0.08]} />
+        <meshStandardMaterial color="#6a6a70" roughness={0.65} metalness={0.08} flatShading />
+      </instancedMesh>
+      {/* The sensor head — the ×3 crit zone in the hitbox config, drawn as its
+          own object so aiming for it is a choice the player can SEE rather than
+          a number in a config file. */}
       <instancedMesh
         ref={droneCores}
         args={[undefined, undefined, MAX_DRONES]}
         frustumCulled={false}
       >
-        <sphereGeometry args={[0.11, 10, 8]} />
+        <sphereGeometry args={[0.115, 10, 8]} />
         <meshStandardMaterial
-          color="#d6d4cc"
-          emissive={new Color("#3a3a3e")}
-          roughness={0.3}
-          metalness={0.1}
+          color="#c9c7bf"
+          emissive={new Color("#2a2a2e")}
+          roughness={0.28}
+          metalness={0.15}
         />
+      </instancedMesh>
+      {/* The lamp. Unlit and bright, so it survives the grade and the dither
+          and reads at forty metres — which is the entire job. Its BRIGHTNESS is
+          the drone's state: dim on patrol, hard while it winds up to shoot,
+          driven per instance through `setColorAt`.
+
+          `DoubleSide` on purpose. §29.1 cost this project every full billboard
+          in the game to one swapped argument pair, and a 13 cm plate is not
+          worth a second chance to get a facing sign wrong — from behind, the
+          sensor head it is mounted on occludes it anyway, which is the same
+          answer single-sidedness would have given. */}
+      <instancedMesh ref={droneLamps} args={[undefined, undefined, MAX_DRONES]} frustumCulled={false}>
+        <planeGeometry args={[0.13, 0.055]} />
+        <meshBasicMaterial color="#ffffff" side={DoubleSide} depthWrite={false} toneMapped={false} />
       </instancedMesh>
 
       {/* Dev-room shooting dummies. Player-shaped and player-sized, because the
